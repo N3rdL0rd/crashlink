@@ -2317,18 +2317,29 @@ class Bytecode(Serialisable):
         search_magic: bool = True,
         progress_cb: Optional[ProgressCallback] = None,
         init_globals: bool = True,
+        function_visitor: Optional[Callable[["Bytecode", "Function"], None]] = None,
     ) -> "Bytecode":
         """
         Create a new Bytecode instance from a file path.
 
         Pass `init_globals=False` to skip resolving constants, which helps with problematic bytecode.
+
+        Pass `function_visitor` to stream the functions: it is called once per function with the partially
+        loaded bytecode (everything before the functions section is available) and the fully decoded
+        function, after which the function's registers, opcodes and debug info are dropped. This keeps peak
+        memory far below a full load, but `code.functions` then only holds signatures (findex and type),
+        function bodies are not validated, and `init_globals` has no effect.
         """
         # One read serves both parsing (BytesIO reads are cheaper than a
         # buffered file's) and hashing, instead of opening the file twice.
         with open(path, "rb") as fh:
             data = fh.read()
         instance = cls.from_bytes(
-            data, search_magic=search_magic, progress_cb=progress_cb, init_globals=init_globals
+            data,
+            search_magic=search_magic,
+            progress_cb=progress_cb,
+            init_globals=init_globals,
+            function_visitor=function_visitor,
         )
         instance.source_path = path
         return instance
@@ -2340,13 +2351,18 @@ class Bytecode(Serialisable):
         search_magic: bool = True,
         progress_cb: Optional[ProgressCallback] = None,
         init_globals: bool = True,
+        function_visitor: Optional[Callable[["Bytecode", "Function"], None]] = None,
     ) -> "Bytecode":
         """
-        Create a new Bytecode instance from a `bytes` object.
+        Create a new Bytecode instance from a `bytes` object. See `from_path` for `function_visitor`.
         """
         f = BytesIO(data)
         instance = cls().deserialise(
-            f, search_magic=search_magic, init_globals=init_globals, progress_cb=progress_cb
+            f,
+            search_magic=search_magic,
+            init_globals=init_globals,
+            progress_cb=progress_cb,
+            function_visitor=function_visitor,
         )
         f.close()
         instance.sha256 = hashlib.sha256(data).hexdigest()
@@ -2400,6 +2416,7 @@ class Bytecode(Serialisable):
         search_magic: bool = True,
         init_globals: bool = True,
         progress_cb: Optional[ProgressCallback] = None,
+        function_visitor: Optional[Callable[["Bytecode", "Function"], None]] = None,
     ) -> "Bytecode":
         """
         Deserialise the bytecode in-place from an open binary file handle or a BytesIO object. By default will search for the bytecode magic (b'HLB') anywhere in the file, pass `search_magic=False` to disable.
@@ -2413,7 +2430,7 @@ class Bytecode(Serialisable):
         gc_was_enabled = gc.isenabled()
         gc.disable()
         try:
-            return self._deserialise(f, search_magic, init_globals, progress_cb)
+            return self._deserialise(f, search_magic, init_globals, progress_cb, function_visitor)
         finally:
             if gc_was_enabled:
                 gc.enable()
@@ -2424,6 +2441,7 @@ class Bytecode(Serialisable):
         search_magic: bool,
         init_globals: bool,
         progress_cb: Optional[ProgressCallback],
+        function_visitor: Optional[Callable[["Bytecode", "Function"], None]] = None,
     ) -> "Bytecode":
         def _progress(frac: float, status: str) -> None:
             if progress_cb is not None:
@@ -2559,7 +2577,12 @@ class Bytecode(Serialisable):
         _report_every_func = max(1, _nfunctions // 200)
         for i in range(_nfunctions):
             self.track_section(f, f"function {i}")
-            self.functions.append(Function().deserialise(f, self.has_debug_info, self.version.value))
+            function = Function().deserialise(f, self.has_debug_info, self.version.value)
+            if function_visitor is not None:
+                function_visitor(self, function)
+                function.regs, function.ops, function.calls = [], [], []
+                function.debuginfo = function.assigns = function.nassigns = None
+            self.functions.append(function)
             if i % _report_every_func == 0:
                 _progress(0.23 + (i / _nfunctions) * 0.65, "parsing functions")
         if self.nconstants is not None:
@@ -2570,9 +2593,9 @@ class Bytecode(Serialisable):
                 self.track_section(f, f"constant {i}")
                 self.constants.append(Constant().deserialise(f))
         dbg_print(f"Bytecode end at {tell(f)}.")
-        self._validate_structure(opcodes_already_validated=True)
+        self._validate_structure(opcodes_already_validated=True, check_bodies=function_visitor is None)
         self.deserialised = True
-        if init_globals:
+        if init_globals and function_visitor is None:
             _progress(0.90, "initializing globals")
             dbg_print("Initializing globals...")
             self.init_globals()
@@ -2817,7 +2840,7 @@ class Bytecode(Serialisable):
                     return t.definition
         raise ValueError("No test class found!")
 
-    def _validate_structure(self, *, opcodes_already_validated: bool = False) -> None:
+    def _validate_structure(self, *, opcodes_already_validated: bool = False, check_bodies: bool = True) -> None:
         """Validate references before analysis can dereference them."""
 
         def index(value: int, size: int, label: str) -> None:
@@ -2919,7 +2942,7 @@ class Bytecode(Serialisable):
         }
         # Hot loop (one pass per operand of every opcode): compare inline and
         # only build `index()`'s error label once a check has already failed.
-        for function in self.functions:
+        for function in self.functions if check_bodies else ():
             for ref in function.regs:
                 type_ref(ref)
             nregs = len(function.regs)
@@ -3527,6 +3550,217 @@ class XrefIndex:
         return self.refs_to(TargetKind.TYPE, tindex)
 
     @classmethod
+    def add_function_refs(
+        cls,
+        idx: "XrefIndex",
+        code: "Bytecode",
+        func: "Function",
+        defn_to_ti: Dict[int, int],
+        field_owner_cache: Dict[Tuple[int, int], Tuple[int, int]],
+    ) -> None:
+        """Add the references made by one function body to `idx` (what `build` does for every function).
+
+        `defn_to_ti` maps `id(type.definition)` to the type index; `field_owner_cache` is shared across calls."""
+        _defn_to_ti = defn_to_ti
+        _field_owner_cache = field_owner_cache
+        findex = func.findex.value
+        regs = func.regs
+
+        def _reg_tindex(reg_val: int) -> Optional[int]:
+            try:
+                return regs[reg_val].value
+            except IndexError:
+                return None
+
+        def _field_owner(flat_slot: int, tindex: int, obj: Obj) -> Tuple[int, int]:
+            cache_key = (tindex, flat_slot)
+            cached = _field_owner_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            chain: List[Obj] = []
+            visited: Set[int] = set()
+            cur: Optional[Obj] = obj
+            while cur is not None and id(cur) not in visited:
+                visited.add(id(cur))
+                chain.append(cur)
+                if cur.super.value < 0:
+                    break
+                s = cur.super.resolve(code).definition
+                cur = s if isinstance(s, Obj) else None
+            chain.reverse()
+            offset = 0
+            result = (0, flat_slot)
+            for ancestor in chain:
+                if flat_slot < offset + len(ancestor.fields):
+                    own_slot = flat_slot - offset
+                    owner_ti = _defn_to_ti.get(id(ancestor), 0)
+                    result = (owner_ti, own_slot)
+                    break
+                offset += len(ancestor.fields)
+            _field_owner_cache[cache_key] = result
+            return result
+
+        for op_idx, op in enumerate(func.ops):
+            op_name = op.op
+            df = op.df
+
+            def _emit(tk: TargetKind, ti: int, rk: RefKind, aux: Optional[int] = None) -> None:
+                idx._add(XRef(SourceKind.FUNCTION, findex, tk, ti, aux, rk, op_idx))
+
+            if op_name in ("Call0", "Call1", "Call2", "Call3", "Call4", "CallN"):
+                _emit(TargetKind.FUNCTION, df["fun"].value, RefKind.CALL)
+
+            elif op_name in ("CallMethod", "CallThis"):
+                pindex = df["field"].value
+                if op_name == "CallThis":
+                    recv_t = _reg_tindex(0)
+                else:
+                    args = df["args"].value
+                    recv_t = _reg_tindex(args[0].value) if args else None
+                if recv_t is not None:
+                    t = code.types[recv_t]
+                    if isinstance(t.definition, Obj):
+                        proto = code.proto_by_pindex(t.definition, pindex)
+                        if proto is not None:
+                            _emit(
+                                TargetKind.FUNCTION,
+                                proto.findex.value,
+                                RefKind.CALL_VIRTUAL,
+                            )
+
+            elif op_name in ("StaticClosure", "InstanceClosure"):
+                _emit(TargetKind.FUNCTION, df["fun"].value, RefKind.CLOSURE)
+
+            elif op_name == "VirtualClosure":
+                pindex = df["field"].value
+                recv_t = _reg_tindex(df["obj"].value)
+                if recv_t is not None:
+                    t = code.types[recv_t]
+                    if isinstance(t.definition, Obj):
+                        proto = code.proto_by_pindex(t.definition, pindex)
+                        if proto is not None:
+                            _emit(
+                                TargetKind.FUNCTION,
+                                proto.findex.value,
+                                RefKind.CLOSURE,
+                            )
+
+            elif op_name == "Field":
+                obj_t = _reg_tindex(df["obj"].value)
+                if obj_t is not None:
+                    t = code.types[obj_t]
+                    if isinstance(t.definition, Obj):
+                        try:
+                            flat = df["field"].value
+                            owner_t, own_slot = _field_owner(flat, obj_t, t.definition)
+                            _emit(
+                                TargetKind.FIELD,
+                                owner_t,
+                                RefKind.FIELD_READ,
+                                own_slot,
+                            )
+                        except (IndexError, KeyError):
+                            pass
+
+            elif op_name == "GetThis":
+                this_t = _reg_tindex(0)
+                if this_t is not None:
+                    t = code.types[this_t]
+                    if isinstance(t.definition, Obj):
+                        try:
+                            flat = df["field"].value
+                            owner_t, own_slot = _field_owner(flat, this_t, t.definition)
+                            _emit(
+                                TargetKind.FIELD,
+                                owner_t,
+                                RefKind.FIELD_READ,
+                                own_slot,
+                            )
+                        except (IndexError, KeyError):
+                            pass
+
+            elif op_name == "SetField":
+                obj_t = _reg_tindex(df["obj"].value)
+                if obj_t is not None:
+                    t = code.types[obj_t]
+                    if isinstance(t.definition, Obj):
+                        try:
+                            flat = df["field"].value
+                            owner_t, own_slot = _field_owner(flat, obj_t, t.definition)
+                            _emit(
+                                TargetKind.FIELD,
+                                owner_t,
+                                RefKind.FIELD_WRITE,
+                                own_slot,
+                            )
+                        except (IndexError, KeyError):
+                            pass
+
+            elif op_name == "SetThis":
+                this_t = _reg_tindex(0)
+                if this_t is not None:
+                    t = code.types[this_t]
+                    if isinstance(t.definition, Obj):
+                        try:
+                            flat = df["field"].value
+                            owner_t, own_slot = _field_owner(flat, this_t, t.definition)
+                            _emit(
+                                TargetKind.FIELD,
+                                owner_t,
+                                RefKind.FIELD_WRITE,
+                                own_slot,
+                            )
+                        except (IndexError, KeyError):
+                            pass
+
+            elif op_name == "DynGet":
+                _emit(TargetKind.STRING, df["field"].value, RefKind.DYN_FIELD_READ)
+            elif op_name == "DynSet":
+                _emit(TargetKind.STRING, df["field"].value, RefKind.DYN_FIELD_WRITE)
+            elif op_name == "New":
+                dst_t = _reg_tindex(df["dst"].value)
+                if dst_t is not None:
+                    _emit(TargetKind.TYPE, dst_t, RefKind.ALLOC)
+            elif op_name in ("SafeCast", "UnsafeCast", "ToVirtual"):
+                dst_t = _reg_tindex(df["dst"].value)
+                if dst_t is not None:
+                    _emit(TargetKind.TYPE, dst_t, RefKind.CAST)
+            elif op_name == "GetGlobal":
+                _emit(TargetKind.GLOBAL, df["global"].value, RefKind.GLOBAL_READ)
+            elif op_name == "SetGlobal":
+                _emit(TargetKind.GLOBAL, df["global"].value, RefKind.GLOBAL_WRITE)
+            elif op_name == "String":
+                _emit(TargetKind.STRING, df["ptr"].value, RefKind.STRING_USE)
+            elif op_name == "Type":
+                _emit(TargetKind.TYPE, df["ty"].value, RefKind.TYPE_REF)
+            elif op_name in ("GetType", "GetTID"):
+                src_t = _reg_tindex(df["src"].value)
+                if src_t is not None:
+                    _emit(TargetKind.TYPE, src_t, RefKind.TYPE_CHECK)
+            elif op_name == "MakeEnum":
+                dst_t = _reg_tindex(df["dst"].value)
+                if dst_t is not None:
+                    _emit(
+                        TargetKind.ENUM_CONSTRUCT,
+                        dst_t,
+                        RefKind.ENUM_CONSTRUCT,
+                        df["construct"].value,
+                    )
+            elif op_name == "EnumField":
+                val_t = _reg_tindex(df["value"].value)
+                if val_t is not None:
+                    _emit(
+                        TargetKind.ENUM_CONSTRUCT,
+                        val_t,
+                        RefKind.ENUM_FIELD_READ,
+                        df["construct"].value,
+                    )
+            elif op_name == "EnumIndex":
+                val_t = _reg_tindex(df["value"].value)
+                if val_t is not None:
+                    _emit(TargetKind.TYPE, val_t, RefKind.ENUM_INDEX)
+
+    @classmethod
     def build(cls, code: "Bytecode") -> "XrefIndex":
         idx = cls()
 
@@ -3534,202 +3768,7 @@ class XrefIndex:
         _field_owner_cache: Dict[Tuple[int, int], Tuple[int, int]] = {}
 
         for func in code.functions:
-            findex = func.findex.value
-            regs = func.regs
-
-            def _reg_tindex(reg_val: int) -> Optional[int]:
-                try:
-                    return regs[reg_val].value
-                except IndexError:
-                    return None
-
-            def _field_owner(flat_slot: int, tindex: int, obj: Obj) -> Tuple[int, int]:
-                cache_key = (tindex, flat_slot)
-                cached = _field_owner_cache.get(cache_key)
-                if cached is not None:
-                    return cached
-                chain: List[Obj] = []
-                visited: Set[int] = set()
-                cur: Optional[Obj] = obj
-                while cur is not None and id(cur) not in visited:
-                    visited.add(id(cur))
-                    chain.append(cur)
-                    if cur.super.value < 0:
-                        break
-                    s = cur.super.resolve(code).definition
-                    cur = s if isinstance(s, Obj) else None
-                chain.reverse()
-                offset = 0
-                result = (0, flat_slot)
-                for ancestor in chain:
-                    if flat_slot < offset + len(ancestor.fields):
-                        own_slot = flat_slot - offset
-                        owner_ti = _defn_to_ti.get(id(ancestor), 0)
-                        result = (owner_ti, own_slot)
-                        break
-                    offset += len(ancestor.fields)
-                _field_owner_cache[cache_key] = result
-                return result
-
-            for op_idx, op in enumerate(func.ops):
-                op_name = op.op
-                df = op.df
-
-                def _emit(tk: TargetKind, ti: int, rk: RefKind, aux: Optional[int] = None) -> None:
-                    idx._add(XRef(SourceKind.FUNCTION, findex, tk, ti, aux, rk, op_idx))
-
-                if op_name in ("Call0", "Call1", "Call2", "Call3", "Call4", "CallN"):
-                    _emit(TargetKind.FUNCTION, df["fun"].value, RefKind.CALL)
-
-                elif op_name in ("CallMethod", "CallThis"):
-                    pindex = df["field"].value
-                    if op_name == "CallThis":
-                        recv_t = _reg_tindex(0)
-                    else:
-                        args = df["args"].value
-                        recv_t = _reg_tindex(args[0].value) if args else None
-                    if recv_t is not None:
-                        t = code.types[recv_t]
-                        if isinstance(t.definition, Obj):
-                            proto = code.proto_by_pindex(t.definition, pindex)
-                            if proto is not None:
-                                _emit(
-                                    TargetKind.FUNCTION,
-                                    proto.findex.value,
-                                    RefKind.CALL_VIRTUAL,
-                                )
-
-                elif op_name in ("StaticClosure", "InstanceClosure"):
-                    _emit(TargetKind.FUNCTION, df["fun"].value, RefKind.CLOSURE)
-
-                elif op_name == "VirtualClosure":
-                    pindex = df["field"].value
-                    recv_t = _reg_tindex(df["obj"].value)
-                    if recv_t is not None:
-                        t = code.types[recv_t]
-                        if isinstance(t.definition, Obj):
-                            proto = code.proto_by_pindex(t.definition, pindex)
-                            if proto is not None:
-                                _emit(
-                                    TargetKind.FUNCTION,
-                                    proto.findex.value,
-                                    RefKind.CLOSURE,
-                                )
-
-                elif op_name == "Field":
-                    obj_t = _reg_tindex(df["obj"].value)
-                    if obj_t is not None:
-                        t = code.types[obj_t]
-                        if isinstance(t.definition, Obj):
-                            try:
-                                flat = df["field"].value
-                                owner_t, own_slot = _field_owner(flat, obj_t, t.definition)
-                                _emit(
-                                    TargetKind.FIELD,
-                                    owner_t,
-                                    RefKind.FIELD_READ,
-                                    own_slot,
-                                )
-                            except (IndexError, KeyError):
-                                pass
-
-                elif op_name == "GetThis":
-                    this_t = _reg_tindex(0)
-                    if this_t is not None:
-                        t = code.types[this_t]
-                        if isinstance(t.definition, Obj):
-                            try:
-                                flat = df["field"].value
-                                owner_t, own_slot = _field_owner(flat, this_t, t.definition)
-                                _emit(
-                                    TargetKind.FIELD,
-                                    owner_t,
-                                    RefKind.FIELD_READ,
-                                    own_slot,
-                                )
-                            except (IndexError, KeyError):
-                                pass
-
-                elif op_name == "SetField":
-                    obj_t = _reg_tindex(df["obj"].value)
-                    if obj_t is not None:
-                        t = code.types[obj_t]
-                        if isinstance(t.definition, Obj):
-                            try:
-                                flat = df["field"].value
-                                owner_t, own_slot = _field_owner(flat, obj_t, t.definition)
-                                _emit(
-                                    TargetKind.FIELD,
-                                    owner_t,
-                                    RefKind.FIELD_WRITE,
-                                    own_slot,
-                                )
-                            except (IndexError, KeyError):
-                                pass
-
-                elif op_name == "SetThis":
-                    this_t = _reg_tindex(0)
-                    if this_t is not None:
-                        t = code.types[this_t]
-                        if isinstance(t.definition, Obj):
-                            try:
-                                flat = df["field"].value
-                                owner_t, own_slot = _field_owner(flat, this_t, t.definition)
-                                _emit(
-                                    TargetKind.FIELD,
-                                    owner_t,
-                                    RefKind.FIELD_WRITE,
-                                    own_slot,
-                                )
-                            except (IndexError, KeyError):
-                                pass
-
-                elif op_name == "DynGet":
-                    _emit(TargetKind.STRING, df["field"].value, RefKind.DYN_FIELD_READ)
-                elif op_name == "DynSet":
-                    _emit(TargetKind.STRING, df["field"].value, RefKind.DYN_FIELD_WRITE)
-                elif op_name == "New":
-                    dst_t = _reg_tindex(df["dst"].value)
-                    if dst_t is not None:
-                        _emit(TargetKind.TYPE, dst_t, RefKind.ALLOC)
-                elif op_name in ("SafeCast", "UnsafeCast", "ToVirtual"):
-                    dst_t = _reg_tindex(df["dst"].value)
-                    if dst_t is not None:
-                        _emit(TargetKind.TYPE, dst_t, RefKind.CAST)
-                elif op_name == "GetGlobal":
-                    _emit(TargetKind.GLOBAL, df["global"].value, RefKind.GLOBAL_READ)
-                elif op_name == "SetGlobal":
-                    _emit(TargetKind.GLOBAL, df["global"].value, RefKind.GLOBAL_WRITE)
-                elif op_name == "String":
-                    _emit(TargetKind.STRING, df["ptr"].value, RefKind.STRING_USE)
-                elif op_name == "Type":
-                    _emit(TargetKind.TYPE, df["ty"].value, RefKind.TYPE_REF)
-                elif op_name in ("GetType", "GetTID"):
-                    src_t = _reg_tindex(df["src"].value)
-                    if src_t is not None:
-                        _emit(TargetKind.TYPE, src_t, RefKind.TYPE_CHECK)
-                elif op_name == "MakeEnum":
-                    dst_t = _reg_tindex(df["dst"].value)
-                    if dst_t is not None:
-                        _emit(
-                            TargetKind.ENUM_CONSTRUCT,
-                            dst_t,
-                            RefKind.ENUM_CONSTRUCT,
-                            df["construct"].value,
-                        )
-                elif op_name == "EnumField":
-                    val_t = _reg_tindex(df["value"].value)
-                    if val_t is not None:
-                        _emit(
-                            TargetKind.ENUM_CONSTRUCT,
-                            val_t,
-                            RefKind.ENUM_FIELD_READ,
-                            df["construct"].value,
-                        )
-                elif op_name == "EnumIndex":
-                    val_t = _reg_tindex(df["value"].value)
-                    if val_t is not None:
-                        _emit(TargetKind.TYPE, val_t, RefKind.ENUM_INDEX)
+            cls.add_function_refs(idx, code, func, _defn_to_ti, _field_owner_cache)
 
         for tindex, t in enumerate(code.types):
             defn = t.definition

@@ -89,9 +89,11 @@ _state = threading.local()
 
 
 @contextmanager
-def _collapsing_disabled() -> Iterator[None]:
+def collapsing_disabled() -> Iterator[None]:
     """Decompile template bodies as the compiler wrote them, not with other
-    templates already folded back into calls."""
+    templates already folded back into calls. Inside this block (per thread) `IRInlineCallRecovery`
+    is skipped, which also avoids building the program-wide template index: callers that only want
+    one function quickly can use it for that."""
     depth = getattr(_state, "depth", 0)
     _state.depth = depth + 1
     try:
@@ -381,7 +383,7 @@ def _decompile(code: Bytecode, func: Function) -> Any:
     from .function import IRFunction
 
     try:
-        with _collapsing_disabled():
+        with collapsing_disabled():
             return IRFunction(code, func)
     except Exception:
         return None
@@ -580,7 +582,7 @@ def _template(
     if any(t.kind.value == Type.Kind.REF.value for t in arg_types):
         return None  # default arguments: the copies substitute the defaults
     try:
-        with _collapsing_disabled():
+        with collapsing_disabled():
             ir = IRFunction(code, func)
     except Exception:
         return None
