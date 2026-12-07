@@ -218,6 +218,10 @@ def _called_return_is_typed(call: IRCall, code: Bytecode) -> bool:
 def _erased_array_into_typed(value_str: str, value: IRExpression, code: Bytecode) -> str:
     """`cast` an array whose element type was erased (`Array<Dynamic>`) before it is stored in an
     `Array<T>` declaration: Haxe does not convert between the two implicitly."""
+    erased_cast = re.fullmatch(r"\(cast (.+) : Array<Dynamic>\)", strip(value_str), re.S)
+    if erased_cast is not None:
+        # `(cast x : Array<Dynamic>)` ascribes the erased type; the declaration's own type is the target.
+        return f"cast {erased_cast.group(1)}"
     if strip(value_str).startswith("cast ") or not isinstance(value, (IRCall, IREnumField, IRLocal)):
         return value_str
     if isinstance(value, IRLocal) and value.array_elem_type is not None and not value.is_enum_binding:

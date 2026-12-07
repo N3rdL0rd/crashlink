@@ -501,6 +501,9 @@ def _plan_declarations(
             continue
         # Declaration placement is independent of initialization: omit synthetic
         # defaults only when every reachable read has a preceding assignment.
+        # The erased array base (what `slice` is typed to return) cannot hold an `Array<T>` in Haxe.
+        if type_str in ("hl.types.ArrayBase", "hl.types.ArrayAccess"):
+            type_str = "Dynamic"
         if assigned_before_use:
             output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str};")
             continue
@@ -734,7 +737,7 @@ def _find_defining_assignment(local_name: str, block: IRBlock) -> Optional[Union
                 if local_name in sources:
                     return None
                 return stmt
-        if _contains_local_name(local_name, stmt):
+        if _contains_local_name(local_name, stmt) or _find_assignment_recursive(local_name, stmt) is not None:
             return None
     return None
 

@@ -1,0 +1,68 @@
+"""Decompiled programs that fuzzing showed did not recompile."""
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from crashlink import Bytecode, project
+
+SOURCE = """
+class Probe {
+    static var S:String = "\\\\";
+    static var T:String = "a\\\\b\\"c";
+
+    static function slices(a:Array<Int>, n:Int):Array<Int> {
+        var t = a.concat([n]);
+        var u = t.slice(0, 2);
+        var v:Array<Int> = u;
+        return v;
+    }
+
+    static function nested(t:Array<Array<String>>, i:Int):Int {
+        var v0:Array<String> = i > 5 ? null : t[i];
+        var n = v0 == null ? 0 : v0.length;
+        var v1:Array<String> = ["x", "y"];
+        return n + v1.length;
+    }
+
+    static function main() {
+        var s = "$" + "5";
+        Sys.println(("a=" + s).length);
+        Sys.println(S + T + slices([1, 2], 3).length + nested([["q"]], 0));
+    }
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def exported(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    if not shutil.which("haxe"):
+        pytest.skip("requires Haxe")
+    root = tmp_path_factory.mktemp("fuzz")
+    (root / "src").mkdir()
+    (root / "src" / "Probe.hx").write_text(SOURCE)
+    target = root / "original.hl"
+    result = subprocess.run(
+        ["haxe", "-cp", str(root / "src"), "-main", "Probe", "-hl", str(target)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    folder = root / "project"
+    project.write(str(folder), project.export(Bytecode.from_path(str(target))))
+    return folder
+
+
+def test_static_string_initialisers_keep_their_escapes(exported: Path) -> None:
+    text = (exported / "src" / "Probe.hx").read_text()
+    assert 'public static var S: String = "\\\\";' in text
+    assert 'public static var T: String = "a\\\\b\\"c";' in text
+
+
+def test_member_access_on_a_concatenation_is_parenthesised(exported: Path) -> None:
+    assert '("a=" + s).length' in (exported / "src" / "Probe.hx").read_text()
+
+
+def test_the_project_recompiles(exported: Path) -> None:
+    result = subprocess.run(["haxe", "build.hxml"], cwd=exported, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
