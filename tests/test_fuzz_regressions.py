@@ -9,7 +9,24 @@ import pytest
 from crashlink import Bytecode, project
 
 SOURCE = """
+typedef Narrow = {var a:Int; var b:String;};
+typedef Wide = Narrow & {var c:Float;};
+
+class Base {
+    public function new() {}
+    public function name():String return "base";
+}
+
+class Sub extends Base {
+    public function new() { super(); }
+    override public function name():String return "sub";
+}
+
 class Probe {
+    static function pick<T>(a:T, b:T, first:Bool):T return first ? a : b;
+
+    static function show(p:Narrow):String return p.a + p.b;
+
     static var S:String = "\\\\";
     static var T:String = "a\\\\b\\"c";
 
@@ -60,6 +77,10 @@ class Probe {
     }
 
     static function main() {
+        Sys.println(pick((new Sub() : Base), new Base(), Std.random(2) == 0).name());
+        Sys.println(show(({a: 2, b: "y", c: 1.0} : Wide)));
+        var esc = "a\\\\b";
+        Sys.println("n=" + esc.length + " m=" + "q\\"d".split("a").join(" ") + " k=" + "x".indexOf("\\\\", 1));
         Sys.println(tryValue(3) + tryValue(9));
         Sys.println(copies());
         Sys.println(haxe.Int64.toStr(wide(haxe.Int64.make(1, 2))));

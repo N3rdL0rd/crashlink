@@ -444,6 +444,29 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
     if offset < 0:
         return _with_comment(rendered, pos_comment)
     params = [arg.resolve(code).definition for arg in signature.args[offset : offset + len(call_args)]]
+    if isinstance(expr.target, IRConst) and isinstance(expr.target.value, Function):
+        # Arguments of one type variable `T` must unify: of two different classes the call names
+        # none, so Haxe takes the first as `T` and rejects the other. The first one stands as Dynamic.
+        grouped: Dict[int, List[int]] = {}
+        for position, variable in typeargs.type_variables(code, expr.target.value).items():
+            if 0 <= position - offset < len(call_args):
+                grouped.setdefault(variable, []).append(position - offset)
+        for positions in grouped.values():
+            kinds = {
+                disasm._haxe_annotation(code, _strip_casts(call_args[p]).get_type())
+                for p in positions
+                if isinstance(_strip_casts(call_args[p]).get_type().definition, Obj)
+            }
+            if len(positions) > 1 and len(kinds) > 1:
+                rendered[positions[0]] = f"({rendered[positions[0]]} : Dynamic)"
+    for i, arg in enumerate(call_args):
+        # A literal handed straight to a structure parameter must name no more fields than it has;
+        # the source passed a value of a wider structure, which a cast on the literal stands for.
+        literal = _strip_casts(arg)
+        if isinstance(literal, IRObjectLiteral) and isinstance(params[i], Virtual):
+            declared = {f.name.resolve(code) for f in cast(Virtual, params[i]).fields}
+            if {name for name, _ in literal.fields} - declared:
+                rendered[i] = f"cast ({rendered[i]})"
     for i, arg in enumerate(call_args):
         if not isinstance(params[i], Dyn):
             continue
@@ -3367,7 +3390,9 @@ def _render_string_concat(expr: IRCall, code: Bytecode, ir_function: Optional[IR
     # literal text. Haxe lowers `'${a} ...'` to `"" + a + ...`, so a leading value would add
     # an empty-string concat the original chain never had.
     starts_with_literal = parts[0][0] == "lit"
-    if interp_count >= 2 and starts_with_literal:
+    # A string literal with an escape inside `${...}` is not lexed the way it is outside one.
+    braced_escape = any("\\" in strip(payload[1]) for kind, payload in parts if kind == "val")
+    if interp_count >= 2 and starts_with_literal and not braced_escape:
         return _render_interpolated(parts)
 
     # Otherwise: flat `a + b + c`, no redundant wrapping parentheses.
