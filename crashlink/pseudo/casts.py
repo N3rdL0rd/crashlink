@@ -311,3 +311,27 @@ def _literal_array_types(root: IRStatement, code: Bytecode) -> Dict[str, str]:
 
     visit(root)
     return {name: next(iter(types)) for name, types in found.items() if len(types) == 1 and "" not in types}
+
+
+def _literal_element_types(root: IRStatement, code: Bytecode) -> Dict[str, Set[str]]:
+    """The element types the array literals assigned to each local name hold, from the elements
+    themselves: a literal whose elements disagree (or are none) contributes "?"."""
+    seen: Set[int] = set()
+    found: Dict[str, Set[str]] = {}
+
+    def visit(stmt: IRStatement) -> None:
+        if id(stmt) in seen:
+            return
+        seen.add(id(stmt))
+        if (
+            isinstance(stmt, IRAssign)
+            and isinstance(stmt.target, IRLocal)
+            and isinstance(stmt.expr, IRArrayLiteral)
+        ):
+            kinds = {disasm._haxe_annotation(code, element.get_type()) for element in stmt.expr.elements}
+            found.setdefault(stmt.target.name, set()).add(next(iter(kinds)) if len(kinds) == 1 else "?")
+        for child in stmt.get_children():
+            visit(child)
+
+    visit(root)
+    return found

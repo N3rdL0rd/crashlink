@@ -58,6 +58,7 @@ from .casts import (
     _array_literal_ascription as _array_literal_ascription,
     _type_i64_literals as _type_i64_literals,
     _literal_array_types as _literal_array_types,
+    _literal_element_types as _literal_element_types,
 )
 from .enums import (
     _is_expression_switch as _is_expression_switch,

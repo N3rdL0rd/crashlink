@@ -137,6 +137,7 @@ from .casts import (
     _array_literal_ascription,
     _type_i64_literals,
     _literal_array_types,
+    _literal_element_types,
 )
 from .enums import (
     _is_expression_switch,
@@ -3218,11 +3219,16 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         local_types.pop(name, None)
     _tag_map_allocations(ir_func.block, code, func_core.findex.value, ir_func.all_locals)
     literal_arrays = _literal_array_types(ir_func.block, code)
+    literal_elements = _literal_element_types(ir_func.block, code)
     local_interfaces: Dict[str, Set[Optional[str]]] = {}
     map_values: Dict[str, Optional[str]] = {}
     defs_of_web: Dict[int, List[int]] = {}
     for index, web in getattr(ir_func, "_web_of_def", {}).items():
         defs_of_web.setdefault(web, []).append(index)
+    names_by_reg: Dict[int, Set[str]] = {}
+    for local in ir_func.all_locals:
+        if local.reg_idx is not None:
+            names_by_reg.setdefault(local.reg_idx, set()).add(local.name)
     for local in ir_func.all_locals:
         if local.name in local_types and local.reg_idx is not None:
             node = ("r", func_core.findex.value, local.reg_idx)
@@ -3230,9 +3236,16 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                 local_types[local.name], typeargs.value_type(code, node)
             )
             map_values.setdefault(local.name, typeargs.value_type(code, node))
-            local_types[local.name] = typeargs.refine_array(
-                local_types[local.name], typeargs.element_type(code, func_core, local.reg_idx)
-            )
+            proposed = typeargs.element_type(code, func_core, local.reg_idx)
+            # Several variables can share one register and so its recovered element type; what a
+            # literal assigned to this one holds is evidence of its own.
+            held = literal_elements.get(local.name)
+            if (
+                proposed is not None
+                and len(names_by_reg.get(local.reg_idx, ())) <= 1
+                and not (held and held - {"?"} and held != {proposed})
+            ):
+                local_types[local.name] = typeargs.refine_array(local_types[local.name], proposed)
             if local.name in literal_arrays:
                 local_types[local.name] = typeargs.refine_array(
                     local_types[local.name], literal_arrays[local.name][len("Array<") : -1]
