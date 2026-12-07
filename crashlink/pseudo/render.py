@@ -536,7 +536,7 @@ def _receiver_text(expr: IRExpression, code: Bytecode, ir_function: Optional[IRF
         and not strip(text).startswith(("cast ", "(cast "))
     ):
         return f"({text} : {typeargs.refine_map(disasm._haxe_annotation(code, expr.get_type()), expr.map_value)})"
-    return text
+    return f"({text})" if _needs_receiver_parens(text) else text
 
 
 def _resolve_array_access(
@@ -2141,6 +2141,8 @@ def _generate_statements(
             ):
                 rhs_str = _expression_to_haxe(stmt.expr.right, code, ir_function)
                 output_lines.append(f"{indent}{access}{target_str} {_compound_ops[stmt.expr.op]} {rhs_str};")
+            elif isinstance(stmt.target, IRLocal) and strip(value_str) == strip(target_str):
+                pass  # the conversion that made it a different value is not in the source; `x = x` is an error
             else:
                 output_lines.append(f"{indent}{access}{target_str} = {value_str};")
 
