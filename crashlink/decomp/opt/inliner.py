@@ -2309,6 +2309,9 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         array access. Such a read must never migrate into a context that runs
         on fewer executions than the statement it came from (e.g. only one
         branch of a conditional), since the throw is observable behavior."""
+        if isinstance(expr, IRField) and isinstance(expr.target, IRConst):
+            # `Class.field`: a static read off the class global cannot be null or throw.
+            return expr.target.const_type != IRConst.ConstType.GLOBAL_OBJ
         if isinstance(expr, (IRField, IRArrayAccess)):
             return True
         if isinstance(expr, (IRCast, IRNeg, IRNot, IRTypeOf, IRTypeKind)):
