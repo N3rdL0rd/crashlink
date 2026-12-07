@@ -345,6 +345,10 @@ class IRFunction:
         self.cfg.build()
         self._enum_global_map = _cached_enum_global_map(code)
         self.ops = func.ops
+        # Per CFG node: registers read before written, and registers written; and the solved
+        # liveness at node entry (see `_live_in_mask`).
+        self._live_gen_kill: Dict[CFNode, Tuple[int, int]] = {}
+        self._live_in: Dict[CFNode, int] = {}
         # Depth of Trap regions currently being lifted; a backedge jump to the
         # enclosing loop header inside a trap is an explicit `continue` in the
         # source (Haxe's HL codegen is sensitive to it: without the continue a
@@ -2760,6 +2764,65 @@ class IRFunction:
             setattr(new_obj, k, self._clone_value(v, memo))
         return new_obj
 
+    @staticmethod
+    def _use_def_masks(op: Opcode) -> Tuple[int, int]:
+        """(registers `op` reads, register it overwrites) as bit masks."""
+        use = 0
+        for key, operand in op.df.items():
+            if key == "dst" and op.op not in ("Setref", "Incr", "Decr"):
+                continue
+            if isinstance(operand, Reg):
+                use |= 1 << operand.value
+            elif isinstance(operand, Regs):
+                for r in operand.value:
+                    use |= 1 << r.value
+        dst = op.df.get("dst")
+        define = 1 << dst.value if op.op != "Setref" and dst is not None else 0
+        return use, define
+
+    def _live_in_mask(self, node: CFNode) -> int:
+        """Registers whose incoming value some path from `node` reads before overwriting it.
+
+        A backward dataflow over the nodes reachable from `node`, solved once and cached:
+        liveness at a node is `gen | (live_out & ~kill)`. Each node already solved has every
+        successor solved too, so a later query only has to solve the nodes it newly reaches.
+        """
+        cache = self._live_in
+        if node in cache:
+            return cache[node]
+        fresh: List[CFNode] = []
+        pending = [node]
+        seen = {node}
+        while pending:
+            current = pending.pop()
+            fresh.append(current)
+            use_before_def = killed = 0
+            for op in current.ops:
+                use, define = self._use_def_masks(op)
+                use_before_def |= use & ~killed
+                killed |= define
+            self._live_gen_kill[current] = (use_before_def, killed)
+            for target, _ in current.branches:
+                if target not in seen and target not in cache:
+                    seen.add(target)
+                    pending.append(target)
+        for current in fresh:
+            cache[current] = self._live_gen_kill[current][0]
+        # Successors come later in discovery order, so sweeping it backwards converges quickly.
+        changed = True
+        while changed:
+            changed = False
+            for current in reversed(fresh):
+                gen, kill = self._live_gen_kill[current]
+                out = 0
+                for target, _ in current.branches:
+                    out |= cache[target]
+                live = gen | (out & ~kill)
+                if live != cache[current]:
+                    cache[current] = live
+                    changed = True
+        return cache[node]
+
     def _register_live_at(self, node: Optional[CFNode], reg: int) -> bool:
         """Whether any path reads the incoming register value before overwriting it.
 
@@ -2767,29 +2830,12 @@ class IRFunction:
         a meaningful merge operand; treating it as live would join branch
         aliases for it and keep grow-guard patterns from folding.
         """
+        if node is None:
+            return False
         reg_type = self.func.regs[reg].resolve(self.code)
         if isinstance(reg_type.definition, Void):
             return False
-        pending = [node] if node is not None else []
-        seen: Set[CFNode] = set()
-        while pending:
-            current = pending.pop()
-            if current in seen:
-                continue
-            seen.add(current)
-            for op in current.ops:
-                for key, operand in op.df.items():
-                    if key == "dst" and op.op not in ("Setref", "Incr", "Decr"):
-                        continue
-                    if isinstance(operand, Reg) and operand.value == reg:
-                        return True
-                    if isinstance(operand, Regs) and any(r.value == reg for r in operand.value):
-                        return True
-                if op.op != "Setref" and "dst" in op.df and op.df["dst"].value == reg:
-                    break
-            else:
-                pending.extend(target for target, _ in current.branches)
-        return False
+        return bool(self._live_in_mask(node) >> reg & 1)
 
     def _branch_falls_through(self, block: IRBlock) -> bool:
         if not block.statements:
