@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, cast
 
 from ... import disasm
@@ -44,7 +45,7 @@ from . import (
     TraversingIROptimizer,
     _has_observable_effects,
 )
-from .inliner import _ScopedLocalLifetime
+from .inliner import IRMentionIndex, _ScopedLocalLifetime
 
 # ============================================================================
 # strings
@@ -92,7 +93,7 @@ class IRStringIntConcatOptimizer(TraversingIROptimizer):
     """
 
     def optimize(self) -> None:
-        lifetime = _ScopedLocalLifetime(self.func.block)
+        lifetime = _ScopedLocalLifetime(self.func.block, indexed=True)
         candidates = []
         references = []
         pending: List[IRStatement] = [self.func.block]
@@ -116,9 +117,7 @@ class IRStringIntConcatOptimizer(TraversingIROptimizer):
         private = []
         prefiltered: List[Tuple[IRBlock, int, IRAssign, IRAssign, IRAssign, Tuple[IRLocal, ...]]] = []
         for block, index, reference, conversion, allocation in candidates:
-            if any(
-                occurrences[id(node)] != 1 for node in (reference, conversion, allocation, reference.expr)
-            ):
+            if any(occurrences[id(node)] != 1 for node in (reference, conversion, allocation, reference.expr)):
                 continue
             scratch = (reference.target, conversion.target, reference.expr.target)
             # Distinct storage is essential: neither the native result nor the
@@ -140,10 +139,11 @@ class IRStringIntConcatOptimizer(TraversingIROptimizer):
             for block, _, reference, conversion, allocation, _ in prefiltered:
                 for stmt in (reference, conversion, allocation):
                     self._collect_ids(stmt, ignorable)
+            mentions = IRMentionIndex(self.func.block, ignorable)
             alive = [
                 c
                 for c in prefiltered
-                if all(self._scratch_dead(lifetime, c[0], c[1], local, ignorable) for local in c[5])
+                if all(self._scratch_dead(lifetime, mentions, c[0], c[1], local, ignorable) for local in c[5])
             ]
             if len(alive) == len(prefiltered):
                 break
@@ -190,7 +190,13 @@ class IRStringIntConcatOptimizer(TraversingIROptimizer):
             IRStringIntConcatOptimizer._collect_ids(child, out)
 
     def _scratch_dead(
-        self, lifetime: _ScopedLocalLifetime, block: IRBlock, index: int, local: IRLocal, ignorable: Set[int]
+        self,
+        lifetime: _ScopedLocalLifetime,
+        mentions: IRMentionIndex,
+        block: IRBlock,
+        index: int,
+        local: IRLocal,
+        ignorable: Set[int],
     ) -> bool:
         """Whether `local` holds nothing a later statement reads after the conversion at `index`.
 
@@ -201,43 +207,33 @@ class IRStringIntConcatOptimizer(TraversingIROptimizer):
         if lifetime.dead_after(block, index, local):
             return True
 
-        def mentions(node: IRStatement) -> bool:
+        def mentioned_in(node: IRStatement) -> bool:
             if id(node) in ignorable:
                 return False
             if isinstance(node, IRUnliftedOpcode):
                 return True
             if isinstance(node, IRLocal):
                 return lifetime.aliases(node, local)
-            return any(mentions(child) for child in node.get_children())
+            return any(mentioned_in(child) for child in node.get_children())
 
-        def outside(node: IRStatement) -> bool:
-            """Whether code other than this block's own reads the register: a conversion folded away
-            reads nothing, and a plain write elsewhere (the next use of a shared register) observes nothing."""
-            if node is block or id(node) in ignorable:
-                return False
-            if isinstance(node, IRBlock):
-                return any(outside(stmt) for stmt in node.statements)
-            if isinstance(node, IRAssign) and isinstance(node.target, IRLocal):
-                return outside(node.expr)
-            if isinstance(node, IRLocal):
-                return lifetime.aliases(node, local)
-            if isinstance(node, IRUnliftedOpcode):
-                return True
-            return any(outside(child) for child in node.get_children())
-
-        if outside(self.func.block):
+        # Code other than this block's own that reads the register: a conversion folded away
+        # reads nothing, and a plain write elsewhere (the next use of a shared register) observes nothing.
+        if mentions.read_outside(block, local, lifetime.aliases):
             return False
         statements = block.statements
-        if any(mentions(stmt) for stmt in statements[index + 1 :]):
+        span = mentions.span(block)
+        if span is None:
             return False
-        for stmt in statements[: index + 1]:
-            if (
-                isinstance(stmt, IRAssign)
-                and isinstance(stmt.target, IRLocal)
-                and lifetime.aliases(stmt.target, local)
-            ):
-                return not mentions(stmt.expr)
-            if mentions(stmt):
+        first, end, starts = span
+        after = starts[index + 1] if index + 1 < len(starts) else end
+        if mentions.first_mention(local, after, end, lifetime.aliases) is not None:
+            return False
+        found = mentions.first_mention(local, first, after, lifetime.aliases)
+        mentioning = bisect_right(starts, found) - 1 if found is not None else -1
+        for position, stmt in enumerate(statements[: index + 1]):
+            if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal) and lifetime.aliases(stmt.target, local):
+                return not mentioned_in(stmt.expr)
+            if position == mentioning:
                 return False
         return True  # only statements that go away with the conversions touch it
 
@@ -423,11 +419,7 @@ class IRStringAllocOptimizer(TraversingIROptimizer):
                     if bytes_idx is None and self._match_bytes_assign(nxt, local) is not None:
                         bytes_idx = j
                         continue
-                    if (
-                        bytes_idx is not None
-                        and len_idx is None
-                        and self._match_length_assign(nxt, local) is not None
-                    ):
+                    if bytes_idx is not None and len_idx is None and self._match_length_assign(nxt, local) is not None:
                         len_idx = j
                         break
                     if self._statement_touches_local(nxt, local):
@@ -446,9 +438,7 @@ class IRStringAllocOptimizer(TraversingIROptimizer):
                     # or length expression is reassigned between the allocation and
                     # the field writes (e.g. String.fromUCS2 computes the length
                     # after creating the empty string).
-                    free_names = self._collect_free_locals(bytes_expr) | self._collect_free_locals(
-                        length_expr
-                    )
+                    free_names = self._collect_free_locals(bytes_expr) | self._collect_free_locals(length_expr)
                     free_names.discard(local.name)
                     safe = True
                     for k in range(i + 1, len_idx):
@@ -517,11 +507,7 @@ class IRTraceOptimizer(TraversingIROptimizer):
             made_change = False
             statements = block.statements
             for idx, stmt in enumerate(statements):
-                if (
-                    isinstance(stmt, IRConditional)
-                    and stmt.true_block is not None
-                    and stmt.false_block is not None
-                ):
+                if isinstance(stmt, IRConditional) and stmt.true_block is not None and stmt.false_block is not None:
                     if self._collapse_branched(block, idx):
                         made_change = True
                         break
@@ -534,9 +520,7 @@ class IRTraceOptimizer(TraversingIROptimizer):
                 trace_stmt, consumed = match
                 trace_stmt.adopt(*(statements[k] for k in sorted(consumed)))
                 block.statements = [
-                    trace_stmt if k == idx else s
-                    for k, s in enumerate(statements)
-                    if k == idx or k not in consumed
+                    trace_stmt if k == idx else s for k, s in enumerate(statements) if k == idx or k not in consumed
                 ]
                 made_change = True
                 break
@@ -597,11 +581,7 @@ class IRTraceOptimizer(TraversingIROptimizer):
             return None
         # The position object must be dead after the call; a surviving reader
         # would lose the object the collapse deletes.
-        if any(
-            self._is_live(stmts, idx, target, consumed)
-            for target in pos_targets
-            if isinstance(target, IRLocal)
-        ):
+        if any(self._is_live(stmts, idx, target, consumed) for target in pos_targets if isinstance(target, IRLocal)):
             if DEBUG:
                 dbg_print(f"[TraceOpt] Refused trace at {idx}: position object outlives the call")
             return None
@@ -791,9 +771,7 @@ class IRTraceOptimizer(TraversingIROptimizer):
     #: Expression shapes HL emits while materializing trace's argument array.
     _SCAFFOLD_EXPRS = (IRConst, IRCast, IRLocal, IRRefNew, IRArrayLiteral)
 
-    def _sweep_dead_scaffold(
-        self, stmts: List[IRStatement], start: int, end: int, consumed: Set[int]
-    ) -> None:
+    def _sweep_dead_scaffold(self, stmts: List[IRStatement], start: int, end: int, consumed: Set[int]) -> None:
         """Consume window temporaries that no surviving statement reads."""
         # A temp can only be seen dead once its own consumers are consumed, so
         # repeat until the window stops shrinking.
@@ -874,11 +852,7 @@ class IRTraceOptimizer(TraversingIROptimizer):
             # Switches, try/catch and anything else carrying blocks: the parts
             # evaluated before them are reads, and a redefinition inside one
             # arm is not guaranteed to happen, so it never counts as a kill.
-            if any(
-                self._reads_local(child, local)
-                for child in stmt.get_children()
-                if not isinstance(child, IRBlock)
-            ):
+            if any(self._reads_local(child, local) for child in stmt.get_children() if not isinstance(child, IRBlock)):
                 return True
             return True if any(self._scan_local(block, local) for block in nested) else None
         return True if self._reads_local(stmt, local) else None
@@ -1165,11 +1139,7 @@ class IRStringConcatFolder(TraversingIROptimizer):
             return None
 
         first = statements[start]
-        if not (
-            isinstance(first, IRAssign)
-            and isinstance(first.target, IRLocal)
-            and self._is_string_expr(first.expr)
-        ):
+        if not (isinstance(first, IRAssign) and isinstance(first.target, IRLocal) and self._is_string_expr(first.expr)):
             return None
 
         temp = first.target
@@ -1345,9 +1315,7 @@ class IRStringConcatFolder(TraversingIROptimizer):
         if isinstance(expr, IRStringConvert):
             return IRStringConvert(self.func.code, self._resolve_part(expr.value, live, used_defs))
         if isinstance(expr, IRCast):
-            return IRCast(
-                self.func.code, expr.target_type_idx, self._resolve_part(expr.expr, live, used_defs)
-            )
+            return IRCast(self.func.code, expr.target_type_idx, self._resolve_part(expr.expr, live, used_defs))
         return expr
 
     def _substitute_use(self, stmt: IRStatement, temp: IRLocal, value: IRExpression) -> Optional[IRStatement]:
@@ -1461,9 +1429,7 @@ class IRStringConcatFolder(TraversingIROptimizer):
             return not self._has_effects(expr.array) and not self._has_effects(expr.index)
         return False
 
-    def _read_reaches_next_add(
-        self, statements: List[IRStatement], i: int, temp: IRLocal, read_temp: IRLocal
-    ) -> bool:
+    def _read_reaches_next_add(self, statements: List[IRStatement], i: int, temp: IRLocal, read_temp: IRLocal) -> bool:
         """Whether the value of `read_temp` reaches the next `temp =
         String.__add__(temp, ...)` link through only pure wrapper defs (casts,
         primitive string-converts) in between — so inlining the read into that
@@ -1704,9 +1670,7 @@ class IRStringAllocInliner(TraversingIROptimizer):
             return None
         assign = statements[start]
         if not (
-            isinstance(assign, IRAssign)
-            and isinstance(assign.target, IRLocal)
-            and self._is_alloc_call(assign.expr)
+            isinstance(assign, IRAssign) and isinstance(assign.target, IRLocal) and self._is_alloc_call(assign.expr)
         ):
             return None
         temp = assign.target
@@ -1752,9 +1716,7 @@ class IRStringAllocInliner(TraversingIROptimizer):
         if expr == local:
             return True
         return any(
-            self._expr_contains(child, local)
-            for child in expr.get_children()
-            if isinstance(child, IRExpression)
+            self._expr_contains(child, local) for child in expr.get_children() if isinstance(child, IRExpression)
         )
 
     def _read_after(self, statements: list, idx: int, local: IRLocal) -> bool:
