@@ -23,9 +23,15 @@ from .hierarchy import (
     _erased_parameters,
     _overrides_super,
 )
-from .members import ModuleDeclaration, _implements_clause, _implemented_properties, class_field_lines
+from .members import (
+    ModuleDeclaration,
+    _implements_clause,
+    _implemented_properties,
+    class_field_lines,
+    _collect_anonymous_functions,
+)
 from .render import _expression_to_haxe, _generate_function_pseudo_mapped
-from .classes import _interface_pseudo, _class_body
+from .classes import _interface_pseudo, _class_body, _prepare_closures
 
 
 def pseudo(ir_func: IRFunction) -> str:
@@ -48,6 +54,11 @@ def pseudo_oplines(ir_func: IRFunction) -> Tuple[str, Dict[int, int]]:
 def _pseudo_wrapped(ir_func: IRFunction) -> Tuple[str, Dict[int, int], int]:
     """The wrapped text, the opcode→line map, and how many lines of the text the wrapper
     takes before the function body starts (its last line closes the wrapper)."""
+    if isinstance(ir_func.func, Function) and not hasattr(ir_func, "_inline_closure_bodies"):
+        # The closures this function creates render as the lambdas they came from, as in a class.
+        anonymous = _collect_anonymous_functions(ir_func.block, ir_func.code)
+        if anonymous:
+            _prepare_closures(ir_func.code, [ir_func], anonymous)
     function_body_str, op_to_line = _generate_function_pseudo_mapped(ir_func)
 
     full_name = ir_func.code.full_func_name(ir_func.func)

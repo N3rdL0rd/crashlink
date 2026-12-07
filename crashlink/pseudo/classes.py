@@ -447,6 +447,83 @@ def _interface_pseudo(code: Bytecode, interface: typeinit.Interface, name: str, 
     return disasm.source_paths("\n".join(lines))
 
 
+def _prepare_closures(
+    code: Bytecode,
+    ir_funcs: List[IRFunction],
+    anon_funcs: Dict[int, "Function"],
+    containing: Optional["IRClass"] = None,
+) -> Tuple[Dict[int, IRFunction], Set[int]]:
+    """Decompile the anonymous functions `ir_funcs` reference (and those they reference) and
+    attach the shared closure state that lets a function render its closures as the lambdas
+    they came from. Returns the helper IRs by findex and the set that ends up inlined, which
+    is only complete once `ir_funcs` have been rendered."""
+    helper_irs: Dict[int, IRFunction] = {}
+    pending = list(anon_funcs.values())
+    while pending:
+        func = pending.pop()
+        findex = func.findex.value
+        if findex in helper_irs:
+            continue
+        helper_ir = IRFunction(code, func)
+        recover_closure_param_elem_types(helper_ir)
+        helper_irs[findex] = helper_ir
+        pending.extend(_collect_anonymous_functions(helper_ir.block, code).values())
+
+    # Closures whose body is a single expression are rendered at the point they
+    # are created; the rest stay lifted helpers.
+    inline_bodies: Dict[int, Tuple[List[str], str]] = {}
+    optional_adapters: Dict[int, List[bool]] = {}
+    return_adapters: Set[int] = set()
+    ctx_bodies: Dict[int, Tuple[List[str], str]] = {}
+    inlined: Set[int] = set()
+    for ir_func in ir_funcs + list(helper_irs.values()):
+        setattr(ir_func, "_inline_closure_bodies", inline_bodies)
+        setattr(ir_func, "_helper_irs", helper_irs)
+        setattr(ir_func, "_optional_adapters", optional_adapters)
+        setattr(ir_func, "_return_adapters", return_adapters)
+        setattr(ir_func, "_inlined_closures", inlined)
+        setattr(ir_func, "_ctx_closure_bodies", ctx_bodies)
+    # A closure is created inside the one that encloses it and so has the higher findex; rendering
+    # the inner ones first lets the outer body embed them as lambdas too.
+    for findex, helper_ir in sorted(helper_irs.items(), reverse=True):
+        if containing is not None:
+            setattr(helper_ir, "_containing_class", containing)
+        setattr(helper_ir, "_force_static", True)
+        setattr(helper_ir, "_anon_name", f"__anon_{findex}")
+        helper_sig = helper_ir.func.type.resolve(code).definition
+        if isinstance(helper_sig, Fun) and helper_sig.args and helper_ir.locals:
+            first = helper_sig.args[0].resolve(code).definition
+            if isinstance(first, Enum) and first.name.value == 0:
+                setattr(helper_ir, "_ctx_param_name", helper_ir.locals[0].name)
+        # A closure nested in this one that captured the same variables is bound to them first, so
+        # that this body reads as the lambda it came from.
+        _collapse_adapter_guards(helper_ir)
+        _hoist_closure_contexts(helper_ir, ctx_bodies)
+        ctx_body = _closure_context_body(helper_ir)
+        if ctx_body is not None:
+            ctx_bodies[findex] = ctx_body
+        body = _closure_inline_body(helper_ir)
+        optional = _optional_ref_adapter(helper_ir) if body is None else None
+        if optional is not None:
+            optional_adapters[findex] = optional
+        elif body is None and _void_return_adapter(helper_ir):
+            return_adapters.add(findex)
+        if body is not None:
+            inline_bodies[findex] = body
+    for ir_func in ir_funcs:
+        for name, helpers in _find_capture_boxes(ir_func, helper_irs).items():
+            setattr(ir_func, "_unboxed_captures", getattr(ir_func, "_unboxed_captures", frozenset()) | {name})
+            for helper_ir in helpers:
+                setattr(helper_ir, "_unboxed_captures", frozenset({name}))
+                body = _closure_inline_body(helper_ir)
+                if body is not None:
+                    inline_bodies[helper_ir.func.findex.value] = body
+    for ir_func in ir_funcs:
+        _collapse_adapter_guards(ir_func)
+        _hoist_closure_contexts(ir_func, ctx_bodies)
+    return helper_irs, inlined
+
+
 def _class_body(
     ir_class: "IRClass", emitted_enums: Optional[Set[int]] = None, module: Optional[ModuleDeclaration] = None
 ) -> Tuple[str, Set[str], Optional[str]]:
@@ -546,72 +623,8 @@ def _class_body(
                 func = next((f for f in code.functions if f.findex.value == findex), None)
                 if func is not None:
                     anon_funcs[findex] = func
-    helper_irs: Dict[int, IRFunction] = {}
-    pending = list(anon_funcs.values())
-    while pending:
-        func = pending.pop()
-        findex = func.findex.value
-        if findex in helper_irs:
-            continue
-        helper_ir = IRFunction(code, func)
-        recover_closure_param_elem_types(helper_ir)
-        helper_irs[findex] = helper_ir
-        pending.extend(_collect_anonymous_functions(helper_ir.block, code).values())
+    helper_irs, inlined = _prepare_closures(code, static_methods + methods, anon_funcs, ir_class)
     all_methods = static_methods + methods + list(helper_irs.values())
-
-    # Closures whose body is a single expression are rendered at the point they
-    # are created; the rest stay lifted helpers. Which ones actually got
-    # inlined is only known after the methods render, so the helper emission
-    # below consults `inlined`.
-    inline_bodies: Dict[int, Tuple[List[str], str]] = {}
-    optional_adapters: Dict[int, List[bool]] = {}
-    return_adapters: Set[int] = set()
-    ctx_bodies: Dict[int, Tuple[List[str], str]] = {}
-    inlined: Set[int] = set()
-    for ir_func in static_methods + methods + list(helper_irs.values()):
-        setattr(ir_func, "_inline_closure_bodies", inline_bodies)
-        setattr(ir_func, "_helper_irs", helper_irs)
-        setattr(ir_func, "_optional_adapters", optional_adapters)
-        setattr(ir_func, "_return_adapters", return_adapters)
-        setattr(ir_func, "_inlined_closures", inlined)
-        setattr(ir_func, "_ctx_closure_bodies", ctx_bodies)
-    # A closure is created inside the one that encloses it and so has the higher findex; rendering
-    # the inner ones first lets the outer body embed them as lambdas too.
-    for findex, helper_ir in sorted(helper_irs.items(), reverse=True):
-        setattr(helper_ir, "_containing_class", ir_class)
-        setattr(helper_ir, "_force_static", True)
-        setattr(helper_ir, "_anon_name", f"__anon_{findex}")
-        helper_sig = helper_ir.func.type.resolve(code).definition
-        if isinstance(helper_sig, Fun) and helper_sig.args and helper_ir.locals:
-            first = helper_sig.args[0].resolve(code).definition
-            if isinstance(first, Enum) and first.name.value == 0:
-                setattr(helper_ir, "_ctx_param_name", helper_ir.locals[0].name)
-        # A closure nested in this one that captured the same variables is bound to them first, so
-        # that this body reads as the lambda it came from.
-        _collapse_adapter_guards(helper_ir)
-        _hoist_closure_contexts(helper_ir, ctx_bodies)
-        ctx_body = _closure_context_body(helper_ir)
-        if ctx_body is not None:
-            ctx_bodies[findex] = ctx_body
-        body = _closure_inline_body(helper_ir)
-        optional = _optional_ref_adapter(helper_ir) if body is None else None
-        if optional is not None:
-            optional_adapters[findex] = optional
-        elif body is None and _void_return_adapter(helper_ir):
-            return_adapters.add(findex)
-        if body is not None:
-            inline_bodies[findex] = body
-    for ir_func in static_methods + methods:
-        for name, helpers in _find_capture_boxes(ir_func, helper_irs).items():
-            setattr(ir_func, "_unboxed_captures", getattr(ir_func, "_unboxed_captures", frozenset()) | {name})
-            for helper_ir in helpers:
-                setattr(helper_ir, "_unboxed_captures", frozenset({name}))
-                body = _closure_inline_body(helper_ir)
-                if body is not None:
-                    inline_bodies[helper_ir.func.findex.value] = body
-    for ir_func in static_methods + methods:
-        _collapse_adapter_guards(ir_func)
-        _hoist_closure_contexts(ir_func, ctx_bodies)
 
     # Collect natives, std functions, referenced classes and referenced enums.
     natives: List[Native] = []
