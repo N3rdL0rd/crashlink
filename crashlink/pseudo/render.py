@@ -2650,6 +2650,8 @@ def _generate_statements(
         elif isinstance(stmt, IRContinue):
             output_lines.append(f"{indent}continue;")
 
+        elif isinstance(stmt, IRBoundClosure):
+            pass  # a closure made and dropped (the value of a `try` used as a statement) has no effect
         elif isinstance(stmt, IRExpression):  # e.g. a standalone IRCall not assigned
             expr_str = _expression_to_haxe(stmt, code, ir_function)
             if expr_str:  # elided redundant calls (e.g. double ctor) render as ""
