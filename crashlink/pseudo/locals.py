@@ -504,20 +504,24 @@ def _plan_declarations(
         # The erased array base (what `slice` is typed to return) cannot hold an `Array<T>` in Haxe.
         if type_str in ("hl.types.ArrayBase", "hl.types.ArrayAccess"):
             type_str = "Dynamic"
-        if assigned_before_use:
-            output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str};")
-            continue
+        # Haxe's own definite-assignment analysis is narrower than ours (a value assigned by the
+        # try body or by every arm of a lowered switch is not seen as assigned), so even a variable
+        # proven assigned before use is initialised: the value is never observed.
         default_init = {
             "Int": "0",
+            "UInt": "0",
             "Float": "0.0",
+            "Single": "0.0",
             "Bool": "false",
-            "String": '""',
+            "String": '""' if not assigned_before_use else "null",
             "Dynamic": "null",
         }.get(type_str)
         if type_str.startswith("Array<"):
-            default_init = "[]"
-        init = f" = {default_init}" if default_init is not None else ""
-        output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str}{init};")
+            default_init = "[]" if not assigned_before_use else "null"
+        if default_init is None:
+            nullable = "<" in type_str or "->" in type_str or type_str.startswith(("{", "("))
+            default_init = "null" if nullable else "cast null"
+        output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str} = {default_init};")
 
 
 def _has_explicit_assignment(local_name: str, stmt: IRStatement) -> bool:

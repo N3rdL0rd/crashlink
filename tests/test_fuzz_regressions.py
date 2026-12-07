@@ -39,7 +39,28 @@ class Probe {
         return -1 - (a + haxe.Int64.parseString("5"));
     }
 
+    static function thr(n:Int):Int {
+        if (n > 5) throw "big";
+        return n;
+    }
+
+    static function tryValue(n:Int):Int {
+        var m:Map<String, Int> = try {
+            var q = new Map<String, Int>();
+            q.set("a", thr(n));
+            q;
+        } catch (e:Dynamic) {
+            var q = new Map<String, Int>();
+            q.set("b", 1);
+            q;
+        };
+        var total = 0;
+        for (k in m.keys()) total += m.get(k);
+        return total;
+    }
+
     static function main() {
+        Sys.println(tryValue(3) + tryValue(9));
         Sys.println(copies());
         Sys.println(haxe.Int64.toStr(wide(haxe.Int64.make(1, 2))));
         var s = "$" + "5";
