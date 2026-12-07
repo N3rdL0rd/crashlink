@@ -35,8 +35,13 @@ class Probe {
         return d.get("a").length;
     }
 
+    static function wide(a:haxe.Int64):haxe.Int64 {
+        return -1 - (a + haxe.Int64.parseString("5"));
+    }
+
     static function main() {
         Sys.println(copies());
+        Sys.println(haxe.Int64.toStr(wide(haxe.Int64.make(1, 2))));
         var s = "$" + "5";
         Sys.println(("a=" + s).length);
         Sys.println(S + T + slices([1, 2], 3).length + nested([["q"]], 0));

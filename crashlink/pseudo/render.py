@@ -820,6 +820,8 @@ def _render_expression(
                 f"({text} : Int)" if _is_dynamic_int_read(operand) else text
                 for operand, text in ((expr.left, left), (expr.right, right))
             )
+        if expr.get_type().kind.value == Type.Kind.I64.value:
+            left, right = _type_i64_literals(expr.left, expr.right, left, right)
         return f"{left} {symbol} {right}"
 
     elif isinstance(expr, IRNeg):
