@@ -1847,9 +1847,17 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             return False
         if self._use_is_speculative(stmt):
             return False
-        return self._count_local_reads(stmt, local) == self._count_local_reads(self.func.block, local)
+        # Whether any read lies outside `stmt`: the first one found settles it.
+        return self._count_local_reads(self.func.block, local, None, stmt, True) == 0
 
-    def _count_local_reads(self, stmt: IRStatement, local: IRLocal, _visited: Optional[Set[int]] = None) -> int:
+    def _count_local_reads(
+        self,
+        stmt: IRStatement,
+        local: IRLocal,
+        _visited: Optional[Set[int]] = None,
+        _skip: Optional[IRStatement] = None,
+        _first: bool = False,
+    ) -> int:
         """Count read occurrences of `local` within `stmt`, recursing into
         nested blocks. Unlike `_stmt_contains_local` (which just answers "does
         this statement touch it anywhere", so an IRConditional whose condition
@@ -1858,13 +1866,17 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         "one remaining use" from "several"."""
         if _visited is None:
             _visited = set()
+        if _skip is not None and stmt is _skip:
+            return 0
         if isinstance(stmt, IRBlock):
             if id(stmt) in _visited:
                 return 0
             _visited.add(id(stmt))
             count = 0
             for s in stmt.statements:
-                count += self._count_local_reads(s, local, _visited)
+                count += self._count_local_reads(s, local, _visited, _skip, _first)
+                if _first and count:
+                    break
             return count
 
         count = 0
@@ -1892,7 +1904,9 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
 
         for child in stmt.get_children():
             if isinstance(child, IRBlock):
-                count += self._count_local_reads(child, local, _visited)
+                count += self._count_local_reads(child, local, _visited, _skip, _first)
+                if _first and count:
+                    break
         return count
 
     def _has_nontrivial_computation(self, expr: IRExpression) -> bool:
