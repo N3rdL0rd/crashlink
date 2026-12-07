@@ -728,6 +728,7 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
         super().__init__(function)
         self._user_variable_names: Set[str] = set()
         self._user_reg_indices: Set[int] = set()
+        self._outer_loop_of_block: Optional[Dict[int, Optional[IRStatement]]] = None
         if self.func.func.has_debug and self.func.func.assigns:
             for name_ref, op_idx in self.func.func.assigns:
                 self._user_variable_names.add(name_ref.resolve(self.func.code))
@@ -933,21 +934,43 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                     return found
             return None
 
-        loop = find(self.func.block, None)
+        # Each block's outermost loop is learned for the whole function in one walk. Passes here do
+        # not move blocks between loops, so the map holds for the pass; a block it does not know
+        # (one made since) is searched for.
+        if self._outer_loop_of_block is None:
+            self._outer_loop_of_block = {}
+            walk: List[Tuple[IRStatement, Optional[IRStatement]]] = [(self.func.block, None)]
+            while walk:
+                node, enclosing = walk.pop()
+                if isinstance(node, IRBlock):
+                    self._outer_loop_of_block.setdefault(id(node), enclosing)
+                inner = enclosing if enclosing is not None else (node if isinstance(node, loops) else None)
+                # Children are pushed in reverse so the first occurrence in tree order wins.
+                walk.extend((child, inner) for child in reversed(node.get_children()))
+        if id(block) in self._outer_loop_of_block:
+            loop = self._outer_loop_of_block[id(block)]
+        else:
+            loop = find(self.func.block, None)
         if loop is None:
             return False
 
+        # Only locals compare structurally; every other node is skipped by identity.
+        skip_ids = {id(s) for s in skip}
+        skip_locals = [s for s in skip if isinstance(s, IRLocal)]
+
         def reads(node: IRStatement) -> bool:
-            if node in skip:
+            if id(node) in skip_ids:
                 return False
+            if isinstance(node, IRLocal):
+                if skip_locals and any(node == s for s in skip_locals):
+                    return False
+                return node == local or node.same_register(local)
             if isinstance(node, IRAssign):
                 if isinstance(node.target, (IRField, IRArrayAccess)) and self._expr_contains_local(node.target, local):
                     return True
                 return self._expr_contains_local(node.expr, local) or any(
                     reads(child) for child in node.get_children() if child is not node.target and child is not node.expr
                 )
-            if isinstance(node, IRLocal):
-                return node == local or node.same_register(local)
             return any(reads(child) for child in node.get_children())
 
         return reads(loop)
