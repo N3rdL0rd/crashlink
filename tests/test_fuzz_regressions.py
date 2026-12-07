@@ -27,7 +27,16 @@ class Probe {
         return n + v1.length;
     }
 
+    static function copies():Int {
+        var m:Map<String, String> = new Map<String, String>();
+        m.set("a", "bb");
+        var c = m.copy();
+        var d:Map<String, String> = c.copy();
+        return d.get("a").length;
+    }
+
     static function main() {
+        Sys.println(copies());
         var s = "$" + "5";
         Sys.println(("a=" + s).length);
         Sys.println(S + T + slices([1, 2], 3).length + nested([["q"]], 0));

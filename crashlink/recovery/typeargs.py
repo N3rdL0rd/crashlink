@@ -744,6 +744,8 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                         value = args[2]
                         if _boxed_by_to_dyn(func, index, value):
                             note(node, regs[value])
+                    elif method == "copy" and "dst" in df and regs[df["dst"].value] in map_types:
+                        union(node, ("r", findex, df["dst"].value))
                     elif method == "get" and "dst" in df and index + 1 < len(func.ops):
                         follow = func.ops[index + 1]
                         if follow.op == "UnsafeCast" and follow.df["src"].value == df["dst"].value:
