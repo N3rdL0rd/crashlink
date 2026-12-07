@@ -3844,20 +3844,48 @@ class IREnumConstructorFolder(TraversingIROptimizer):
                         new_statements.extend(stmts[i : first - 1])
                         i = first - 1
                     j = i + 1
-                    while (
-                        j < len(stmts)
-                        and isinstance(stmts[j], IRAssign)
-                        and isinstance(cast(IRAssign, stmts[j]).target, IREnumField)
-                        and cast(IREnumField, cast(IRAssign, stmts[j]).target).value == stmt.target
-                        and cast(IREnumField, cast(IRAssign, stmts[j]).target).field_name in field_names
-                        and cast(IREnumField, cast(IRAssign, stmts[j]).target).field_name not in collected
-                    ):
-                        field_stmt = cast(IRAssign, stmts[j])
-                        collected[cast(IREnumField, field_stmt.target).field_name] = field_stmt.expr
-                        j += 1
+                    stores: List[IRStatement] = []
+                    hoisted: List[IRStatement] = []
+
+                    def is_store(candidate: IRStatement) -> bool:
+                        return (
+                            isinstance(candidate, IRAssign)
+                            and isinstance(candidate.target, IREnumField)
+                            and candidate.target.value == stmt.target
+                            and candidate.target.field_name in field_names
+                            and candidate.target.field_name not in collected
+                        )
+
+                    while True:
+                        while j < len(stmts) and is_store(stmts[j]):
+                            field_stmt = cast(IRAssign, stmts[j])
+                            collected[cast(IREnumField, field_stmt.target).field_name] = field_stmt.expr
+                            stores.append(field_stmt)
+                            j += 1
+                        if len(collected) == len(field_names):
+                            break
+                        # Further stores may follow statements that never touch the value (they
+                        # compute the next field). A value already collected is read where the
+                        # constructor now stands instead, so it must be a plain local or constant
+                        # that none of those statements mention.
+                        k = j
+                        while k < len(stmts) and not _mentions_local(stmts[k], stmt.target):
+                            k += 1
+                        if k == j or k >= len(stmts) or not is_store(stmts[k]):
+                            break
+                        between = stmts[j:k]
+                        if not all(
+                            isinstance(value, IRConst)
+                            or (isinstance(value, IRLocal) and not any(_mentions_local(s, value) for s in between))
+                            for value in collected.values()
+                        ):
+                            break
+                        hoisted.extend(between)
+                        j = k
                     if len(collected) == len(field_names):
                         stmt.expr.args = [collected[n] for n in field_names]
-                        stmt.adopt(*stmts[i + 1 : j])
+                        stmt.adopt(*stores)
+                        new_statements.extend(hoisted)
                         new_statements.append(stmt)
                         i = j
                         continue
