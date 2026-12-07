@@ -3451,7 +3451,7 @@ def _collect_static_field_inits(code: Bytecode) -> Dict[int, Dict[str, str]]:
                 gtype = code.global_types[gi].resolve(code)
                 if isinstance(gtype.definition, Obj) and gtype.definition.name.resolve(code) == "String":
                     const_strings[gi] = (
-                        '"' + code.strings.value[const.fields[0].value].replace('"', '\\"') + '"'
+                        '"' + disasm._escape_str(code.strings.value[const.fields[0].value], '"') + '"'
                     )
     except Exception:
         pass
@@ -3512,7 +3512,7 @@ def _collect_static_field_inits(code: Bytecode) -> Dict[int, Dict[str, str]]:
             elif op.op == "String":
                 try:
                     s = op.df["ptr"].resolve(code)
-                    reg_value[dst.value] = '"' + str(s).replace('"', '\\"') + '"'
+                    reg_value[dst.value] = '"' + disasm._escape_str(str(s), '"') + '"'
                     reg_refs.pop(dst.value, None)
                 except Exception:
                     reg_value.pop(dst.value, None)
