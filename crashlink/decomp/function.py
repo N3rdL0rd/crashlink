@@ -1155,6 +1155,18 @@ class IRFunction:
         lines.append("}")
         return "\n".join(lines)
 
+    def _is_staging_register(self, name: str, reg: int, op_index: int, reg_assigns: List[List[str]]) -> bool:
+        """Whether `reg`, named `name` by the debug info at `op_index`, only stages a value for the
+        variable's own register: a reassignment builds its value in a fresh register and copies it
+        over, so the source variable (still read while the value is built) is the other one."""
+        homes = {other for other, names in enumerate(reg_assigns) if name in names and other != reg}
+        if not homes:
+            return False
+        for op in self.ops[op_index + 1 :]:
+            if op.op == "Mov" and op.df["src"].value == reg and op.df["dst"].value in homes:
+                return True
+        return False
+
     def _name_locals(self) -> None:
         """Name locals based on debug info"""
         reg_assigns: List[List[str]] = [[] for _ in self.func.regs]
@@ -1186,6 +1198,8 @@ class IRFunction:
                     pass
                 if reg is not None:
                     name = _source_local_name(self.code, assign[0].resolve(self.code))
+                    if self._is_staging_register(name, reg, val, reg_assigns):
+                        continue
                     if name not in reg_assigns[reg]:
                         reg_assigns[reg].append(name)
         if self.func.assigns and self.func.has_debug:

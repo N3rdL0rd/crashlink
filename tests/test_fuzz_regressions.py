@@ -231,3 +231,9 @@ def test_enum_switch_on_a_variable_declared_dynamic_and_null_coalescing_on_null(
     # register also holds other types (declared Dynamic, so the constructors in the cases are
     # unresolvable), and an `x ?? n` whose left side folded to null.
     _behaves_like_the_original(tmp_path, "FuzzEnumSwitchOnShared")
+
+
+def test_reassigned_variable_read_while_its_new_value_is_built(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 3098): `v = {..., inner: v.inner}` builds the new object in a
+    # fresh register the debug info also names `v`, while the old `v` is still read.
+    _behaves_like_the_original(tmp_path, "FuzzReassignedObject")
