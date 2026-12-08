@@ -10,7 +10,7 @@ import re
 from typing import Optional, List, Set, Dict, FrozenSet, Tuple, Union, Iterator
 from .doc import mark
 from .symbols import SymbolRef
-from ..core import Bytecode, Obj, Function, is_static_name, gIndex
+from ..core import Bytecode, Obj, Function, Type, is_static_name, gIndex
 from .. import disasm
 from ..recovery import typeargs
 from ..decomp import (
@@ -1214,6 +1214,98 @@ def _collect_locals(root: IRStatement) -> Dict[str, str]:
     return locals
 
 
+def _map_values_stored(
+    root: IRStatement, code: Bytecode, known: Optional[Dict[str, Optional[str]]] = None
+) -> Dict[str, Optional[str]]:
+    """The value type each map local is given by the values stored into it (`m.set(k, v)`), for
+    variables that share a register with others: what the register's values were stored as says
+    nothing about any one of them. None where the stores disagree or are Dynamic."""
+    stored: Dict[str, Set[str]] = {}
+    copies: List[Tuple[str, str]] = []
+    seen: Set[int] = set()
+    pending: List[IRStatement] = [root]
+    while pending:
+        stmt = pending.pop()
+        if id(stmt) in seen:
+            continue
+        seen.add(id(stmt))
+        pending.extend(stmt.get_children())
+        if (
+            isinstance(stmt, IRAssign)
+            and isinstance(stmt.target, IRLocal)
+            and isinstance(stmt.expr, IRCall)
+            and isinstance(stmt.expr.target, IRConst)
+            and isinstance(stmt.expr.target.value, Function)
+            and len(stmt.expr.args) == 1
+            and code.full_func_name(stmt.expr.target.value).endswith("Map.copy")
+        ):
+            source = stmt.expr.args[0]
+            while isinstance(source, IRCast):
+                source = source.expr
+            if isinstance(source, IRLocal):
+                copies.append((stmt.target.name, source.name))
+        for node in _expressions_of(stmt):
+            if not (
+                isinstance(node, IRCall)
+                and isinstance(node.target, IRConst)
+                and isinstance(node.target.value, Function)
+                and len(node.args) == 3
+            ):
+                continue
+            name = code.full_func_name(node.target.value)
+            if not (name.startswith("haxe.ds.") and name.endswith("Map.set")):
+                continue
+            receiver, value = node.args[0], node.args[2]
+            while isinstance(receiver, IRCast):
+                receiver = receiver.expr
+            while isinstance(value, IRCast):
+                value = value.expr
+            if not isinstance(receiver, IRLocal):
+                continue
+            kind = value.get_type().kind.value
+            found = "?" if kind == Type.Kind.DYN.value else disasm._haxe_annotation(code, value.get_type())
+            stored.setdefault(receiver.name, set()).add(found)
+    values: Dict[str, Optional[str]] = {
+        name: next(iter(found)) if len(found) == 1 and "?" not in found else None for name, found in stored.items()
+    }
+    # A copy holds what its source does.
+    trusted = {**(known or {}), **{n: v for n, v in values.items() if v is not None}}
+    for _ in range(len(copies)):
+        changed = False
+        for copy, source in copies:
+            for a, b in ((copy, source), (source, copy)):
+                if values.get(a) is None and trusted.get(b) is not None:
+                    values[a] = trusted[a] = trusted[b]
+                    changed = True
+        if not changed:
+            break
+    return values
+
+
+def _expressions_of(stmt: IRStatement) -> List[IRExpression]:
+    """Every expression node in `stmt`'s own expressions."""
+    found: List[IRExpression] = []
+    pending: List[IRStatement] = [child for child in stmt.get_children() if isinstance(child, IRExpression)]
+    if isinstance(stmt, IRExpression):
+        pending.append(stmt)
+    if isinstance(stmt, IRAssign):
+        pending.extend(e for e in (stmt.target, stmt.expr) if isinstance(e, IRExpression))
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, IRExpression):
+            continue
+        found.append(node)
+        if isinstance(node, IRCall):
+            pending.extend(([node.target] if node.target is not None else []) + list(node.args))
+        elif isinstance(node, IRCast):
+            pending.append(node.expr)
+        elif isinstance(node, (IRField, IRRef)):
+            pending.append(node.target)
+        else:
+            pending.extend(c for c in node.get_children() if isinstance(c, IRExpression))
+    return found
+
+
 def _tag_map_allocations(root: IRStatement, code: Bytecode, findex: int, locals_: List[IRLocal]) -> None:
     """Give each `new IntMap()` bound to a local the value type recovered for the local.
     Registers a variable of one name was split over share the type its name is declared with."""
@@ -1223,14 +1315,18 @@ def _tag_map_allocations(root: IRStatement, code: Bytecode, findex: int, locals_
     for local in locals_:
         if local.reg_idx is not None and not re.fullmatch(r"var\d+", local.name):
             names_by_reg.setdefault(local.reg_idx, set()).add(local.name)
+    shared: Set[str] = set()
     for local in locals_:
-        found = (
-            typeargs.value_type(code, ("r", findex, local.reg_idx))
-            if local.reg_idx is not None and len(names_by_reg.get(local.reg_idx, ())) <= 1
-            else None
-        )
+        if local.reg_idx is not None and len(names_by_reg.get(local.reg_idx, ())) > 1:
+            shared.add(local.name)
+            continue
+        found = typeargs.value_type(code, ("r", findex, local.reg_idx)) if local.reg_idx is not None else None
         if found is not None:
             by_name.setdefault(local.name, found)
+    stored = _map_values_stored(root, code, dict(by_name))
+    for name, value in stored.items():
+        if value is not None and name not in shared:
+            by_name.setdefault(name, value)
 
     def visit(stmt: IRStatement) -> None:
         if id(stmt) in seen:
@@ -1249,9 +1345,12 @@ def _tag_map_allocations(root: IRStatement, code: Bytecode, findex: int, locals_
             and isinstance(stmt.expr, (IRNew, IRArrayLiteral))
             and stmt.target.reg_idx is not None
         ):
-            setattr(
-                stmt.expr, "map_value", by_name.get(stmt.target.name, getattr(stmt.expr, "map_value", None))
-            )
+            if stmt.target.name in shared:
+                setattr(stmt.expr, "map_value", stored.get(stmt.target.name))
+            else:
+                setattr(
+                    stmt.expr, "map_value", by_name.get(stmt.target.name, getattr(stmt.expr, "map_value", None))
+                )
         for child in stmt.get_children():
             visit(child)
 

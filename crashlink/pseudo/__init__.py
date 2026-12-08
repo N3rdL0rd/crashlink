@@ -184,6 +184,7 @@ from .locals import (
     _assigned_before_in_block as _assigned_before_in_block,
     _find_assignment_recursive as _find_assignment_recursive,
     _collect_locals as _collect_locals,
+    _map_values_stored as _map_values_stored,
     _tag_map_allocations as _tag_map_allocations,
 )
 from .members import (

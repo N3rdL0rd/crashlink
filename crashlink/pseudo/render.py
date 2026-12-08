@@ -215,6 +215,7 @@ from .locals import (
     _find_defining_assignment,
     _memoized_local_reads,
     _collect_locals,
+    _map_values_stored,
     _tag_map_allocations,
 )
 
@@ -3251,6 +3252,15 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     for index, web in getattr(ir_func, "_web_of_def", {}).items():
         defs_of_web.setdefault(web, []).append(index)
     # Variables the source named that share a register (the unnamed temporaries around them say nothing).
+    stored_values = _map_values_stored(
+        ir_func.block,
+        code,
+        {
+            local.name: typeargs.value_type(code, ("r", func_core.findex.value, local.reg_idx))
+            for local in ir_func.all_locals
+            if local.reg_idx is not None
+        },
+    )
     names_by_reg: Dict[int, Set[str]] = {}
     for local in ir_func.all_locals:
         if local.reg_idx is not None and not re.fullmatch(r"var\d+", local.name):
@@ -3261,7 +3271,9 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             # What the register's values were stored as speaks for every variable that shares it,
             # so for no one: a Bool map and a String map in one register are not both Bool maps.
             held_value = (
-                typeargs.value_type(code, node) if len(names_by_reg.get(local.reg_idx, ())) <= 1 else None
+                (typeargs.value_type(code, node) or stored_values.get(local.name))
+                if len(names_by_reg.get(local.reg_idx, ())) <= 1
+                else stored_values.get(local.name)
             )
             local_types[local.name] = typeargs.refine_map(local_types[local.name], held_value)
             map_values.setdefault(local.name, held_value)
