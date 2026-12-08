@@ -86,12 +86,18 @@ class Probe {
         return fs2[1]() + Std.int(d0n);
     }
 
+    static function concatSlices(t5:Array<String>, v1:Array<String>):Int {
+        var x = t5.concat(v1.slice(0, 1)).slice(0, 8);
+        return x.length;
+    }
+
     static function pickMap(n:Int):Bool {
 		// Two maps with different value types, one register: the Bool evidence of the first must not type the second.
 		return (try { var m24:Map<String, Bool> = new Map<String, Bool>(); (m24.get("dd") ?? false); } catch (e:Dynamic) { var m26:Map<String, String> = (["a" => "x", "e" => "y"] : Map<String, String>); m26.exists("b"); });
 	}
 
     static function main() {
+        Sys.println(concatSlices(["a"], ["b"]));
         Sys.println(optionalArgs());
 		Sys.println(pickMap(1));
         Sys.println(pick((new Sub() : Base), new Base(), Std.random(2) == 0).name());

@@ -1783,7 +1783,7 @@ def _render_expression(
             # (A std function returning `Array<T>` hands back an ArrayDyn that the compiler converts
             # for its caller; the source has no cast there.)
             return f"(cast ({inner}))"
-        if target_name in _ARRAY_WRAPPERS and source_name in _ARRAY_WRAPPERS:
+        if target_name in _ARRAY_WRAPPERS and (source_name in _ARRAY_WRAPPERS or source_name == "hl.types.ArrayBase"):
             # ArrayObj/ArrayDyn are one Haxe `Array<T>`; the element type comes from the context,
             # and `(cast x : Array<Dynamic>)` would pin it to Dynamic.
             return inner
