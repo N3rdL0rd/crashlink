@@ -3327,6 +3327,10 @@ class IRFunction:
                 allowed_nodes=allowed_nodes,
                 stop_nodes=stop_nodes,
             )
+            if convergence_node is None:
+                # No node both reach: whichever leaves for the code the enclosing region
+                # continues with must stop there, or each lifts that code again for itself.
+                convergence_node = stop_at
 
             # The try body and the handler are alternative paths to the code after them, as the arms
             # of a conditional are: each starts from the locals at the Trap, and what they leave in a
