@@ -381,6 +381,7 @@ class IRFunction:
                 IRBoolMaterializationCollapser(self),
                 IRShiftConstantOptimizer(self),
                 IRElseFlattener(self),
+                IRConstructorFolder(self),
                 IRTempAssignmentInliner(self, aggressive=False),
                 IRTempAssignmentInliner(self, aggressive=True),
                 IRStringAllocOptimizer(self),

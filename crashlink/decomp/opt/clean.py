@@ -3775,8 +3775,13 @@ class IRConstructorFolder(TraversingIROptimizer):
                         ):
                             break
                         # We can only fold across statements that don't touch the
-                        # freshly allocated instance.
-                        if self._statement_uses_local(next_stmt, stmt.target):
+                        # freshly allocated instance. A field read of the variable the object
+                        # is assigned to is the source's own `v = new X(.., v.f)`: HashLink
+                        # allocates into the variable's register before evaluating the arguments,
+                        # and the source reads the value the variable held before.
+                        if self._statement_uses_local(next_stmt, stmt.target) and not self._reads_a_field_of(
+                            next_stmt, stmt.target
+                        ):
                             break
                     if folded:
                         continue
@@ -3809,6 +3814,16 @@ class IRConstructorFolder(TraversingIROptimizer):
         if func_name and "__constructor__" in func_name:
             return list(stmt.args[1:])
         return None
+
+    @staticmethod
+    def _reads_a_field_of(stmt: IRStatement, local: IRLocal) -> bool:
+        """`other = local.field` (through casts): the only mention of `local` is the field read."""
+        if not (isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal) and stmt.target != local):
+            return False
+        value = stmt.expr
+        while isinstance(value, IRCast):
+            value = value.expr
+        return isinstance(value, IRField) and value.target == local
 
     def _statement_uses_local(self, stmt: IRStatement, local: IRLocal) -> bool:
         """Return True if stmt reads or writes the given local."""
