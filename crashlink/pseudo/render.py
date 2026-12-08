@@ -2173,7 +2173,10 @@ def _generate_statements(
             ):
                 rhs_str = _expression_to_haxe(stmt.expr.right, code, ir_function)
                 output_lines.append(f"{indent}{access}{target_str} {_compound_ops[stmt.expr.op]} {rhs_str};")
-            elif isinstance(stmt.target, IRLocal) and strip(value_str) == strip(target_str):
+            elif (
+            isinstance(stmt.target, IRLocal)
+            or (isinstance(stmt.target, IRField) and strip(target_str).startswith("this."))
+        ) and strip(value_str) == strip(target_str):
                 pass  # the conversion that made it a different value is not in the source; `x = x` is an error
             else:
                 output_lines.append(f"{indent}{access}{target_str} = {value_str};")
