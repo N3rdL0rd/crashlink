@@ -304,6 +304,8 @@ def _expr_to_haxe_with_precedence(
     rendered = _expression_to_haxe(expr, code, ir_function)
     if _is_lambda_text(rendered):
         return _grouped(rendered, expr, code)
+    if re.match(r"\s*cast\s", strip(rendered)):
+        return f"({rendered})"  # `cast x` takes the rest of the operator chain with it
     # A conversion that renders as its operand (Int to Float) binds like the operand.
     outer = expr
     while isinstance(expr, IRCast) and strip(rendered) == strip(
@@ -364,7 +366,7 @@ def _paren_comparison_operand(
     comparison — `<`/`==` are left-associative in Haxe, so `a < b == c < d`
     parses as `((a<b)==c)<d`, not `(a<b)==(c<d)`."""
     rendered = _expression_to_haxe(expr, code, ir_function)
-    if _is_lambda_text(rendered):
+    if _is_lambda_text(rendered) or re.match(r"\s*cast\s", strip(rendered)):
         return f"({rendered})"
     if isinstance(expr, IRBoolExpr) and expr.op in (
         IRBoolExpr.CompareType.LT,
@@ -851,7 +853,11 @@ def _render_expression(
 
     elif isinstance(expr, IRNeg):
         inner = _expression_to_haxe(expr.expr, code, ir_function)
-        if isinstance(expr.expr, IRArithmetic) or strip(inner).startswith("-"):
+        if (
+            isinstance(expr.expr, IRArithmetic)
+            or strip(inner).startswith("-")
+            or re.match(r"\s*cast\s", strip(inner))
+        ):
             inner = f"({inner})"  # `--1` would lex as a decrement
         return f"-{inner}"
 
