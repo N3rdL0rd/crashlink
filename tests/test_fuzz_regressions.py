@@ -211,3 +211,10 @@ def test_array_literal_of_computed_elements_is_folded_after_temporaries_are_inli
     # A generated program (hxsmith seed 915) iterating an array literal whose elements are calls and
     # comparisons: the stores only followed the allocation directly once their temporaries were gone.
     _behaves_like_the_original(tmp_path, "FuzzArrayLiteralExprs")
+
+
+def test_loop_over_a_native_array_backed_array_is_typed(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 1002) looping over an array literal whose elements are
+    # chosen by a conditional: it stays a native array handed to `ArrayBase.alloc`, which Haxe
+    # will not iterate untyped.
+    _behaves_like_the_original(tmp_path, "FuzzIterNativeArray")

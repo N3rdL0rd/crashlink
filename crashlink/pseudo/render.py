@@ -2414,9 +2414,11 @@ def _generate_statements(
             source = stmt.array
             while isinstance(source, IRCast):  # a Dynamic-to-array cast prints as its operand
                 source = source.expr
-            if not isinstance(source, IRArrayLiteral) and source.get_type().kind.value == Type.Kind.DYN.value:
-                # An array out of an erased container (a `Map<Int, Array<T>>` value):
-                # Haxe won't iterate Dynamic, but a Dynamic value checks as any type.
+            if not isinstance(source, IRArrayLiteral) and (
+                source.get_type().kind.value == Type.Kind.DYN.value or array_str.startswith("cast ")
+            ):
+                # An array out of an erased container (a `Map<Int, Array<T>>` value) or handed over by
+                # `ArrayBase.alloc*`: Haxe won't iterate Dynamic, but a Dynamic value checks as any type.
                 elem_type = disasm._haxe_annotation(code, stmt.elem.get_type())
                 array_str = f"({array_str} : Array<{elem_type}>)"
             if isinstance(source, IRArrayLiteral) and not stmt.rerolled:
