@@ -3250,9 +3250,10 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     defs_of_web: Dict[int, List[int]] = {}
     for index, web in getattr(ir_func, "_web_of_def", {}).items():
         defs_of_web.setdefault(web, []).append(index)
+    # Variables the source named that share a register (the unnamed temporaries around them say nothing).
     names_by_reg: Dict[int, Set[str]] = {}
     for local in ir_func.all_locals:
-        if local.reg_idx is not None:
+        if local.reg_idx is not None and not re.fullmatch(r"var\d+", local.name):
             names_by_reg.setdefault(local.reg_idx, set()).add(local.name)
     for local in ir_func.all_locals:
         if local.name in local_types and local.reg_idx is not None:

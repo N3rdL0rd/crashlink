@@ -504,9 +504,14 @@ def _plan_declarations(
         # The erased array base (what `slice` is typed to return) cannot hold an `Array<T>` in Haxe.
         if type_str in ("hl.types.ArrayBase", "hl.types.ArrayAccess"):
             type_str = "Dynamic"
-        # Haxe's own definite-assignment analysis is narrower than ours (a value assigned by the
-        # try body or by every arm of a lowered switch is not seen as assigned), so even a variable
-        # proven assigned before use is initialised: the value is never observed.
+        # Haxe's definite-assignment analysis is narrower than ours where a try is involved (a value
+        # assigned by the try body or a handler is not seen as assigned after it), so a variable
+        # written there is initialised even when proven assigned: the value is never observed.
+        # Elsewhere a proven variable stays uninitialised, as recompiling it must give the same code.
+        in_try = _assigned_in_try(local_name, ir_func.block)
+        if assigned_before_use and not in_try:
+            output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str};")
+            continue
         default_init = {
             "Int": "0",
             "UInt": "0",
@@ -518,10 +523,18 @@ def _plan_declarations(
         }.get(type_str)
         if type_str.startswith("Array<"):
             default_init = "[]" if not assigned_before_use else "null"
-        if default_init is None:
+        if default_init is None and (in_try or not assigned_before_use):
             nullable = "<" in type_str or "->" in type_str or type_str.startswith(("{", "("))
             default_init = "null" if nullable else "cast null"
-        output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str} = {default_init};")
+        init = f" = {default_init}" if default_init is not None else ""
+        output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str}{init};")
+
+
+def _assigned_in_try(local_name: str, stmt: IRStatement) -> bool:
+    """Whether `local_name` is assigned inside a try body or handler anywhere in `stmt`."""
+    if isinstance(stmt, IRTryCatch):
+        return _find_assignment_recursive(local_name, stmt) is not None
+    return any(_assigned_in_try(local_name, child) for child in stmt.get_children())
 
 
 def _has_explicit_assignment(local_name: str, stmt: IRStatement) -> bool:
