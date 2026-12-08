@@ -104,7 +104,17 @@ class Probe {
 		return (try { var m24:Map<String, Bool> = new Map<String, Bool>(); (m24.get("dd") ?? false); } catch (e:Dynamic) { var m26:Map<String, String> = (["a" => "x", "e" => "y"] : Map<String, String>); m26.exists("b"); });
 	}
 
+    static function slicesAndBools(s:Array<String>):Int {
+        var a:Array<String> = s.concat(["x"]).slice(0, 8);
+        var b:Array<String> = a.slice(0, 1);
+        var c:Array<String> = s.concat(b);
+        var n = 0;
+        for (v in [Std.parseInt("1") > 0, false, true]) if (v) n++;
+        return a.length + c.length + n;
+    }
+
     static function main() {
+        Sys.println(slicesAndBools(["q"]));
         Sys.println(bracketsInStrings());
         Sys.println(concatSlices(["a"], ["b"]));
         Sys.println(optionalArgs());

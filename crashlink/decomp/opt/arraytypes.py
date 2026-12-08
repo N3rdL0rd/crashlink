@@ -54,7 +54,10 @@ def _array_type_name(typ: Type, code: Bytecode) -> Optional[str]:
 
 def _is_erased_array(expr: IRExpression, code: Bytecode) -> bool:
     try:
-        return _array_type_name(expr.get_type(), code) in _ERASED_ARRAY_TYPES
+        name = _array_type_name(expr.get_type(), code)
+        # `slice`/`concat` are typed to return the erased base class; a local holding one is still
+        # an `Array<T>` of its source's element type.
+        return name in _ERASED_ARRAY_TYPES or (name == "hl.types.ArrayBase" and isinstance(expr, IRLocal))
     except Exception:
         return False
 
@@ -472,7 +475,7 @@ def _array_origin(expr: IRExpression, code: Bytecode) -> IRExpression:
     """The array `expr` shares an element type with: itself, or the receiver of
     a `copy()`/`slice()`-style call."""
     expr = _strip_cast(expr)
-    if (
+    while (
         isinstance(expr, IRCall)
         and expr.call_type == IRCall.CallType.FUNC
         and isinstance(expr.target, IRConst)
@@ -480,7 +483,7 @@ def _array_origin(expr: IRExpression, code: Bytecode) -> IRExpression:
         and expr.args
         and code.full_func_name(expr.target.value) in _ELEMENT_PRESERVING_METHODS
     ):
-        return _strip_cast(expr.args[0])
+        expr = _strip_cast(expr.args[0])
     return expr
 
 

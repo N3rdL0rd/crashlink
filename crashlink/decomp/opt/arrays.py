@@ -1073,6 +1073,13 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
                     return found
         return None
 
+    @staticmethod
+    def _stored_local_name(expr: IRStatement) -> Optional[str]:
+        """The local a store writes, seeing through the casts that box it into a Dynamic slot."""
+        while isinstance(expr, IRCast):
+            expr = expr.expr
+        return expr.name if isinstance(expr, IRLocal) else None
+
     def _try_array_obj_literal(
         self, stmts: List[IRStatement], start: int
     ) -> Optional[Tuple[IRStatement, int]]:
@@ -1110,8 +1117,7 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
                     and s2.target.array.name == arr_local.name
                     and isinstance(s2.target.index, IRConst)
                     and s2.target.index.const_type == IRConst.ConstType.INT
-                    and isinstance(s2.expr, IRLocal)
-                    and s2.expr.name == s1.target.name
+                    and self._stored_local_name(s2.expr) == s1.target.name
                 ):
                     elem_expr = s1.expr
                     store_stmt = s2
