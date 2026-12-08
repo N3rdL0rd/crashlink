@@ -205,3 +205,9 @@ def test_array_filled_by_pushes_after_an_empty_allocation_keeps_its_element_type
     # A generated program (hxsmith seed 983) whose `Array<Bool>` starts as `[]`: the allocation's
     # `Dyn` storage type was taken for the element type.
     _behaves_like_the_original(tmp_path, "FuzzEmptyArrayPush")
+
+
+def test_array_literal_of_computed_elements_is_folded_after_temporaries_are_inlined(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 915) iterating an array literal whose elements are calls and
+    # comparisons: the stores only followed the allocation directly once their temporaries were gone.
+    _behaves_like_the_original(tmp_path, "FuzzArrayLiteralExprs")

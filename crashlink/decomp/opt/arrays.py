@@ -1096,7 +1096,7 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
         if not isinstance(stmt, IRAssign) or not isinstance(stmt.target, IRLocal):
             return None
         arr_local = stmt.target
-        if not self._is_alloc_array(stmt.expr):
+        if not (self._is_alloc_array(stmt.expr) or isinstance(stmt.expr, IRNativeArrayNew)):
             return None
 
         values: List[IRExpression] = []
@@ -1161,11 +1161,14 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
             values,
             anon_call.target.value.resolve_fun(self.func.code).ret.resolve(self.func.code),
         )
-        assert isinstance(stmt.expr, IRCall)
-        type_arg = stmt.expr.args[0]
-        if isinstance(type_arg, IRConst) and isinstance(type_arg.value, Type):
-            if type_arg.value.kind.value != Type.Kind.DYN.value:
-                literal.recovered_elem_type = type_arg.value
+        if isinstance(stmt.expr, IRNativeArrayNew):
+            type_value: Optional[Type] = stmt.expr.elem_type
+        else:
+            assert isinstance(stmt.expr, IRCall)
+            type_arg = stmt.expr.args[0]
+            type_value = type_arg.value if isinstance(type_arg, IRConst) else None
+        if isinstance(type_value, Type) and type_value.kind.value != Type.Kind.DYN.value:
+            literal.recovered_elem_type = type_value
         self._replace_child(use_stmt, anon_call, literal)
         use_stmt.adopt(*stmts[start:i])  # alloc + element/store statements are dropped
         return use_stmt, i - start + 1

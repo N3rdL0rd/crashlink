@@ -399,6 +399,7 @@ class IRFunction:
                 IRBytesAllocOptimizer(self),
                 IRTempAssignmentInliner(self, aggressive=True, past_kills=True),
                 IRTempAssignmentInliner(self, aggressive=False, move_into_reads=True),
+                IRArrayPatternOptimizer(self),
                 IRArrayObjBoundsCheckCollapser(self),
                 IRLoopConditionOptimizer(self, retry=True),
                 IRVoidAssignOptimizer(self),
