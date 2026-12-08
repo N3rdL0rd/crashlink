@@ -2068,7 +2068,12 @@ def _generate_statements(
                     if isinstance(stmt.expr, IRStoreExpr)
                     else _expression_to_haxe(stmt.expr, code, ir_function)
                 )
-                if isinstance(stmt.target, IRLocal) and stmt.target.array_elem_type is not None:
+                if isinstance(stmt.target, IRLocal) and (
+                    stmt.target.array_elem_type is not None
+                    or getattr(ir_function, "_local_types", {}).get(stmt.target.name, "Array<Dynamic>")
+                    not in ("Array<Dynamic>", "Dynamic")
+                    and getattr(ir_function, "_local_types", {}).get(stmt.target.name, "").startswith("Array<")
+                ):
                     value_str = _erased_array_into_typed(value_str, stmt.expr, code)
             # A private field can't be written through `(@:privateAccess x.f)`: the
             # metadata has to cover the whole assignment.
@@ -3301,19 +3306,21 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     for index, web in getattr(ir_func, "_web_of_def", {}).items():
         defs_of_web.setdefault(web, []).append(index)
     # Variables the source named that share a register (the unnamed temporaries around them say nothing).
-    stored_values = _map_values_stored(
-        ir_func.block,
-        code,
-        {
-            local.name: typeargs.value_type(code, ("r", func_core.findex.value, local.reg_idx))
-            for local in ir_func.all_locals
-            if local.reg_idx is not None
-        },
-    )
     names_by_reg: Dict[int, Set[str]] = {}
     for local in ir_func.all_locals:
         if local.reg_idx is not None and not re.fullmatch(r"var\d+", local.name):
             names_by_reg.setdefault(local.reg_idx, set()).add(local.name)
+    stored_values = _map_values_stored(
+        ir_func.block,
+        code,
+        {
+            local.name: found
+            for local in ir_func.all_locals
+            if local.reg_idx is not None
+            and len(names_by_reg.get(local.reg_idx, ())) <= 1
+            and (found := typeargs.value_type(code, ("r", func_core.findex.value, local.reg_idx))) is not None
+        },
+    )
     for local in ir_func.all_locals:
         if local.name in local_types and local.reg_idx is not None:
             node = ("r", func_core.findex.value, local.reg_idx)
@@ -3355,6 +3362,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         if len(found) == 1 and only is not None:
             local_types[name] = typeargs.refine_map(disasm.type_to_haxe(only), map_values.get(name))
     _propagate_nested_array_types(ir_func.block, local_types, literal_arrays)
+    setattr(ir_func, "_local_types", local_types)
     receiver_types = _virtual_receiver_static_types(ir_func, code)
     for name, haxe_type in receiver_types.items():
         if name in local_types:

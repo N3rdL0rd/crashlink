@@ -645,6 +645,10 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
             if name == "Mov":
                 if is_map(df["dst"].value) and is_map(df["src"].value):
                     union(("r", findex, df["dst"].value), ("r", findex, df["src"].value))
+            elif name == "ToDyn":
+                # A map boxed to Dynamic to be passed to a generic function is the same map.
+                if is_map(df["src"].value):
+                    union(("r", findex, df["dst"].value), ("r", findex, df["src"].value))
             elif name == "Ret":
                 if ret_type in holders:
                     union(("ret", findex), ("r", findex, df["ret"].value))
@@ -737,6 +741,17 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                             union(("r", findex, reg), ("r", callee, position))
                     if "dst" in df and is_map(df["dst"].value):
                         union(("r", findex, df["dst"].value), ("ret", callee))
+                    # Arguments (and the result) of one type variable `T` are one type at this call.
+                    by_variable: Dict[int, List[int]] = {}
+                    for position, variable in type_variables(code, target).items():
+                        if position < len(args):
+                            by_variable.setdefault(variable, []).append(args[position])
+                    returned = return_variable(code, target)
+                    if returned is not None and "dst" in df:
+                        by_variable.setdefault(returned, []).append(df["dst"].value)
+                    for group in by_variable.values():
+                        for other in group[1:]:
+                            union(("r", findex, group[0]), ("r", findex, other))
                 if args and regs[args[0]] in map_types:
                     method = code.partial_func_name(target)
                     node = ("r", findex, args[0])

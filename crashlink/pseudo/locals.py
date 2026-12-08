@@ -1351,6 +1351,33 @@ def _tag_map_allocations(root: IRStatement, code: Bytecode, findex: int, locals_
                 setattr(
                     stmt.expr, "map_value", by_name.get(stmt.target.name, getattr(stmt.expr, "map_value", None))
                 )
+        for node in _expressions_of(stmt):
+            if not (
+                isinstance(node, IRCall)
+                and isinstance(node.target, IRConst)
+                and isinstance(node.target.value, Function)
+            ):
+                continue
+            # Arguments of one type variable `T` are one type: a map made in place takes the value
+            # type of the map beside it.
+            groups: Dict[int, List[IRExpression]] = {}
+            for position, variable in typeargs.type_variables(code, node.target.value).items():
+                if position < len(node.args):
+                    groups.setdefault(variable, []).append(node.args[position])
+            for members in groups.values():
+                known = None
+                for member in members:
+                    while isinstance(member, IRCast):
+                        member = member.expr
+                    if isinstance(member, IRLocal):
+                        known = by_name.get(member.name) or stored.get(member.name) or known
+                if known is None:
+                    continue
+                for member in members:
+                    while isinstance(member, IRCast):
+                        member = member.expr
+                    if isinstance(member, IRNew) and getattr(member, "map_value", None) is None:
+                        setattr(member, "map_value", known)
         for child in stmt.get_children():
             visit(child)
 
