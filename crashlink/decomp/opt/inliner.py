@@ -1223,6 +1223,20 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                             used_outside = self._read_elsewhere_in_loop(
                                 block, assigned_local, (current_stmt, assign_next_stmt)
                             )
+                        # A pair that ends its block hands the value on: a try body leaves its result
+                        # in the local for the code after the try.
+                        if (
+                            isinstance(assigned_local, IRLocal)
+                            and not used_outside
+                            and i + 2 >= len(block.statements)
+                            and not (
+                                isinstance(assign_next_stmt.target, IRLocal)
+                                and _ScopedLocalLifetime.kills(assign_next_stmt.target, assigned_local)
+                            )
+                        ):
+                            used_outside = not _ScopedLocalLifetime(self.func.block).dead_after(
+                                block, i + 1, assigned_local
+                            )
                         if used_outside and not self._is_safe_to_duplicate(expr_to_inline, assigned_local):
                             new_statements.append(current_stmt)
                             i += 1

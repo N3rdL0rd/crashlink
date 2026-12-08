@@ -193,3 +193,9 @@ def test_value_chosen_by_a_switch_survives_the_join(tmp_path: Path) -> None:
     # A generated program (hxsmith seed 253) whose switch assigns a variable in each arm and in
     # its default: the code after it read only the default's copy.
     _behaves_like_the_original(tmp_path, "FuzzSwitchJoin")
+
+
+def test_value_left_by_a_nested_try_body_is_kept(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 988) printing the value of nested `try` expressions: the
+    # value the inner body ends with was folded into the exception register and lost.
+    _behaves_like_the_original(tmp_path, "FuzzNestedTryValue")
