@@ -1081,6 +1081,8 @@ def _compute_class_generics(code: Bytecode) -> ClassGenerics:
     # (id(class), slot): a value a class's own methods store into a slot that a type parameter
     # couldn't hold. Such a slot isn't the parameter while the class declares it.
     foreign: Set[Tuple[int, Slot]] = set()
+    # (method slot, field slot): a parameter a method stores into a field, or the field it returns.
+    aliases: List[Tuple[Slot, Slot]] = []
     # slot -> [(view, type)]: reads converted with a checked cast, which no read of a parameter
     # fixed to a reference type needs: that view instantiates the class another way.
     checked: Dict[Slot, List[Tuple[Obj, Type]]] = {}
@@ -1108,8 +1110,44 @@ def _compute_class_generics(code: Bytecode) -> ClassGenerics:
         for i, op in enumerate(ops):
             if owns_this and isinstance(this_obj, Obj):
                 stored = stored_slot(func, op, this_obj)
+                if stored is not None and is_method and entry is not None:
+                    # A parameter stored as it came in is the type of the field it fills.
+                    root = root_of(this_obj, entry[1])
+                    fun_type = func.type.resolve(code).definition
+                    param = stored[1]
+                    if (
+                        root is not None
+                        and isinstance(fun_type, Fun)
+                        and 1 <= param < len(fun_type.args)
+                        and not any(ops[k].df.get("dst") is not None and ops[k].df["dst"].value == param for k in range(i))
+                    ):
+                        aliases.append((("arg", id(root), entry[1], param - 1), stored[0]))
                 if stored is None and returned is not None and op.op == "Ret":
                     stored = returned, op.df["ret"].value
+                    # A parameter returned as it came in is the type of the return.
+                    given = op.df["ret"].value
+                    given_type = func.type.resolve(code).definition
+                    if (
+                        entry is not None
+                        and isinstance(given_type, Fun)
+                        and 1 <= given < len(given_type.args)
+                        and not any(
+                            ops[k].df.get("dst") is not None and ops[k].df["dst"].value == given for k in range(i)
+                        )
+                    ):
+                        root_of_return = root_of(this_obj, entry[1])
+                        if root_of_return is not None:
+                            aliases.append((returned, ("arg", id(root_of_return), entry[1], given - 1)))
+                    # What a method returns straight from one of its class's fields has the field's type.
+                    for k in range(i - 1, -1, -1):
+                        if k + 1 in targets:
+                            break
+                        writer = ops[k]
+                        if writer.df.get("dst") is not None and writer.df["dst"].value == op.df["ret"].value:
+                            read_back = read_slot(func, writer)
+                            if read_back is not None and read_back[1][0] == "field" and read_back[2] == 0:
+                                aliases.append((returned, read_back[1]))
+                            break
                 if stored is not None and is_foreign(func, ops, targets, i, stored[1]):
                     foreign.add((id(this_obj), stored[0]))
             dst = op.df.get("dst")
@@ -1211,6 +1249,18 @@ def _compute_class_generics(code: Bytecode) -> ClassGenerics:
         for pid, slots in pid_slots.items():
             for slot in slots:
                 result.slots[slot] = pid
+        changed = True
+        while changed:
+            changed = False
+            for method_slot, field_slot in aliases:
+                if field_slot in failed or method_slot in failed:
+                    continue
+                if field_slot in result.slots and method_slot not in result.slots:
+                    result.slots[method_slot] = result.slots[field_slot]
+                    changed = True
+                elif method_slot in result.slots and field_slot not in result.slots:
+                    result.slots[field_slot] = result.slots[method_slot]
+                    changed = True
 
         def agreed(pid: int, among: Set[int]) -> Tuple[Optional[Type], bool]:
             value: Optional[Type] = None
