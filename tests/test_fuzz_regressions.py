@@ -218,3 +218,9 @@ def test_loop_over_a_native_array_backed_array_is_typed(tmp_path: Path) -> None:
     # chosen by a conditional: it stays a native array handed to `ArrayBase.alloc`, which Haxe
     # will not iterate untyped.
     _behaves_like_the_original(tmp_path, "FuzzIterNativeArray")
+
+
+def test_null_passed_beside_a_basic_value_for_one_type_parameter(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 1032) calling a generic function with an Int and a null:
+    # the type parameter is the nullable Int, not the Int the first argument alone would bind.
+    _behaves_like_the_original(tmp_path, "FuzzNullBesideBasic")

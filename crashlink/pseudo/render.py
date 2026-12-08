@@ -462,6 +462,16 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             }
             if len(positions) > 1 and len(kinds) > 1:
                 rendered[positions[0]] = f"({rendered[positions[0]]} : Dynamic)"
+            elif (
+                len(positions) > 1
+                and rendered[positions[0]].strip() != "null"
+                and any(rendered[p].strip() == "null" for p in positions)
+            ):
+                # A basic value first, `null` after it: `T` is the nullable basic type, which the
+                # first argument has to be said to be, or Haxe binds `T` to the basic type.
+                basic = disasm._haxe_annotation(code, _strip_casts(call_args[positions[0]]).get_type())
+                if basic in ("Int", "Float", "Bool"):
+                    rendered[positions[0]] = f"({rendered[positions[0]]} : Null<{basic}>)"
     for i, arg in enumerate(call_args):
         # A literal handed straight to a structure parameter must name no more fields than it has;
         # the source passed a value of a wider structure, which a cast on the literal stands for.
