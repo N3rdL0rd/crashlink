@@ -3258,10 +3258,13 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     for local in ir_func.all_locals:
         if local.name in local_types and local.reg_idx is not None:
             node = ("r", func_core.findex.value, local.reg_idx)
-            local_types[local.name] = typeargs.refine_map(
-                local_types[local.name], typeargs.value_type(code, node)
+            # What the register's values were stored as speaks for every variable that shares it,
+            # so for no one: a Bool map and a String map in one register are not both Bool maps.
+            held_value = (
+                typeargs.value_type(code, node) if len(names_by_reg.get(local.reg_idx, ())) <= 1 else None
             )
-            map_values.setdefault(local.name, typeargs.value_type(code, node))
+            local_types[local.name] = typeargs.refine_map(local_types[local.name], held_value)
+            map_values.setdefault(local.name, held_value)
             proposed = typeargs.element_type(code, func_core, local.reg_idx)
             # Several variables can share one register and so its recovered element type; what a
             # literal assigned to this one holds is evidence of its own.

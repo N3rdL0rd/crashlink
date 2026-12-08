@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import threading
 from contextlib import contextmanager
+import re
 from typing import Optional, List, Set, Dict, FrozenSet, Tuple, Union, Iterator
 from .doc import mark
 from .symbols import SymbolRef
@@ -1218,8 +1219,16 @@ def _tag_map_allocations(root: IRStatement, code: Bytecode, findex: int, locals_
     Registers a variable of one name was split over share the type its name is declared with."""
     seen: Set[int] = set()
     by_name: Dict[str, str] = {}
+    names_by_reg: Dict[int, Set[str]] = {}
     for local in locals_:
-        found = typeargs.value_type(code, ("r", findex, local.reg_idx)) if local.reg_idx is not None else None
+        if local.reg_idx is not None and not re.fullmatch(r"var\d+", local.name):
+            names_by_reg.setdefault(local.reg_idx, set()).add(local.name)
+    for local in locals_:
+        found = (
+            typeargs.value_type(code, ("r", findex, local.reg_idx))
+            if local.reg_idx is not None and len(names_by_reg.get(local.reg_idx, ())) <= 1
+            else None
+        )
         if found is not None:
             by_name.setdefault(local.name, found)
 

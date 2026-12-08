@@ -76,7 +76,13 @@ class Probe {
         return total;
     }
 
+    static function pickMap(n:Int):Bool {
+		// Two maps with different value types, one register: the Bool evidence of the first must not type the second.
+		return (try { var m24:Map<String, Bool> = new Map<String, Bool>(); (m24.get("dd") ?? false); } catch (e:Dynamic) { var m26:Map<String, String> = (["a" => "x", "e" => "y"] : Map<String, String>); m26.exists("b"); });
+	}
+
     static function main() {
+		Sys.println(pickMap(1));
         Sys.println(pick((new Sub() : Base), new Base(), Std.random(2) == 0).name());
         Sys.println(show(({a: 2, b: "y", c: 1.0} : Wide)));
         var esc = "a\\\\b";
