@@ -122,3 +122,22 @@ def test_member_access_on_a_concatenation_is_parenthesised(exported: Path) -> No
 def test_the_project_recompiles(exported: Path) -> None:
     result = subprocess.run(["haxe", "build.hxml"], cwd=exported, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_value_of_a_try_expression_survives_the_join(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 214) whose nested `try` expressions print the value they
+    # produce: the code after the try read the register's old value instead of the joined one.
+    from crashtest.behavior import compare_programs, compile_haxe, resolve_hl_runtime
+
+    if not shutil.which("haxe") or resolve_hl_runtime() is None:
+        pytest.skip("requires Haxe and HashLink")
+    source = (Path(__file__).parent / "haxe" / "FuzzTryValue.hx").read_text()
+    original, error = compile_haxe(source, "FuzzTryValue", tmp_path / "original")
+    assert error is None, error
+    files = project.export(Bytecode.from_path(str(original)))
+    folder = tmp_path / "project"
+    project.write(str(folder), files)
+    result = subprocess.run(["haxe", "build.hxml"], cwd=folder, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    compared = compare_programs(original, folder / "out.hl", "FuzzTryValue")
+    assert compared.passed, compared.to_json()

@@ -3311,6 +3311,11 @@ class IRFunction:
                 stop_nodes=stop_nodes,
             )
 
+            # The try body and the handler are alternative paths to the code after them, as the arms
+            # of a conditional are: each starts from the locals at the Trap, and what they leave in a
+            # register the continuation reads is joined.
+            entry_locals = self.locals.copy()
+            entry_new_regs = self._new_defined_regs.copy()
             self._trap_depth += 1
             try_block_ir = self._lift_block(
                 try_branch_node,
@@ -3318,6 +3323,10 @@ class IRFunction:
                 stop_at=convergence_node,
                 loop_ctx=loop_ctx,
             )
+            try_locals = self.locals.copy()
+            try_new_regs = self._new_defined_regs.copy()
+            self.locals = entry_locals.copy()
+            self._new_defined_regs = entry_new_regs.copy()
             # Trap rebinds this register fresh -- split it before lifting the catch block.
             exc_reg = last_op.df["exc"].value
             catch_local = self._split_local(exc_reg, f"var{exc_reg}", defining_op_idx=None)
@@ -3327,9 +3336,15 @@ class IRFunction:
                 stop_at=convergence_node,
                 loop_ctx=loop_ctx,
             )
+            catch_locals = self.locals.copy()
+            self._new_defined_regs.update(try_new_regs)
             self._trap_depth -= 1
+            self._join_branch_locals(
+                entry_locals, [(try_block_ir, try_locals), (catch_block_ir, catch_locals)], convergence_node
+            )
             # Split again after the catch so later code can't inherit catch_local's identity.
-            self._split_local(exc_reg, f"var{exc_reg}", defining_op_idx=None)
+            if self.locals[exc_reg] is catch_local:
+                self._split_local(exc_reg, f"var{exc_reg}", defining_op_idx=None)
             explicit_catch_type = (
                 self._catch_has_explicit_type(catch_branch_node) if catch_branch_node is not None else False
             )
