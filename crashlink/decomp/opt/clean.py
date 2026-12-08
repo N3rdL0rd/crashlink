@@ -1870,7 +1870,7 @@ class IRDefaultArgumentRecovery(IROptimizer):
             entry = self._prologue_entry(stmts[0], regs)
             if entry is None:
                 break
-            param, values, const = entry
+            param, values, const, copies = entry
             assert param.reg_idx is not None  # matched against `regs`
             # Later splits of the register (a loop carrying the value) share the local's name.
             old_names = {value.name for value in values}
@@ -1881,13 +1881,16 @@ class IRDefaultArgumentRecovery(IROptimizer):
                 value.name = param.name
             self.func.default_args[param.reg_idx] = (values[0], const)
             stmts.pop(0)
+            stmts[0:0] = copies
 
     @staticmethod
     def _prologue_entry(
         stmt: IRStatement, regs: Set[int]
-    ) -> Optional[Tuple[IRLocal, Tuple[IRLocal, IRLocal], IRConst]]:
-        """`(parameter, the two value locals, default)` of one
-        `if (p == null) v = K else v = p.get()`."""
+    ) -> Optional[Tuple[IRLocal, Tuple[IRLocal, IRLocal], IRConst, List[IRStatement]]]:
+        """`(parameter, the two value locals, default, copies)` of one
+        `if (p == null) v = K else v = p.get()`. Each arm may go on to copy the value to the other
+        names the debug info gives its register (`final j = v`, one per use the compiler folded
+        away); the arms must copy the same, and `copies` is each distinct copy once."""
         if not isinstance(stmt, IRConditional) or stmt.false_block is None:
             return None
         cond = stmt.condition
@@ -1902,9 +1905,39 @@ class IRDefaultArgumentRecovery(IROptimizer):
         arms = (stmt.true_block, stmt.false_block)
         if cond.op == IRBoolExpr.CompareType.NOT_NULL:
             arms = arms[::-1]
-        if any(len(arm.statements) != 1 for arm in arms):
+        if any(not arm.statements for arm in arms):
             return None
         given, read = arms[0].statements[0], arms[1].statements[0]
+        if not (
+            isinstance(given, IRAssign)
+            and isinstance(given.target, IRLocal)
+            and isinstance(read, IRAssign)
+            and isinstance(read.target, IRLocal)
+        ):
+            return None
+
+        def copies_of(arm: IRBlock, value: IRLocal) -> Optional[List[Tuple[str, str]]]:
+            found: List[Tuple[str, str]] = []
+            for stmt in arm.statements[1:]:
+                if not (
+                    isinstance(stmt, IRAssign)
+                    and isinstance(stmt.target, IRLocal)
+                    and isinstance(stmt.expr, IRLocal)
+                    and stmt.expr == value
+                ):
+                    return None
+                found.append((stmt.target.name, stmt.expr.name))
+            return found
+
+        given_copies, read_copies = copies_of(arms[0], given.target), copies_of(arms[1], read.target)
+        if given_copies is None or given_copies != read_copies:
+            return None
+        copies: List[IRStatement] = []
+        seen_copies: Set[Tuple[str, str]] = set()
+        for stmt, key in zip(arms[0].statements[1:], given_copies):
+            if key not in seen_copies:
+                seen_copies.add(key)
+                copies.append(stmt)
         if (
             isinstance(given, IRAssign)
             and isinstance(given.target, IRLocal)
@@ -1916,7 +1949,7 @@ class IRDefaultArgumentRecovery(IROptimizer):
             and isinstance(read.expr, IRRefGet)
             and read.expr.ref is param
         ):
-            return param, (given.target, read.target), given.expr
+            return param, (given.target, read.target), given.expr, copies
         return None
 
     def _scan(
@@ -2078,6 +2111,8 @@ class IRDefaultArgumentRecovery(IROptimizer):
         while omitted and omitted[-1] == len(call.args) - 1:
             call.args.pop()
             omitted.pop()
+            # The parameters line up with the arguments from the front once some were left out.
+            setattr(call, "omitted_trailing", getattr(call, "omitted_trailing", 0) + 1)
         # A skipped optional argument that is not trailing stays the null it was passed as when no later
         # argument could be taken for it (the call is written without it); else its default is spelled out.
         if nulls and callee is not None:

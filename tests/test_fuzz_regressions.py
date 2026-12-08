@@ -76,12 +76,23 @@ class Probe {
         return total;
     }
 
+    public static function optionalArgs(?d0:Float, d1:Int = 27):Int {
+        final d0n:Float = (d0 == null) ? 0.5 : d0;
+        final fs2:Array<() -> Int> = [];
+        for (i3 in 0...3) {
+            final j1:Int = d1;
+            fs2.push(() -> j1 + i3);
+        }
+        return fs2[1]() + Std.int(d0n);
+    }
+
     static function pickMap(n:Int):Bool {
 		// Two maps with different value types, one register: the Bool evidence of the first must not type the second.
 		return (try { var m24:Map<String, Bool> = new Map<String, Bool>(); (m24.get("dd") ?? false); } catch (e:Dynamic) { var m26:Map<String, String> = (["a" => "x", "e" => "y"] : Map<String, String>); m26.exists("b"); });
 	}
 
     static function main() {
+        Sys.println(optionalArgs());
 		Sys.println(pickMap(1));
         Sys.println(pick((new Sub() : Base), new Base(), Std.random(2) == 0).name());
         Sys.println(show(({a: 2, b: "y", c: 1.0} : Wide)));

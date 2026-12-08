@@ -440,7 +440,7 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         return _with_comment(rendered, pos_comment)
     # Parameters line up with the arguments from the end of the full argument list, before an
     # elided position is dropped from it.
-    offset = len(signature.args) - len(expr.args) + skip
+    offset = len(signature.args) - len(expr.args) - getattr(expr, "omitted_trailing", 0) + skip
     if offset < 0:
         return _with_comment(rendered, pos_comment)
     params = [arg.resolve(code).definition for arg in signature.args[offset : offset + len(call_args)]]
