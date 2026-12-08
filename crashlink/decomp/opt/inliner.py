@@ -1421,6 +1421,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         # statements; e.g. `return []` for an `Array<Dynamic>` otherwise loses its
         # `ArrayDyn.alloc` wrapper match.
         self.move_into_reads = move_into_reads
+        self._census: Optional[Dict[IRLocal, int]] = None
 
         # --- NEW: Pre-calculate the set of all user-named variables ---
         self._user_variable_names: Set[str] = set()
@@ -1790,54 +1791,149 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
     def is_safe_to_inline_aggressively(self, expr: IRExpression) -> bool:
         return not _has_observable_effects(expr)
 
+    @staticmethod
+    def _expr_operands(expr: IRExpression) -> List[IRExpression]:
+        """The expressions `expr` is built from. Mirrors an explicit per-node-type dispatch:
+        most IRExpression subclasses don't implement get_children(), so a blind
+        get_children() walk silently misses reads nested in arithmetic, casts, calls, etc."""
+        if isinstance(expr, (IRArithmetic, IRBoolExpr)):
+            return [operand for operand in (expr.left, expr.right) if operand]
+        if isinstance(expr, IRCall):
+            return ([expr.target] if expr.target is not None else []) + list(expr.args)
+        if isinstance(expr, IRField):
+            return [expr.target]
+        if isinstance(expr, IRCast):
+            return [expr.expr]
+        if isinstance(expr, IRArrayAccess):
+            return [expr.array, expr.index]
+        if isinstance(expr, IRRef):
+            return [expr.target]
+        if isinstance(expr, IREnumConstruct):
+            return list(expr.args)
+        if isinstance(expr, (IREnumIndex, IREnumField)):
+            return [expr.value]
+        if isinstance(expr, (IRNeg, IRNot, IRTypeOf, IRTypeKind)):
+            return [expr.expr]
+        if isinstance(expr, IRNew):
+            return list(expr.constructor_args)
+        if isinstance(expr, IRArrayLiteral):
+            return list(expr.elements)
+        if isinstance(expr, IRNativeArrayNew):
+            return [expr.size]
+        return [child for child in expr.get_children() if isinstance(child, IRExpression)]
+
     def _count_expr_local(self, expr: IRExpression, local: IRLocal) -> int:
         """Like `_expr_contains_local` but counting every occurrence instead of
-        stopping at the first. Mirrors its explicit per-node-type dispatch:
-        most IRExpression subclasses don't implement get_children(), so a
-        blind get_children() walk silently misses reads nested in arithmetic,
-        casts, calls, etc."""
+        stopping at the first."""
         if expr == local:
             return 1
-        count = 0
-        if isinstance(expr, (IRArithmetic, IRBoolExpr)):
-            if expr.left:
-                count += self._count_expr_local(expr.left, local)
-            if expr.right:
-                count += self._count_expr_local(expr.right, local)
-        elif isinstance(expr, IRCall):
-            if expr.target is not None:
-                count += self._count_expr_local(expr.target, local)
-            for arg in expr.args:
-                count += self._count_expr_local(arg, local)
-        elif isinstance(expr, IRField):
-            count += self._count_expr_local(expr.target, local)
-        elif isinstance(expr, IRCast):
-            count += self._count_expr_local(expr.expr, local)
-        elif isinstance(expr, IRArrayAccess):
-            count += self._count_expr_local(expr.array, local)
-            count += self._count_expr_local(expr.index, local)
-        elif isinstance(expr, IRRef):
-            count += self._count_expr_local(expr.target, local)
-        elif isinstance(expr, IREnumConstruct):
-            for arg in expr.args:
-                count += self._count_expr_local(arg, local)
-        elif isinstance(expr, (IREnumIndex, IREnumField)):
-            count += self._count_expr_local(expr.value, local)
-        elif isinstance(expr, (IRNeg, IRNot, IRTypeOf, IRTypeKind)):
-            count += self._count_expr_local(expr.expr, local)
-        elif isinstance(expr, IRNew):
-            for arg in expr.constructor_args:
-                count += self._count_expr_local(arg, local)
-        elif isinstance(expr, IRArrayLiteral):
-            for element in expr.elements:
-                count += self._count_expr_local(element, local)
-        elif isinstance(expr, IRNativeArrayNew):
-            count += self._count_expr_local(expr.size, local)
+        return sum(self._count_expr_local(operand, local) for operand in self._expr_operands(expr))
+
+    def _census_expr(self, expr: IRExpression, census: Dict[IRLocal, int], step: int = 1) -> None:
+        if isinstance(expr, IRLocal):
+            census[expr] = census.get(expr, 0) + step
+            return
+        for operand in self._expr_operands(expr):
+            self._census_expr(operand, census, step)
+
+    def _census_statement(
+        self, root: IRStatement, census: Dict[IRLocal, int], step: int = 1, parts: str = "all"
+    ) -> None:
+        """Add (or with a negative `step`, take away) the reads in `root`, counted the way
+        `_count_local_reads` counts a single local: a block reached twice counts once. `parts`
+        picks only the statement's own expressions (`"direct"`) or only the blocks under it
+        (`"nested"`); a statement standing twice in a tree shares its blocks."""
+        seen: Set[int] = set()
+        pending: List[Tuple[IRStatement, bool]] = [(root, True)]
+        while pending:
+            stmt, is_root = pending.pop()
+            if isinstance(stmt, IRBlock):
+                if id(stmt) in seen:
+                    continue
+                seen.add(id(stmt))
+                pending.extend((child, False) for child in stmt.statements)
+                continue
+            if not is_root or parts != "nested":
+                self._census_own(stmt, census, step)
+            if not is_root or parts != "direct":
+                pending.extend((child, False) for child in stmt.get_children() if isinstance(child, IRBlock))
+
+    def _census_own(self, stmt: IRStatement, census: Dict[IRLocal, int], step: int) -> None:
+        """The reads in `stmt`'s own expressions, not in the blocks under it."""
+        if isinstance(stmt, IRAssign):
+            if isinstance(stmt.target, IRExpression) and not isinstance(stmt.target, IRLocal):
+                self._census_expr(stmt.target, census, step)
+            if isinstance(stmt.expr, IRExpression):
+                self._census_expr(stmt.expr, census, step)
+        elif isinstance(stmt, IRExpression):
+            self._census_expr(stmt, census, step)
+        elif isinstance(stmt, IRReturn):
+            if stmt.value is not None:
+                self._census_expr(stmt.value, census, step)
+        elif isinstance(stmt, (IRConditional, IRWhileLoop)):
+            self._census_expr(stmt.condition, census, step)
+        elif isinstance(stmt, IRSwitch):
+            self._census_expr(stmt.value, census, step)
         else:
-            for child in expr.get_children():
+            for child in stmt.get_children():
                 if isinstance(child, IRExpression):
-                    count += self._count_expr_local(child, local)
-        return count
+                    self._census_expr(child, census, step)
+
+    def _read_census(self) -> Dict[IRLocal, int]:
+        """How often each local is read in the whole function, counted in one walk. Kept true
+        across the inlines of a pass (see `_census_moved`, `_census_resume`, `_census_rebuilt`)
+        instead of being recounted for every question."""
+        census = self._census
+        if census is None:
+            census = self._census = {}
+            self._census_statement(self.func.block, census)
+        return census
+
+    def _census_moved(self, temp: IRLocal, replacement: IRExpression, replaced: int) -> None:
+        """`replaced` reads of `temp` became copies of `replacement`."""
+        census = self._census
+        if census is None:
+            return
+        if replaced < 1:
+            self._census = None
+            return
+        census[temp] = census.get(temp, 0) - replaced
+        operands: Dict[IRLocal, int] = {}
+        self._census_expr(replacement, operands)
+        for local, count in operands.items():
+            census[local] = census.get(local, 0) + count * replaced
+
+    def _census_resume(self, statements: List[IRStatement], new_statements: List[IRStatement], i: int) -> int:
+        """`_resume_after_drop`, keeping the census true: the statement emitted before the dropped
+        one takes its slot, so it then stands twice in the old list."""
+        census = self._census
+        if census is not None and new_statements:
+            self._census_statement(statements[i], census, -1)
+            self._census_statement(new_statements[-1], census, 1, "direct")
+        return self._resume_after_drop(statements, new_statements, i)
+
+    def _census_rebuilt(self, old: List[IRStatement], new: List[IRStatement]) -> None:
+        """A block's statement list was replaced by the one built from it."""
+        census = self._census
+        if census is None:
+            return
+        before: Dict[int, int] = {}
+        after: Dict[int, int] = {}
+        by_id: Dict[int, IRStatement] = {}
+        for stmt in old:
+            before[id(stmt)] = before.get(id(stmt), 0) + 1
+            by_id[id(stmt)] = stmt
+        for stmt in new:
+            after[id(stmt)] = after.get(id(stmt), 0) + 1
+            by_id[id(stmt)] = stmt
+        for key, stmt in by_id.items():
+            was, now = before.get(key, 0), after.get(key, 0)
+            if was == now:
+                continue
+            # Each standing of the statement counts its own expressions; the blocks under it, once.
+            self._census_statement(stmt, census, now - was, "direct")
+            if (was > 0) != (now > 0):
+                self._census_statement(stmt, census, 1 if now else -1, "nested")
 
     def _read_only_by(self, stmt: IRStatement, local: IRLocal) -> bool:
         """True if `stmt` is a plain statement (no nested control flow) that holds every
@@ -1848,7 +1944,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         if self._use_is_speculative(stmt):
             return False
         # Whether any read lies outside `stmt`: the first one found settles it.
-        return self._count_local_reads(self.func.block, local, None, stmt, True) == 0
+        return self._read_census().get(local, 0) == self._count_local_reads(stmt, local)
 
     def _count_local_reads(
         self,
@@ -2328,6 +2424,10 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             self._cached_function_size = size
         return size
 
+    def optimize(self) -> None:
+        self._census = None
+        super().optimize()
+
     def visit_block(self, block: IRBlock) -> None:
         if self.aggressive:
             self._visit_block_aggressive(block)
@@ -2774,11 +2874,23 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                                     assert isinstance(next_stmt, IRAssign)
                                     next_stmt.expr = expr_to_inline
                                     next_stmt.adopt(current_stmt)
-                                    i = self._resume_after_drop(statements, new_statements, i)
+                                    self._census_moved(temp_local, expr_to_inline, 1)
+                                    i = self._census_resume(statements, new_statements, i)
                                     inlined = True
                                 else:
+                                    reads_before = (
+                                        self._count_local_reads(next_stmt, temp_local)
+                                        if self._census is not None
+                                        else 0
+                                    )
                                     substituted = self._substitute_in_statement(next_stmt, temp_local, expr_to_inline)
                                     if substituted:
+                                        if self._census is not None:
+                                            self._census_moved(
+                                                temp_local,
+                                                expr_to_inline,
+                                                reads_before - self._count_local_reads(next_stmt, temp_local),
+                                            )
                                         dbg_print(
                                             f"Conservatively inlining assignment for temporary '{temp_local.name}'."
                                         )
@@ -2793,7 +2905,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                                             # become a target for further user-var inlining.
                                             if self._is_user_local(temp_local):
                                                 next_stmt._no_user_inline = True
-                                            i = self._resume_after_drop(statements, new_statements, i)
+                                            i = self._census_resume(statements, new_statements, i)
                                         inlined = True
 
             # Not consumed by the immediately-following statement: try to move a
@@ -2813,6 +2925,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             ):
                 inlined = self._forward_inline_single_use(block, i, new_statements, continuation, hazardous)
                 if inlined:
+                    self._census = None
                     if new_statements:
                         statements[i] = new_statements.pop()
                     else:
@@ -2822,6 +2935,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                 new_statements.append(current_stmt)
                 i += 1
 
+        self._census_rebuilt(statements, new_statements)
         block.statements = new_statements
 
         for idx, stmt in enumerate(block.statements):
