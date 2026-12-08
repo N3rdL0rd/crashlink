@@ -3267,6 +3267,13 @@ class IRFunction:
             default_block = IRBlock(self.code)
             # Values whose jump-table entries share a target are one `case a, b:` body.
             case_keys: Dict[CFNode, IRConst] = {}
+            # Each arm starts from the locals at the switch and what they leave in a register the
+            # code after the switch reads is joined, as for the arms of a conditional.
+            entry_locals = self.locals.copy()
+            entry_new_regs = self._new_defined_regs.copy()
+            arms: List[Tuple[IRBlock, List[IRLocal]]] = []
+            new_regs: Set[int] = set()
+            default_arm: Optional[Tuple[IRBlock, List[IRLocal]]] = None
 
             for target_node, edge_type in node.branches:
                 if edge_type.startswith("switch: case:"):
@@ -3278,16 +3285,25 @@ class IRFunction:
                         aliases.setdefault(key, []).append(case_val)
                         continue
                     case_keys[target_node] = case_val
+                self.locals = entry_locals.copy()
+                self._new_defined_regs = entry_new_regs.copy()
                 case_block_ir = self._lift_block(
                     target_node,
                     visited.copy(),
                     stop_at=convergence_node,
                     loop_ctx=loop_ctx,
                 )
+                new_regs |= self._new_defined_regs
                 if edge_type.startswith("switch: case:"):
                     cases[case_keys[target_node]] = case_block_ir
+                    arms.append((case_block_ir, self.locals.copy()))
                 elif edge_type == "switch: default":
                     default_block = case_block_ir
+                    default_arm = (case_block_ir, self.locals.copy())
+            # Without a default edge the other values go straight on, leaving the locals unchanged.
+            arms.append(default_arm if default_arm is not None else (default_block, entry_locals.copy()))
+            self._new_defined_regs = entry_new_regs | new_regs
+            self._join_branch_locals(entry_locals, arms, convergence_node)
 
             block.statements.append(IRSwitch(self.code, val_reg, cases, default_block, aliases))
             # See the Trap case below for why stop_at must be threaded through here.

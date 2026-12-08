@@ -124,20 +124,30 @@ def test_the_project_recompiles(exported: Path) -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_value_of_a_try_expression_survives_the_join(tmp_path: Path) -> None:
-    # A generated program (hxsmith seed 214) whose nested `try` expressions print the value they
-    # produce: the code after the try read the register's old value instead of the joined one.
+def _behaves_like_the_original(tmp_path: Path, name: str) -> None:
     from crashtest.behavior import compare_programs, compile_haxe, resolve_hl_runtime
 
     if not shutil.which("haxe") or resolve_hl_runtime() is None:
         pytest.skip("requires Haxe and HashLink")
-    source = (Path(__file__).parent / "haxe" / "FuzzTryValue.hx").read_text()
-    original, error = compile_haxe(source, "FuzzTryValue", tmp_path / "original")
+    source = (Path(__file__).parent / "haxe" / f"{name}.hx").read_text()
+    original, error = compile_haxe(source, name, tmp_path / "original")
     assert error is None, error
     files = project.export(Bytecode.from_path(str(original)))
     folder = tmp_path / "project"
     project.write(str(folder), files)
     result = subprocess.run(["haxe", "build.hxml"], cwd=folder, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    compared = compare_programs(original, folder / "out.hl", "FuzzTryValue")
+    compared = compare_programs(original, folder / "out.hl", name)
     assert compared.passed, compared.to_json()
+
+
+def test_value_of_a_try_expression_survives_the_join(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 214) whose nested `try` expressions print the value they
+    # produce: the code after the try read the register's old value instead of the joined one.
+    _behaves_like_the_original(tmp_path, "FuzzTryValue")
+
+
+def test_value_chosen_by_a_switch_survives_the_join(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 253) whose switch assigns a variable in each arm and in
+    # its default: the code after it read only the default's copy.
+    _behaves_like_the_original(tmp_path, "FuzzSwitchJoin")
