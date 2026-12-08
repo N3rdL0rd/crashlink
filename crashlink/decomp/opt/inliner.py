@@ -537,6 +537,23 @@ class _ScopedLocalLifetime:
         return True
 
 
+class _ReadCensus(Dict[IRLocal, int]):
+    """Read counts per local, also indexed by name and by register so that "who else shares this
+    storage" is a lookup."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.by_name: Dict[str, List[IRLocal]] = {}
+        self.by_reg: Dict[int, List[IRLocal]] = {}
+
+    def __setitem__(self, key: IRLocal, value: int) -> None:
+        if key not in self:
+            self.by_name.setdefault(key.name, []).append(key)
+            if key.reg_idx is not None:
+                self.by_reg.setdefault(key.reg_idx, []).append(key)
+        super().__setitem__(key, value)
+
+
 class _ReferenceAwareOptimizer(TraversingIROptimizer):
     """Keep address-exposed storage until an alias lifetime can be proven over.
 
@@ -1421,7 +1438,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         # statements; e.g. `return []` for an `Array<Dynamic>` otherwise loses its
         # `ArrayDyn.alloc` wrapper match.
         self.move_into_reads = move_into_reads
-        self._census: Optional[Dict[IRLocal, int]] = None
+        self._census: Optional[_ReadCensus] = None
 
         # --- NEW: Pre-calculate the set of all user-named variables ---
         self._user_variable_names: Set[str] = set()
@@ -1879,13 +1896,13 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                 if isinstance(child, IRExpression):
                     self._census_expr(child, census, step)
 
-    def _read_census(self) -> Dict[IRLocal, int]:
+    def _read_census(self) -> _ReadCensus:
         """How often each local is read in the whole function, counted in one walk. Kept true
         across the inlines of a pass (see `_census_moved`, `_census_resume`, `_census_rebuilt`)
         instead of being recounted for every question."""
         census = self._census
         if census is None:
-            census = self._census = {}
+            census = self._census = _ReadCensus()
             self._census_statement(self.func.block, census)
         return census
 
@@ -1903,14 +1920,42 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         for local, count in operands.items():
             census[local] = census.get(local, 0) + count * replaced
 
+    def _census_forwarded(
+        self, statements: List[IRStatement], i: int, new_statements: List[IRStatement]
+    ) -> None:
+        """A `temp = expr` definition was moved into the one statement that read `temp`, and its
+        slot in the old list is taken by the statement emitted before it (if any): the reads of
+        `expr` stay where they are in count, `temp` loses its read, and the slot's change is
+        what `_census_resume` accounts for."""
+        census = self._census
+        if census is None:
+            return
+        moved = statements[i]
+        if not (isinstance(moved, IRAssign) and isinstance(moved.target, IRLocal)):
+            self._census = None
+            return
+        census[moved.target] = census.get(moved.target, 0) - 1
+        self._census_leaves_slot(statements, i, census)  # the definition leaves the tree...
+        if isinstance(moved.expr, IRExpression):
+            self._census_expr(moved.expr, census)  # ...and its expression turns up in the use
+        if new_statements:
+            self._census_statement(new_statements[-1], census, 1, "direct")
+
     def _census_resume(self, statements: List[IRStatement], new_statements: List[IRStatement], i: int) -> int:
         """`_resume_after_drop`, keeping the census true: the statement emitted before the dropped
         one takes its slot, so it then stands twice in the old list."""
         census = self._census
         if census is not None and new_statements:
-            self._census_statement(statements[i], census, -1)
+            self._census_leaves_slot(statements, i, census)
             self._census_statement(new_statements[-1], census, 1, "direct")
         return self._resume_after_drop(statements, new_statements, i)
+
+    def _census_leaves_slot(self, statements: List[IRStatement], i: int, census: Dict[IRLocal, int]) -> None:
+        """`statements[i]` is about to be replaced. A statement that also stands in another slot
+        shares its blocks with that one, and only loses its own expressions."""
+        gone = statements[i]
+        elsewhere = any(other is gone for k, other in enumerate(statements) if k != i)
+        self._census_statement(gone, census, -1, "direct" if elsewhere else "all")
 
     def _census_rebuilt(self, old: List[IRStatement], new: List[IRStatement]) -> None:
         """A block's statement list was replaced by the one built from it."""
@@ -1935,6 +1980,23 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             if (was > 0) != (now > 0):
                 self._census_statement(stmt, census, 1 if now else -1, "nested")
 
+    def _read_only_in(self, stmt: IRStatement, local: IRLocal) -> bool:
+        """Whether every read of `local`'s storage in the whole function is inside `stmt`, so nothing
+        after it reads the value: the census says so without walking the rest of the function.
+        Any other local with its name or its register counts as a read of the same storage."""
+        census = self._read_census()
+        total = census.get(local, 0)
+        # Counting stops once it has found them all: a statement is rarely the whole function.
+        if total == 0 or self._count_local_reads(stmt, local, None, None, total) != total:
+            return False
+        sharing = census.by_name.get(local.name, []) + (
+            census.by_reg.get(local.reg_idx, []) if local.reg_idx is not None else []
+        )
+        return not any(
+            census[other] > 0 and other != local and (other.name == local.name or other.same_register(local))
+            for other in sharing
+        )
+
     def _read_only_by(self, stmt: IRStatement, local: IRLocal) -> bool:
         """True if `stmt` is a plain statement (no nested control flow) that holds every
         read of `local` in the whole function, so whatever hazard surrounds the
@@ -1952,7 +2014,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         local: IRLocal,
         _visited: Optional[Set[int]] = None,
         _skip: Optional[IRStatement] = None,
-        _first: bool = False,
+        _first: int = 0,
     ) -> int:
         """Count read occurrences of `local` within `stmt`, recursing into
         nested blocks. Unlike `_stmt_contains_local` (which just answers "does
@@ -1971,7 +2033,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             count = 0
             for s in stmt.statements:
                 count += self._count_local_reads(s, local, _visited, _skip, _first)
-                if _first and count:
+                if _first and count >= _first:
                     break
             return count
 
@@ -2001,7 +2063,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         for child in stmt.get_children():
             if isinstance(child, IRBlock):
                 count += self._count_local_reads(child, local, _visited, _skip, _first)
-                if _first and count:
+                if _first and count >= _first:
                     break
         return count
 
@@ -2862,8 +2924,11 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                                 if rebinds or (inside_loop_body and self._provably_loop_fresh(block, i, temp_local))
                                 else (
                                     (hazardous and not self._read_only_by(next_stmt, temp_local))
-                                    or not _ScopedLocalLifetime(self.func.block).dead_in(
-                                        _Continuation.after(block.statements, i + 2, continuation), temp_local
+                                    or not (
+                                        self._read_only_in(next_stmt, temp_local)
+                                        or _ScopedLocalLifetime(self.func.block).dead_in(
+                                            _Continuation.after(block.statements, i + 2, continuation), temp_local
+                                        )
                                     )
                                 )
                             )
@@ -2925,7 +2990,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             ):
                 inlined = self._forward_inline_single_use(block, i, new_statements, continuation, hazardous)
                 if inlined:
-                    self._census = None
+                    self._census_forwarded(statements, i, new_statements)
                     if new_statements:
                         statements[i] = new_statements.pop()
                     else:
