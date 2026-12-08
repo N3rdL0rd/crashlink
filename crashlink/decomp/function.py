@@ -4,6 +4,7 @@ IRFunction and IRClass — the top-level decompilation orchestrators.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum as _Enum
@@ -354,6 +355,8 @@ class IRFunction:
         # source (Haxe's HL codegen is sensitive to it: without the continue a
         # constant-bounds loop with a catch can be unrolled by the compiler).
         self._trap_depth = 0
+        self._reg_events_cache: Optional[Dict[int, List[Tuple[int, bool]]]] = None
+        self._untracked_reuse_cache: Dict[int, bool] = {}
         # id(loop context) -> number of regions being lifted in that loop that stop
         # before its header (see `_lift_block`).
         self._bounded_regions: Dict[Optional[int], int] = {}
@@ -638,13 +641,22 @@ class IRFunction:
 
     def _read_after(self, reg: int, op_idx: int) -> bool:
         """True if `reg` is read after `op_idx` before it is next overwritten (linear order)."""
-        for idx in range(op_idx + 1, len(self.ops)):
-            op = self.ops[idx]
-            if reg in _op_reads(op):
-                return True
-            if _op_writes(op) == reg:
-                return False
-        return False
+        events = self._reg_events_cache
+        if events is None:
+            # Every register's reads and writes in op order (an op's reads before its write), so a
+            # question costs a bisection instead of a walk to the end of the function.
+            events = self._reg_events_cache = {}
+            for idx, op in enumerate(self.ops):
+                for read in set(_op_reads(op)):
+                    events.setdefault(read, []).append((idx, True))
+                written = _op_writes(op)
+                if written is not None:
+                    events.setdefault(written, []).append((idx, False))
+        timeline = events.get(reg)
+        if not timeline:
+            return False
+        at = bisect_right(timeline, (op_idx, True))
+        return at < len(timeline) and timeline[at][1]
 
     def _captured_before(self, reg: int, op_idx: int, since: int = 0) -> bool:
         """True if `reg` is captured by value by an anonymous closure in [since, op_idx): bound as the
@@ -671,6 +683,12 @@ class IRFunction:
         i.e. the register gets recycled as an anonymous compiler temp somewhere in
         its remaining lifetime, rather than staying the same named source variable
         for every subsequent write."""
+        cached = self._untracked_reuse_cache.get(reg)
+        if cached is None:
+            cached = self._untracked_reuse_cache[reg] = self._scan_untracked_reuse(reg)
+        return cached
+
+    def _scan_untracked_reuse(self, reg: int) -> bool:
         first_assign = self._reg_first_assign.get(reg)
         if first_assign is None or first_assign < 0:
             return False
