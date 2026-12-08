@@ -2977,6 +2977,55 @@ def _generate_function_pseudo(ir_func: IRFunction) -> str:
     return _generate_function_pseudo_mapped(ir_func)[0]
 
 
+def _propagate_nested_array_types(
+    root: IRStatement, local_types: Dict[str, str], literal_arrays: Dict[str, str]
+) -> None:
+    """A local read out of an array of arrays (`t = rows[i]`, then `u = t`) is the inner array:
+    where only its erased `Array<Dynamic>` was recovered it takes the element type of the outer."""
+    links: List[Tuple[str, str, bool]] = []  # (target, source, element of source)
+    pending: List[IRStatement] = [root]
+    seen: Set[int] = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        pending.extend(node.get_children())
+        if isinstance(node, IRAssign) and isinstance(node.target, IRLocal):
+            source = _strip_casts(node.expr) if isinstance(node.expr, IRExpression) else None
+            backing = _strip_casts(source.array) if isinstance(source, IRArrayAccess) else None
+            if isinstance(backing, IRField) and backing.field_name == "array":
+                backing = _strip_casts(backing.target)
+            if isinstance(backing, IRLocal):
+                links.append((node.target.name, backing.name, True))
+            elif isinstance(source, IRLocal):
+                links.append((node.target.name, source.name, False))
+    held: Dict[str, str] = {}
+    for _ in range(len(links) + 1):
+        changed = False
+        for target, source, element in links:
+            of_source = held.get(source) or literal_arrays.get(source) or local_types.get(source, "")
+            inner = re.fullmatch(r"Array<(Array<.+>)>", of_source) if element else re.fullmatch(r"(Array<.+>)", of_source)
+            if inner is not None and inner.group(1) != "Array<Dynamic>" and held.get(target) != inner.group(1):
+                held[target] = inner.group(1)
+                changed = True
+        if not changed:
+            break
+    for target, annotation in held.items():
+        if local_types.get(target) == "Array<Dynamic>":
+            local_types[target] = annotation
+    # The other way round: an inner array typed by its own uses says what the erased outer one holds.
+    for target, source, element in links:
+        inner_type = local_types.get(target, "")
+        if (
+            element
+            and local_types.get(source) == "Array<Array<Dynamic>>"
+            and inner_type.startswith("Array<")
+            and inner_type != "Array<Dynamic>"
+        ):
+            local_types[source] = f"Array<{inner_type}>"
+
+
 def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int, int]]:
     """Like _generate_function_pseudo, but also returns an opcode→line map (body-relative)."""
     code: Bytecode = ir_func.code
@@ -3305,6 +3354,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         only = next(iter(found))
         if len(found) == 1 and only is not None:
             local_types[name] = typeargs.refine_map(disasm.type_to_haxe(only), map_values.get(name))
+    _propagate_nested_array_types(ir_func.block, local_types, literal_arrays)
     receiver_types = _virtual_receiver_static_types(ir_func, code)
     for name, haxe_type in receiver_types.items():
         if name in local_types:
