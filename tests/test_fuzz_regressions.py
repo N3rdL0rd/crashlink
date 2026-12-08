@@ -91,12 +91,21 @@ class Probe {
         return x.length;
     }
 
+    static final KB = Std.string(Std.parseInt("1") == 1);
+
+    static function bracketsInStrings():Int {
+        var c6 = '(${KB}'.length;
+        var c7 = ('(' + KB + ', ').indexOf("zz");
+        return c6 + c7;
+    }
+
     static function pickMap(n:Int):Bool {
 		// Two maps with different value types, one register: the Bool evidence of the first must not type the second.
 		return (try { var m24:Map<String, Bool> = new Map<String, Bool>(); (m24.get("dd") ?? false); } catch (e:Dynamic) { var m26:Map<String, String> = (["a" => "x", "e" => "y"] : Map<String, String>); m26.exists("b"); });
 	}
 
     static function main() {
+        Sys.println(bracketsInStrings());
         Sys.println(concatSlices(["a"], ["b"]));
         Sys.println(optionalArgs());
 		Sys.println(pickMap(1));

@@ -3773,6 +3773,8 @@ def _needs_receiver_parens(text: str) -> bool:
     text = strip(text)  # a decision only: span markers are neither operators nor operands
     if re.match(r"\s*(?:[-!~]|cast\b|new\b)", text):
         return True
+    # A bracket inside a string is no bracket: take the strings out before counting.
+    text = re.sub(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'", '""', text)
     depth = 0
     plain = []
     for ch in text:
@@ -3783,7 +3785,6 @@ def _needs_receiver_parens(text: str) -> bool:
         elif depth == 0:
             plain.append(ch)
     outside = "".join(plain)
-    outside = re.sub(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'", "", outside)
     return bool(re.search(r"\s(?:[-+*/%<>=!&|^?:]+|->|is)\s", outside))
 
 
