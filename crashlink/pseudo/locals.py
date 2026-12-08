@@ -1095,6 +1095,20 @@ def _collect_locals(root: IRStatement) -> Dict[str, str]:
             elif isinstance(slot, IREnumPattern):
                 collect_pattern(slot)
 
+    def declared_type(stmt: IRLocal) -> str:
+        if stmt.native_elem_type is not None:
+            elem_haxe_type = disasm._haxe_annotation(stmt.code, stmt.native_elem_type)
+            return f"hl.NativeArray<{elem_haxe_type}>"
+        if stmt.native_map_class is not None:
+            return stmt.native_map_class
+        if stmt.array_elem_type is not None:
+            elem_haxe_type = disasm._haxe_annotation(stmt.code, stmt.array_elem_type)
+            return f"Array<{elem_haxe_type}>"
+        type_name = disasm._haxe_annotation(stmt.code, stmt.get_type())
+        if stmt.is_unsigned and type_name == "Int":
+            type_name = "UInt"
+        return type_name
+
     def visit(stmt: IRStatement) -> None:
         if id(stmt) in seen:
             return
@@ -1126,19 +1140,7 @@ def _collect_locals(root: IRStatement) -> Dict[str, str]:
         if isinstance(stmt, IRLocal):
             if stmt.name in pattern_locals or id(stmt) in catch_bindings:
                 return
-            if stmt.native_elem_type is not None:
-                elem_haxe_type = disasm._haxe_annotation(stmt.code, stmt.native_elem_type)
-                type_name = f"hl.NativeArray<{elem_haxe_type}>"
-            elif stmt.native_map_class is not None:
-                type_name = stmt.native_map_class
-            elif stmt.array_elem_type is not None:
-                elem_haxe_type = disasm._haxe_annotation(stmt.code, stmt.array_elem_type)
-                type_name = f"Array<{elem_haxe_type}>"
-            else:
-                local_type = stmt.get_type()
-                type_name = disasm._haxe_annotation(stmt.code, local_type)
-                if stmt.is_unsigned and type_name == "Int":
-                    type_name = "UInt"
+            type_name = declared_type(stmt)
             if stmt.name in locals and locals[stmt.name] != type_name:
                 locals[stmt.name] = "Dynamic"
             else:
@@ -1147,6 +1149,12 @@ def _collect_locals(root: IRStatement) -> Dict[str, str]:
             visit(child)
 
     visit(root)
+    # A pattern binds its names only inside its own case; a name some other statement also assigns
+    # needs a declaration of its own for those writes.
+    for name in pattern_locals:
+        written = _find_assignment_recursive(name, root)
+        if name not in locals and written is not None and isinstance(written.target, IRLocal):
+            locals[name] = declared_type(written.target)
 
     # Upgrade raw hl.Bytes temporaries that feed ArrayBase.alloc* calls to
     # hl.BytesAccess<T>. This lets the decompiled byte-manipulation pattern
