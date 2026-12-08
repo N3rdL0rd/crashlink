@@ -199,3 +199,9 @@ def test_value_left_by_a_nested_try_body_is_kept(tmp_path: Path) -> None:
     # A generated program (hxsmith seed 988) printing the value of nested `try` expressions: the
     # value the inner body ends with was folded into the exception register and lost.
     _behaves_like_the_original(tmp_path, "FuzzNestedTryValue")
+
+
+def test_array_filled_by_pushes_after_an_empty_allocation_keeps_its_element_type(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 983) whose `Array<Bool>` starts as `[]`: the allocation's
+    # `Dyn` storage type was taken for the element type.
+    _behaves_like_the_original(tmp_path, "FuzzEmptyArrayPush")

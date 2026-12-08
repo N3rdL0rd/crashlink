@@ -467,15 +467,16 @@ class IRArrayObjWrapperOptimizer(TraversingIROptimizer):
                         values, consumed = folded
                         literal = IRArrayLiteral(self.func.code, values, stmt.target.get_type())
                         elem_type = self._empty_array_elem_type(arg, local_defs)
-                        if not values or (
-                            elem_type is not None and elem_type.kind.value != Type.Kind.DYN.value
-                        ):
+                        if elem_type is not None and elem_type.kind.value != Type.Kind.DYN.value:
                             literal.recovered_elem_type = elem_type
                         drop.update(consumed)
                         stmt.expr = literal
                 elif self._is_empty_array_alloc(arg, local_defs):
                     literal = IRArrayLiteral(self.func.code, [], stmt.target.get_type())
-                    literal.recovered_elem_type = self._empty_array_elem_type(arg, local_defs)
+                    elem_type = self._empty_array_elem_type(arg, local_defs)
+                    # Every array of references stores `Dyn`; it names no element type.
+                    if elem_type is not None and elem_type.kind.value != Type.Kind.DYN.value:
+                        literal.recovered_elem_type = elem_type
                     stmt.expr = literal
                 # Any other non-empty wrapper (e.g. after a blit into an
                 # already-populated array) must stay so pseudo can render
