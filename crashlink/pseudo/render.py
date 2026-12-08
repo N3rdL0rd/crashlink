@@ -1011,6 +1011,9 @@ def _render_expression(
             operand = operand.expr
         value = _expression_to_haxe(operand, code, ir_function)
         default = _expression_to_haxe(expr.default, code, ir_function)
+        if strip(value) == "null":
+            # `null` is never a basic value, so the default is the whole expression.
+            return default
         return f"({value} ?? {default})"
 
     elif isinstance(expr, IRField):
@@ -2555,6 +2558,23 @@ def _generate_statements(
                 declared_vars_in_scope.add(target.name)
                 continue
 
+            named_enum = enum_type
+            if stmt.enum_patterns:
+                named_enum = next(iter(stmt.enum_patterns.values())).enum_type.resolve(code).definition
+            if isinstance(named_enum, Enum):
+                if isinstance(stmt.value, IREnumIndex):
+                    scrutinee: Optional[IRExpression] = stmt.value.value
+                else:
+                    scrutinee = _detect_enum_value_from_cases(stmt) or stmt.value
+                declared_dynamic = getattr(ir_function, "_declared_dynamic", ())
+                if scrutinee is not None and (
+                    not isinstance(scrutinee.get_type().definition, Enum)
+                    or isinstance(scrutinee, IRLocal)
+                    and scrutinee.name in declared_dynamic
+                ):
+                    # The value is not typed as the enum its cases name (a register shared with
+                    # another type), so Haxe cannot resolve the constructors they spell.
+                    enum_value_str = f"({enum_value_str} : {destaticify(disasm._enum_name(code, named_enum))})"
             output_lines.append(f"{indent}switch ({enum_value_str}) {{")
             if isinstance(stmt.value, IREnumIndex):
                 switch_value_expr = stmt.value.value
@@ -3315,6 +3335,8 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     # pre-declared at the top of the function to avoid Haxe block-scoping errors
     # (the variable would otherwise be undefined at the point of first *use*).
     local_types = _collect_locals(ir_func.block)
+    # A name the function gives several types is declared Dynamic.
+    setattr(ir_func, "_declared_dynamic", {name for name, kind in local_types.items() if kind == "Dynamic"})
     unused_static_aliases = _unused_static_aliases(ir_func.block, code)
     for name in unused_static_aliases:
         local_types.pop(name, None)

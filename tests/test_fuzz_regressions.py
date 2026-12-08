@@ -224,3 +224,10 @@ def test_null_passed_beside_a_basic_value_for_one_type_parameter(tmp_path: Path)
     # A generated program (hxsmith seed 1032) calling a generic function with an Int and a null:
     # the type parameter is the nullable Int, not the Int the first argument alone would bind.
     _behaves_like_the_original(tmp_path, "FuzzNullBesideBasic")
+
+
+def test_enum_switch_on_a_variable_declared_dynamic_and_null_coalescing_on_null(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 1015): a switch over an enum held in a variable whose
+    # register also holds other types (declared Dynamic, so the constructors in the cases are
+    # unresolvable), and an `x ?? n` whose left side folded to null.
+    _behaves_like_the_original(tmp_path, "FuzzEnumSwitchOnShared")
