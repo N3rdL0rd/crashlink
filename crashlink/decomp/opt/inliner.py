@@ -746,6 +746,7 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
         self._user_variable_names: Set[str] = set()
         self._user_reg_indices: Set[int] = set()
         self._outer_loop_of_block: Optional[Dict[int, Optional[IRStatement]]] = None
+        self._try_blocks: Optional[Set[int]] = None
         if self.func.func.has_debug and self.func.func.assigns:
             for name_ref, op_idx in self.func.func.assigns:
                 self._user_variable_names.add(name_ref.resolve(self.func.code))
@@ -756,6 +757,26 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                         self._user_reg_indices.add(op.df["dst"].value)
                     except KeyError:
                         pass
+
+    def _handler_blocks(self) -> Set[int]:
+        """The bodies of try statements and their handlers: the blocks whose last values are the
+        value of an expression the code after the statement reads."""
+        if self._try_blocks is None:
+            found: Set[int] = set()
+            pending: List[IRStatement] = [self.func.block]
+            seen: Set[int] = set()
+            while pending:
+                node = pending.pop()
+                if id(node) in seen:
+                    continue
+                seen.add(id(node))
+                if isinstance(node, IRTryCatch):
+                    found.add(id(node.try_block))
+                    found.add(id(node.catch_block))
+                    found.update(id(extra) for _, extra in node.extra_catches)
+                pending.extend(node.get_children())
+            self._try_blocks = found
+        return self._try_blocks
 
     def _is_user_local(self, local: IRLocal) -> bool:
         if local.name in self._user_variable_names:
@@ -1223,12 +1244,12 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                             used_outside = self._read_elsewhere_in_loop(
                                 block, assigned_local, (current_stmt, assign_next_stmt)
                             )
-                        # A pair that ends its block hands the value on: a try body leaves its result
-                        # in the local for the code after the try.
+                        # A block hands its values on: a try body leaves its result in the local for
+                        # the code after the try.
                         if (
                             isinstance(assigned_local, IRLocal)
                             and not used_outside
-                            and i + 2 >= len(block.statements)
+                            and id(block) in self._handler_blocks()
                             and not (
                                 isinstance(assign_next_stmt.target, IRLocal)
                                 and _ScopedLocalLifetime.kills(assign_next_stmt.target, assigned_local)

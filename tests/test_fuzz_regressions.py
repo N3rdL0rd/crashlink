@@ -237,3 +237,9 @@ def test_reassigned_variable_read_while_its_new_value_is_built(tmp_path: Path) -
     # A generated program (hxsmith seed 3098): `v = {..., inner: v.inner}` builds the new object in a
     # fresh register the debug info also names `v`, while the old `v` is still read.
     _behaves_like_the_original(tmp_path, "FuzzReassignedObject")
+
+
+def test_constant_a_try_body_ends_with_survives(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 3004): `try (if (false) throw x else "caf\u00e9") catch ...`
+    # evaluates to a constant the code after the try reads; the body's temporary was inlined away.
+    _behaves_like_the_original(tmp_path, "FuzzTryValueConst")
