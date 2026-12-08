@@ -3310,6 +3310,9 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     for local in ir_func.all_locals:
         if local.reg_idx is not None and not re.fullmatch(r"var\d+", local.name):
             names_by_reg.setdefault(local.reg_idx, set()).add(local.name)
+    webs_by_reg: Dict[Optional[int], Set[Optional[int]]] = {}
+    for local in ir_func.all_locals:
+        webs_by_reg.setdefault(local.reg_idx, set()).add(local.web)
     stored_values = _map_values_stored(
         ir_func.block,
         code,
@@ -3340,6 +3343,9 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             if (
                 proposed is not None
                 and len(names_by_reg.get(local.reg_idx, ())) <= 1
+                # A compiler temporary reused for unrelated values is one name over several
+                # webs: what the register held elsewhere says nothing of this one.
+                and not (re.fullmatch(r"var\d+", local.name) and len(webs_by_reg.get(local.reg_idx, ())) > 1)
                 and not (held and held - {"?"} and held != {proposed})
             ):
                 local_types[local.name] = typeargs.refine_array(local_types[local.name], proposed)
