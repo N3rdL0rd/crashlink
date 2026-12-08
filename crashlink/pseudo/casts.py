@@ -305,7 +305,21 @@ def _literal_array_types(root: IRStatement, code: Bytecode) -> Dict[str, str]:
             and isinstance(stmt.expr, IRArrayLiteral)
         ):
             annotation = _literal_type_annotation(stmt.expr, code)
-            found.setdefault(stmt.target.name, set()).add(annotation or "")
+            # An empty literal says nothing of its own: what is pushed into it does.
+            if annotation or stmt.expr.elements:
+                found.setdefault(stmt.target.name, set()).add(annotation or "")
+        for node in stmt.get_children():
+            if (
+                isinstance(node, IRCall)
+                and isinstance(node.target, IRConst)
+                and isinstance(node.target.value, Function)
+                and code.full_func_name(node.target.value) == "hl.types.ArrayObj.push"
+                and len(node.args) == 2
+            ):
+                receiver, pushed = _strip_casts(node.args[0]), _strip_casts(node.args[1])
+                if isinstance(receiver, IRLocal):
+                    annotation = _literal_type_annotation(pushed, code) if isinstance(pushed, IRArrayLiteral) else None
+                    found.setdefault(receiver.name, set()).add(f"Array<{annotation}>" if annotation else "")
         for child in stmt.get_children():
             visit(child)
 
