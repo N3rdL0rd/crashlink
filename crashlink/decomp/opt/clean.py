@@ -142,7 +142,13 @@ class IRLoopConditionOptimizer(_ReferenceAwareOptimizer):
         if isinstance(stmt, IRBlock):
             live = set(live_out)
             for child in reversed(stmt.statements):
-                live = self._live_before(child, live)
+                if isinstance(child, IRAssign) and isinstance(child.target, IRLocal):
+                    # The common statement, updated in place: copying the live set for each one
+                    # makes a long block quadratic.
+                    live.discard(child.target.name)
+                    live.update(self._read_names(child.expr))
+                else:
+                    live = self._live_before(child, live)
             return live
         if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal):
             return (live_out - {stmt.target.name}) | self._read_names(stmt.expr)
