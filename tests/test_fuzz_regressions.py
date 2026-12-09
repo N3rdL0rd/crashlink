@@ -291,3 +291,9 @@ def test_temporary_copied_to_a_variable_but_read_after_the_block(tmp_path: Path)
     # A generated program (hxsmith seed 3339): each arm of a switch ends `tmp = "pink"; v = tmp` and the code
     # after the switch reads `tmp` (the compiler's alias of `v`); the temporary was folded into the copy.
     _behaves_like_the_original(tmp_path, "FuzzCopyIntoAlias")
+
+
+def test_expression_over_a_variable_just_updated_is_not_a_recompute(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 3212): `++v + i` unrolled gives `v = v + 1; t = v + 1`, which is not
+    # the same value computed twice.
+    _behaves_like_the_original(tmp_path, "FuzzRecomputeAfterUpdate")

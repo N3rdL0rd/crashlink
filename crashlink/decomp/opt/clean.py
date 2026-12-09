@@ -1614,6 +1614,8 @@ class IRRedundantRecomputeEliminator(_ReferenceAwareOptimizer):
                 and not _has_observable_effects(stmt.expr)
                 and not _is_closure_producing_field(stmt.expr)
                 and _structurally_equal(stmt.expr, nxt.expr)
+                # `v = v + 1; w = v + 1` is not a recompute: `v` changed in between
+                and not _mentions_local(stmt.expr, stmt.target)
             ):
                 new_statements.append(stmt)
                 new_statements.append(IRAssign(self.func.code, nxt.target, stmt.target).adopt(nxt))
