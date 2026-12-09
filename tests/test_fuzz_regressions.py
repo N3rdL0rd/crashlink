@@ -313,3 +313,9 @@ def test_null_passed_for_a_parameter_with_a_default(tmp_path: Path) -> None:
     # A generated program (hxsmith seed 3432): `f(d0:Int = 25, ?d1:String)` called as `f()`; the skipped Int stayed
     # a null, which Haxe rejects for a basic type.
     _behaves_like_the_original(tmp_path, "FuzzNullForDefault")
+
+
+def test_default_behind_a_boxed_default(tmp_path: Path) -> None:
+    # From Dead Cells' AnimManager: `spd:Null<Float> = 1.0` opens a function whose later `loop:Bool = true`
+    # went unrecognised, leaving the callers' optional argument a reference.
+    _behaves_like_the_original(tmp_path, "FuzzNullFloatThenBool")
