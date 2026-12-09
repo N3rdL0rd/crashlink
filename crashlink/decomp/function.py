@@ -594,6 +594,33 @@ class IRFunction:
         """Get the current IRLocal for a register, respecting SSA-esque name transitions."""
         return self.locals[reg_idx]
 
+    def _anonymous_name_taken(self, name: str, reg_idx: int) -> bool:
+        """Whether `name` is an anonymous name (`var91`) another register has or will have: it belongs
+        to one register, and another's, past or present, is a different value."""
+        if not _ANON_NAME.fullmatch(name):
+            return False
+        number = int(name[3:])
+        if number != reg_idx and (number < len(self.func.regs) or number in self._web_name_numbers()):
+            return True
+        # Names the register's later splits take (`var9` + `1`) are in `all_locals`.
+        owners = self._anonymous_owners()
+        return bool(owners.get(name, set()) - {reg_idx})
+
+    def _web_name_numbers(self) -> Set[int]:
+        if self._web_numbers_len != len(self._web_names):
+            self._web_numbers = set(self._web_names.values())
+            self._web_numbers_len = len(self._web_names)
+        return self._web_numbers
+
+    def _anonymous_owners(self) -> Dict[str, Set[int]]:
+        """Anonymous local name -> the registers that locals of that name belong to, kept up to date
+        by reading only the locals added since the last call."""
+        for local in self.all_locals[self._owners_seen :]:
+            if local.reg_idx is not None and _ANON_NAME.fullmatch(local.name):
+                self._owners.setdefault(local.name, set()).add(local.reg_idx)
+        self._owners_seen = len(self.all_locals)
+        return self._owners
+
     def _split_local(
         self,
         reg_idx: int,
@@ -621,13 +648,6 @@ class IRFunction:
             for i, loc in enumerate(self.locals)
             if i != reg_idx and (loc.get_type() != new_type or self._has_untracked_reuse(i))
         }
-        # An anonymous name (`var9` + `1` = `var91`) belongs to one register: another's, past or
-        # present, is a different value.
-        existing_names.update(
-            loc.name for loc in self.all_locals if loc.reg_idx != reg_idx and _ANON_NAME.fullmatch(loc.name)
-        )
-        existing_names.update(f"var{other}" for other in range(len(self.func.regs)) if other != reg_idx)
-        existing_names.update(f"var{number}" for number in self._web_names.values() if number != reg_idx)
         if avoid_same_reg:
             existing_names.add(self.locals[reg_idx].name)
         if fresh:
@@ -642,7 +662,7 @@ class IRFunction:
                     and (self._read_after(i, defining_op_idx) or self._captured_before(i, defining_op_idx))
                 ):
                     existing_names.add(name)
-        while name in existing_names:
+        while name in existing_names or self._anonymous_name_taken(name, reg_idx):
             name = f"{base_name}{suffix}"
             suffix += 1
         new_local = IRLocal(
@@ -763,6 +783,10 @@ class IRFunction:
         self._web_of_def: Dict[int, int] = {}
         self._web_locals: Dict[int, IRLocal] = {}
         self._web_names: Dict[int, int] = {}
+        self._web_numbers: Set[int] = set()
+        self._web_numbers_len = -1
+        self._owners: Dict[str, Set[int]] = {}
+        self._owners_seen = 0
         assert self.cfg is not None
         ops = self.ops
         regs = self.func.regs
@@ -1655,9 +1679,11 @@ class IRFunction:
             seen.add(id(node))
             if isinstance(node, IRAssign) and node.target is catch_local:
                 taken = {local.name for local in self.all_locals}
-                taken.update(f"var{number}" for number in self._web_names.values())
                 suffix = 1
-                while f"{catch_local.name}{suffix}" in taken:
+                while (
+                    f"{catch_local.name}{suffix}" in taken
+                    or self._anonymous_name_taken(f"{catch_local.name}{suffix}", catch_local.reg_idx or 0)
+                ):
                     suffix += 1
                 catch_local.name = f"{catch_local.name}{suffix}"
                 return
@@ -2964,11 +2990,10 @@ class IRFunction:
             # A fresh name avoids overwriting a still-live source local in another
             # register. Copies belong at the outgoing edges, after all branch reads.
             used_names = {local.name for local in self.all_locals}
-            used_names.update(f"var{number}" for number in self._web_names.values())  # webs yet to be entered
             base = f"var{reg}"
             name = base
             suffix = 1
-            while name in used_names:
+            while name in used_names or self._anonymous_name_taken(name, reg):
                 name = f"{base}{suffix}"
                 suffix += 1
             merged = self._split_local(reg, name)

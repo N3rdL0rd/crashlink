@@ -747,6 +747,7 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
         self._user_reg_indices: Set[int] = set()
         self._outer_loop_of_block: Optional[Dict[int, Optional[IRStatement]]] = None
         self._mentions: Optional[IRMentionIndex] = None
+        self._try_blocks: Optional[Set[int]] = None
         if self.func.func.has_debug and self.func.func.assigns:
             for name_ref, op_idx in self.func.func.assigns:
                 self._user_variable_names.add(name_ref.resolve(self.func.code))
@@ -757,6 +758,26 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                         self._user_reg_indices.add(op.df["dst"].value)
                     except KeyError:
                         pass
+
+    def _handler_blocks(self) -> Set[int]:
+        """The bodies of try statements and their handlers: the blocks whose last values are the
+        value of an expression the code after the statement reads."""
+        if self._try_blocks is None:
+            found: Set[int] = set()
+            pending: List[IRStatement] = [self.func.block]
+            seen: Set[int] = set()
+            while pending:
+                node = pending.pop()
+                if id(node) in seen:
+                    continue
+                seen.add(id(node))
+                if isinstance(node, IRTryCatch):
+                    found.add(id(node.try_block))
+                    found.add(id(node.catch_block))
+                    found.update(id(extra) for _, extra in node.extra_catches)
+                pending.extend(node.get_children())
+            self._try_blocks = found
+        return self._try_blocks
 
     def _read_beyond(self, local: IRLocal, consumer: IRStatement) -> bool:
         """Whether `local` may be read other than by `consumer`, somewhere the block scan did not
@@ -1243,6 +1264,18 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                         if (
                             isinstance(assigned_local, IRLocal)
                             and not used_outside
+                            and (
+                                # a try body or handler leaves its value for the code after the statement
+                                id(block) in self._handler_blocks()
+                                # an update in place (`v = v - 1`) is a variable, not a temporary
+                                or self._expr_contains_local(expr_to_inline, assigned_local)
+                                # `v = tmp`: the compiler's alias of `v`, which later code may read
+                                or (
+                                    assign_next_stmt.expr == assigned_local
+                                    and isinstance(assign_next_stmt.target, IRLocal)
+                                    and self._is_user_local(assign_next_stmt.target)
+                                )
+                            )
                             and self._read_beyond(assigned_local, assign_next_stmt)
                             and not (
                                 isinstance(assign_next_stmt.target, IRLocal)
