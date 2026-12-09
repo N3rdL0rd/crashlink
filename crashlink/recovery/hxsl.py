@@ -370,10 +370,10 @@ def _type_str(t: Any) -> str:
         return "Channel"
     if name == "TStruct":
         fields = t.args[0] if t.args else []
-        inner = ", ".join(
-            f"var {c.get('name', '?')} : {_type_str(c.get('type'))}" for c in fields if isinstance(c, dict)
+        inner = "".join(
+            f"var {c.get('name', '?')} : {_type_str(c.get('type'))}; " for c in fields if isinstance(c, dict)
         )
-        return "{ " + inner + " }"
+        return "{ " + inner + "}"
     # Strip the leading T: TFloat->Float, TMat4->Mat4, TSampler2D->Sampler2D, ...
     return name[1:] if name.startswith("T") else name
 
