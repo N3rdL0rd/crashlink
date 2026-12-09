@@ -561,8 +561,10 @@ def _class_body(
 
     # If this class is an hxsl shader, its real source is the serialized ShaderData
     # (the bytecode only holds generated uniform-plumbing). Recover and render it.
+    # A project keeps the plumbing as the class it is: the macro that turns the source back into
+    # it is not run there, so the source would not compile.
     try:
-        shader = hxsl.shader_for_class(code, class_name)
+        shader = hxsl.shader_for_class(code, class_name) if module is None else None
         if shader is not None:
             return hxsl.render_shader(shader), set(), "hxsl.Shader"
     except (KeyError, IndexError, TypeError, ValueError, AttributeError):
