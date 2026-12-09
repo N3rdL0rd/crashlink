@@ -2435,13 +2435,21 @@ def _generate_statements(
             source = stmt.array
             while isinstance(source, IRCast):  # a Dynamic-to-array cast prints as its operand
                 source = source.expr
+            # An element of a field whose declaration says `Array<Dynamic>` is Dynamic as well.
+            from_erased_field = (
+                isinstance(source, IRArrayAccess)
+                and isinstance(source.array, IRField)
+                and disasm._haxe_annotation(code, source.array.get_type()) == "Array<Dynamic>"
+            )
             if not isinstance(source, IRArrayLiteral) and (
-                source.get_type().kind.value == Type.Kind.DYN.value or array_str.startswith("cast ")
+                source.get_type().kind.value == Type.Kind.DYN.value
+                or strip(array_str).startswith(("cast ", "(cast "))
+                or from_erased_field
             ):
                 # An array out of an erased container (a `Map<Int, Array<T>>` value) or handed over by
                 # `ArrayBase.alloc*`: Haxe won't iterate Dynamic, but a Dynamic value checks as any type.
                 elem_type = disasm._haxe_annotation(code, stmt.elem.get_type())
-                array_str = f"({array_str} : Array<{elem_type}>)"
+                array_str = f"(cast {array_str} : Array<{elem_type}>)" if from_erased_field else f"({array_str} : Array<{elem_type}>)"
             if isinstance(source, IRArrayLiteral) and not stmt.rerolled:
                 # Haxe unrolls `for (x in [1, 2, 3])` itself; a loop that survived in the
                 # bytecode iterated a temp (an inlined `[1, 2, 3].map(f)`), so bind one.
