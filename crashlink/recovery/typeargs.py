@@ -398,6 +398,13 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
         backing: Dict[int, int] = {}
         poisoned: Set[int] = set()
         ops = func.ops
+        # A register that something other than a copy also writes is reused for unrelated arrays:
+        # a copy into it says nothing of the array that comes later.
+        reused = {
+            op.df["dst"].value
+            for op in ops
+            if op.op != "Mov" and op.df.get("dst") is not None and regs[op.df["dst"].value] in array_types
+        }
         for index, op in enumerate(ops):
             name, df = op.op, op.df
             written = df.get("dst")
@@ -407,7 +414,11 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                 if not _from_std_array_code(code, op):
                     poisoned.add(written.value)
             if name == "Mov":
-                if regs[df["dst"].value] in array_types and regs[df["src"].value] in array_types:
+                if (
+                    regs[df["dst"].value] in array_types
+                    and regs[df["src"].value] in array_types
+                    and df["dst"].value not in reused
+                ):
                     parent[find(df["dst"].value)] = find(df["src"].value)
             elif name == "Field" and regs[df["obj"].value] in array_types:
                 owner = code.types[regs[df["obj"].value]].definition

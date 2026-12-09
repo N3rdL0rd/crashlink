@@ -255,3 +255,9 @@ def test_loop_counter_increment_named_for_a_later_alias(tmp_path: Path) -> None:
     # A generated program (hxsmith seed 3002): `var w = Id.lift(n)` after a do-while compiles onto the
     # counter's register, and the debug info names the loop's `n++` for it; the counter never advanced.
     _behaves_like_the_original(tmp_path, "FuzzLoopCounterAlias")
+
+
+def test_array_copied_into_a_register_later_reused_for_another_array(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 3343): a `Array<Bool>` is copied into a register that then holds an
+    # `Array<String>`, which gave the first one the second's element type.
+    _behaves_like_the_original(tmp_path, "FuzzReusedArrayRegister")
