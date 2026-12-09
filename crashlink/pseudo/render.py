@@ -539,6 +539,11 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             isinstance(arg, IRConst)
             and arg.const_type == IRConst.ConstType.NULL
             and isinstance(params[i], Ref)
+            # A later bare `null` could be taken for this parameter, leaving the one it was for unfilled.
+            and not any(
+                isinstance(later := call_args[j], IRConst) and later.const_type == IRConst.ConstType.NULL
+                for j in range(i + 1, len(rendered))
+            )
             and all(
                 _basic(params[i]) != nullable_basic_name(code, call_args[j].get_type())
                 for j in range(i + 1, len(rendered))
@@ -1257,7 +1262,7 @@ def _render_expression(
             return expr.binding.name
         if (
             isinstance(expr.value, IRLocal)
-            and getattr(ir_function, "_ctx_param", None) == expr.value.name
+            and expr.value.name in (getattr(ir_function, "_ctx_param", None) or ())
             and expr.field_name.startswith("param")
         ):
             return f"{_CTX_MARK}{int(expr.field_name.removeprefix('param'))}{_CTX_MARK}"

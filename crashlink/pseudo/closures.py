@@ -37,7 +37,7 @@ def _is_lambda_text(rendered: str) -> bool:
     return _LAMBDA_START.match(strip(rendered)) is not None
 
 
-_LAMBDA_START = re.compile(r"(\([^()]*\)|\w+) -> ")
+_LAMBDA_START = re.compile(r"(\([^()]*\)|\w+) -> |function\(")
 
 
 def _paren_lambda(rendered: str) -> str:

@@ -88,14 +88,16 @@ def _closure_context_body(helper_ir: IRFunction) -> Optional[Tuple[List[str], st
     if not isinstance(ctx_type, Enum) or ctx_type.name.value != 0:
         return None
     ctx_name = helper_ir.locals[0].name
-    setattr(helper_ir, "_ctx_param", ctx_name)
+    # A helper lifted out as a static function names its `this` parameter `arg0` as it renders.
+    names = frozenset({ctx_name, "arg0"} if ctx_name == "this" else {ctx_name})
+    setattr(helper_ir, "_ctx_param", names)
     try:
         entry = _closure_inline_body(helper_ir)
         if entry is None:
             entry = _closure_block_body(helper_ir)
     finally:
         setattr(helper_ir, "_ctx_param", None)
-    if entry is None or re.search(rf"\b{re.escape(ctx_name)}\b", entry[1]):
+    if entry is None or any(re.search(rf"\b{re.escape(name)}\b", entry[1]) for name in names):
         return None  # the context itself is used, not just read
     return entry
 
@@ -585,12 +587,12 @@ def _class_body(
                 header += f"<{', '.join(_scope_text(code, arg) for arg in super_args)}>"
     # A class hxbit's `Serializable` macro rewrote is rendered as written:
     # without the members the macro generates again on recompile.
-    serializable = metadata.serializable_class(ir_class)
+    serializable = metadata.serializable_class(ir_class) if module is None else None
     static_methods = ir_class.static_methods
     methods = ir_class.methods
     static_fields = ir_class.static_fields
     fields = ir_class.fields
-    header += _implements_clause(code, ir_class.dynamic)
+    header += _implements_clause(code, ir_class.dynamic, module is not None)
     # An unnamed virtual-typed slot caches the object as one of its interfaces:
     # the compiler adds it, source never declares it.
     fields = [
@@ -600,7 +602,7 @@ def _class_body(
     ]
     if serializable is not None:
         if serializable.root:
-            header += " implements metadata.Serializable"
+            header += " implements hxbit.Serializable"
         static_methods = [m for m in static_methods if not metadata.is_generated_method(m)]
         methods = [m for m in methods if not metadata.is_generated_method(m)]
         static_fields = [f for f in static_fields if not metadata.is_generated_field(code, f[0], f[1], True)]
@@ -652,7 +654,7 @@ def _class_body(
     for ref_set in getattr(ir_class, "static_field_init_refs", {}).values():
         referenced_classes.update(ref_set - {class_name})
     for implemented in typeinit.implemented(code, ir_class.dynamic):
-        if implemented.name not in STD_TYPES and implemented.name != "metadata.Serializable":
+        if implemented.name not in STD_TYPES and implemented.name != "hxbit.Serializable":
             referenced_classes.add(destaticify(implemented.obj.name.resolve(code)))
     if module is not None:
         # A project declares every named enum in its own module, and the natives and

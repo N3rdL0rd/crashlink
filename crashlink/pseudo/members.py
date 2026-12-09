@@ -386,16 +386,17 @@ class ModuleDeclaration:
     externs: ProjectExterns
 
 
-def _implements_clause(code: Bytecode, dynamic: Optional[Obj]) -> str:
+def _implements_clause(code: Bytecode, dynamic: Optional[Obj], keep_serializable: bool = False) -> str:
     """` implements I` for each interface the class is registered as implementing, but one
     another of them extends. hxbit's `Serializable` is left to `hxbit`: its macro
-    regenerates the members it requires."""
+    regenerates the members it requires (a project declares the interface itself, so it
+    keeps the members and the clause)."""
     implemented = typeinit.implemented(code, dynamic)
     implied = {id(ancestor) for interface in implemented for ancestor in interface.ancestors()}
     return "".join(
         f" implements {disasm.type_to_haxe(interface.name)}"
         for interface in implemented
-        if interface.name != "hxbit.Serializable" and id(interface) not in implied
+        if (keep_serializable or interface.name != "hxbit.Serializable") and id(interface) not in implied
     )
 
 
