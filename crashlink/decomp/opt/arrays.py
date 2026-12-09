@@ -4,6 +4,7 @@ Array and bytes-buffer pattern optimizers.
 
 from __future__ import annotations
 
+import copy
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, cast
 
@@ -1081,6 +1082,16 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
             expr = expr.expr
         return expr.name if isinstance(expr, IRLocal) else None
 
+    @staticmethod
+    def _rewrap_casts(stored: IRExpression, value: IRExpression) -> IRExpression:
+        """`value` under the casts that box `stored` into its slot: a store of `(T) x` after `x = f()`
+        holds `(T) f()`, not `f()`."""
+        if not isinstance(stored, IRCast):
+            return value
+        rewrapped = copy.copy(stored)
+        rewrapped.expr = IRArrayPatternOptimizer._rewrap_casts(stored.expr, value)
+        return rewrapped
+
     def _try_array_obj_literal(
         self, stmts: List[IRStatement], start: int
     ) -> Optional[Tuple[IRStatement, int]]:
@@ -1120,7 +1131,7 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
                     and s2.target.index.const_type == IRConst.ConstType.INT
                     and self._stored_local_name(s2.expr) == s1.target.name
                 ):
-                    elem_expr = s1.expr
+                    elem_expr = self._rewrap_casts(s2.expr, s1.expr)
                     store_stmt = s2
                     i += 2
             if elem_expr is None:
