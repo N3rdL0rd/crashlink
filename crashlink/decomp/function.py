@@ -35,6 +35,7 @@ from ..opcodes import arithmetic, conditionals, simple_calls
 from .ir import (
     IRExpression,
     IRBlock,
+    IRStatement,
     IRLocal,
     IRArithmetic,
     IRNeg,
@@ -1639,6 +1640,28 @@ class IRFunction:
         block.statements.append(ir_switch)
         next_block_ir = self._lift_block(convergence, visited, stop_at=stop_at, loop_ctx=loop_ctx)
         block.statements.extend(next_block_ir.statements)
+
+    def _separate_catch_local(self, catch_local: IRLocal, handler: IRBlock) -> None:
+        """A handler that writes the register the exception arrived in (`try a catch (e) b` leaves
+        its value there) writes the catch variable; the join of the two paths would take it for
+        the try body's local of the same name. Naming it apart makes the join copy.
+        """
+        pending: List[IRStatement] = [handler]
+        seen: Set[int] = set()
+        while pending:
+            node = pending.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, IRAssign) and node.target is catch_local:
+                taken = {local.name for local in self.all_locals}
+                taken.update(f"var{number}" for number in self._web_names.values())
+                suffix = 1
+                while f"{catch_local.name}{suffix}" in taken:
+                    suffix += 1
+                catch_local.name = f"{catch_local.name}{suffix}"
+                return
+            pending.extend(node.get_children())
 
     def _catch_has_explicit_type(self, catch_branch_node: "CFNode") -> bool:
         """Detect whether the original source wrote an explicit type on the
@@ -3409,6 +3432,7 @@ class IRFunction:
                 stop_at=convergence_node,
                 loop_ctx=loop_ctx,
             )
+            self._separate_catch_local(catch_local, catch_block_ir)
             catch_locals = self.locals.copy()
             self._new_defined_regs.update(try_new_regs)
             self._trap_depth -= 1

@@ -273,3 +273,9 @@ def test_join_name_does_not_collide_with_a_later_anonymous_name(tmp_path: Path) 
     # A generated program (hxsmith seed 3230): the local joining two branches of one register was
     # named `var9` + `1`, which a later web of another register was also named.
     _behaves_like_the_original(tmp_path, "FuzzNameCollision")
+
+
+def test_value_assigned_in_a_handler_to_the_exceptions_register(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 3390): `try thr0(7) catch (e:Dynamic) 65535` leaves its value in the
+    # register the exception arrives in; the handler's write went to the catch variable of the same name.
+    _behaves_like_the_original(tmp_path, "FuzzCatchVarShadow")
