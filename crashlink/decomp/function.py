@@ -5,6 +5,7 @@ IRFunction and IRClass — the top-level decompilation orchestrators.
 from __future__ import annotations
 
 from bisect import bisect_right
+import re
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum as _Enum
@@ -258,6 +259,9 @@ def _cached_enum_global_map(code: Bytecode) -> Dict[int, Tuple[str, tIndex]]:
 
 
 _DST_READ_OPS = frozenset({"Setref", "Incr", "Decr"})
+
+
+_ANON_NAME = re.compile(r"var\d+")
 
 
 def _op_reads(op: Opcode) -> List[int]:
@@ -616,6 +620,13 @@ class IRFunction:
             for i, loc in enumerate(self.locals)
             if i != reg_idx and (loc.get_type() != new_type or self._has_untracked_reuse(i))
         }
+        # An anonymous name (`var9` + `1` = `var91`) belongs to one register: another's, past or
+        # present, is a different value.
+        existing_names.update(
+            loc.name for loc in self.all_locals if loc.reg_idx != reg_idx and _ANON_NAME.fullmatch(loc.name)
+        )
+        existing_names.update(f"var{other}" for other in range(len(self.func.regs)) if other != reg_idx)
+        existing_names.update(f"var{number}" for number in self._web_names.values() if number != reg_idx)
         if avoid_same_reg:
             existing_names.add(self.locals[reg_idx].name)
         if fresh:
@@ -2930,6 +2941,7 @@ class IRFunction:
             # A fresh name avoids overwriting a still-live source local in another
             # register. Copies belong at the outgoing edges, after all branch reads.
             used_names = {local.name for local in self.all_locals}
+            used_names.update(f"var{number}" for number in self._web_names.values())  # webs yet to be entered
             base = f"var{reg}"
             name = base
             suffix = 1

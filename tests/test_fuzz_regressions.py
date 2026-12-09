@@ -267,3 +267,9 @@ def test_basic_default_after_a_reference_type_default(tmp_path: Path) -> None:
     # A generated program (hxsmith seed 3430): `f(d0:String = "", d1:Float = 2.0)`. The prologue of the
     # String default comes first, which ended the search for the Float default behind it.
     _behaves_like_the_original(tmp_path, "FuzzDefaultAfterReference")
+
+
+def test_join_name_does_not_collide_with_a_later_anonymous_name(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 3230): the local joining two branches of one register was
+    # named `var9` + `1`, which a later web of another register was also named.
+    _behaves_like_the_original(tmp_path, "FuzzNameCollision")
