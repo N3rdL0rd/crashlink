@@ -26,7 +26,7 @@ import collections
 import os
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from .recovery import abstracts, typeinit
 from . import disasm
@@ -85,6 +85,8 @@ class Layout:
     imports: List[str]
     #: The class whose `main` the image starts with, as source names it.
     main: Optional[str]
+    #: Compiler defines the image was built with, where its code shows them (`-D name`).
+    defines: List[str] = field(default_factory=list)
 
 
 def _bytecode_name(name: str) -> str:
@@ -278,21 +280,29 @@ def layout(code: Bytecode) -> Layout:
             main = f"{package}.{private_module}.{short}" if package else f"{private_module}.{short}"
         elif not package:
             main = next((path for path in imports if path.endswith(f".{short}")), main)
-    return Layout(modules, paths, sorted(imports), main)
+    return Layout(modules, paths, sorted(imports), main, _defines(code))
 
 
 _DOTTED_NAME = re.compile(r"(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 
 
-def _longest_path(token: str, known: Mapping[str, object]) -> Optional[str]:
-    """The longest dotted prefix of `token` (cut at a name boundary) that is a key of `known`.
-    Paths are looked up whole rather than searched for as one alternative among thousands."""
-    parts = token.split(".")
-    for length in range(len(parts), 0, -1):
-        path = ".".join(parts[:length])
-        if path in known:
-            return path
-    return None
+class _PathIndex:
+    """Dotted paths looked up whole, rather than searched for as one alternative among thousands:
+    `longest(token)` is the longest prefix of a dotted name (cut at a name boundary) that is one."""
+
+    def __init__(self, paths: Iterable[str]) -> None:
+        self.paths = set(paths)
+        self._heads = {path.split(".", 1)[0] for path in self.paths}
+
+    def longest(self, token: str) -> Optional[str]:
+        if token.split(".", 1)[0] not in self._heads:
+            return None
+        parts = token.split(".")
+        for length in range(len(parts), 0, -1):
+            path = ".".join(parts[:length])
+            if path in self.paths:
+                return path
+        return None
 
 
 def _rewriter(paths: Dict[str, str]) -> Callable[[str], str]:
@@ -301,10 +311,12 @@ def _rewriter(paths: Dict[str, str]) -> Callable[[str], str]:
     if not paths:
         return disasm.source_paths
 
+    index = _PathIndex(paths)
+
     def rewrite_chunk(chunk: str) -> str:
         def replace(match: "re.Match[str]") -> str:
             token = match.group(0)
-            path = _longest_path(token, paths)
+            path = index.longest(token)
             return token if path is None else paths[path] + token[len(path) :]
 
         return _DOTTED_NAME.sub(replace, chunk)
@@ -333,6 +345,14 @@ def _render(code: Bytecode, declaration: Declaration, stubs: bool, externs: "pse
         )
 
 
+def _defines(code: Bytecode) -> List[str]:
+    """The std's conditional members the image's own code uses: the define that builds them."""
+    found: List[str] = []
+    if "alignBuffer" in code.strings.value:
+        found.append("hl_check_align")
+    return found
+
+
 def build_file(layout_: Layout) -> str:
     """`build.hxml`: every module of `src`, compiled to HashLink. The image holds every type
     the build kept, so all are compiled (and typed), not only the ones `main` reaches."""
@@ -340,6 +360,7 @@ def build_file(layout_: Layout) -> str:
     if layout_.main is not None:
         lines.append(f"-main {layout_.main}")
     lines.append('--macro include("", true, null, ["src"])')
+    lines.extend(f"-D {define}" for define in layout_.defines)
     lines.append("-hl out.hl")
     return "\n".join(lines) + "\n"
 
@@ -387,12 +408,13 @@ def _publish_named_privates(modules: List[Module], files: Dict[str, str]) -> Non
                 owners[f"{module.dotted}.{declaration.name}"] = (module, declaration)
     if not owners:
         return
+    index = _PathIndex(owners)
     named = set()
     for module in modules:
 
         def scan(chunk: str, module: Module = module) -> str:
             for match in _DOTTED_NAME.finditer(chunk):
-                path = _longest_path(match.group(0), owners)
+                path = index.longest(match.group(0))
                 if path is not None and owners[path][0] is not module:
                     named.add(path)
             return chunk
@@ -463,6 +485,10 @@ def _move_private_users(plan: Layout, texts: Dict[int, str], code: Bytecode) -> 
                     owners[f"{module.dotted}.{declaration.name}"] = module
     if not owners:
         return
+    index = _PathIndex(owners)
+    # The private types a declaration names, found once: moving a type rewrites the paths that
+    # refer to it, never the private types a text names.
+    scanned: Dict[int, Set[str]] = {}
     moved = True
     while moved:
         moved = False
@@ -470,20 +496,30 @@ def _move_private_users(plan: Layout, texts: Dict[int, str], code: Bytecode) -> 
             for declaration in list(module.declarations):
                 if declaration.private or declaration.kind not in ("class", "interface"):
                     continue
-                named: List[str] = []
+                text = texts[id(declaration)]
+                cached = scanned.get(id(declaration))
+                if cached is not None:
+                    named = cached
+                else:
+                    named = set()
 
-                def collect(chunk: str) -> str:
-                    for match in _DOTTED_NAME.finditer(chunk):
-                        path = _longest_path(match.group(0), owners)
-                        if path is not None:
-                            named.append(path)
-                    return chunk
+                    def collect(chunk: str, named: Set[str] = named) -> str:
+                        for match in _DOTTED_NAME.finditer(chunk):
+                            path = index.longest(match.group(0))
+                            if path is not None:
+                                named.add(path)
+                        return chunk
 
-                disasm.outside_literals(texts[id(declaration)], collect)
-                targets = {owners[path].dotted: owners[path] for path in named if owners[path] is not module}
+                    disasm.outside_literals(text, collect)
+                    scanned[id(declaration)] = named
+                # Naming private types of two modules (its own among them) leaves it where it is: in
+                # either module it would name the other's.
+                targets = {owners[path].dotted: owners[path] for path in named}
                 if len(targets) != 1:
                     continue
                 target = next(iter(targets.values()))
+                if target is module or any(d.name == declaration.name for d in target.declarations):
+                    continue  # (a module cannot hold two types of one name)
                 _move_declaration(plan, module, target, declaration, texts, code)
                 moved = True
     for module in list(plan.modules.values()):
@@ -507,7 +543,15 @@ def _move_declaration(
     bytecode = _bytecode_name(declaration.definition.name.resolve(code))
     expected = f"{target.package}.{declaration.name}" if target.package else declaration.name
     if bytecode != expected:
-        texts[id(declaration)] = f'@:native("{bytecode}")\n' + texts[id(declaration)]
+        # Ahead of the type itself, not of the closure context enums it is rendered after.
+        header = re.search(
+            rf"^(?:(?:private|final|extern)\s+)*(?:class|interface|abstract|enum)\s+{re.escape(declaration.name)}\b",
+            texts[id(declaration)],
+            re.M,
+        )
+        at = header.start() if header is not None else 0
+        text = texts[id(declaration)]
+        texts[id(declaration)] = f'{text[:at]}@:native("{bytecode}")\n{text[at:]}'
     if "." in bytecode:
         plan.paths[bytecode] = new_path
     else:
@@ -541,12 +585,33 @@ def export(
             texts[id(declaration)] = _render(code, declaration, stubs, externs)
         if progress is not None:
             progress(done + 1, len(modules))
+    return _assemble(code, plan, texts, externs)
+
+
+_CONTEXT_ENUM = re.compile(r"^enum (__ClosureCtx_\d+) \{\n(?:[^\n]*\n)*?\}\n\n?", re.M)
+
+
+def _assemble(
+    code: Bytecode, plan: Layout, texts: Dict[int, str], externs: "pseudo.ProjectExterns"
+) -> Dict[str, str]:
+    """The files of a project whose declarations are rendered: the types moved to where Haxe
+    can name them, the references rewritten, the build file."""
     _move_private_users(plan, texts, code)
     rewrite = _rewriter(plan.paths)
     files: Dict[str, str] = {}
     modules = sorted(plan.modules.values(), key=lambda m: m.dotted)
     for module in modules:
-        chunks = [texts[id(declaration)] for declaration in module.declarations]
+        # Classes of one module can share a closure context enum, which each renders ahead of itself.
+        declared: Set[str] = set()
+
+        def once(match: "re.Match[str]", declared: Set[str] = declared) -> str:
+            if match.group(1) in declared:
+                return ""
+            declared.add(match.group(1))
+            # Private to the module: another module of the package renders the same enum.
+            return "private " + match.group(0)
+
+        chunks = [_CONTEXT_ENUM.sub(once, texts[id(declaration)]) for declaration in module.declarations]
         header = f"package {module.package};\n\n" if module.package else ""
         files[f"src/{module.path}"] = rewrite(header + "\n\n".join(chunks) + "\n")
     _qualify_shadowed_std(modules, files)
@@ -560,6 +625,12 @@ def export(
     structs = disasm.recursive_typedefs(code)
     if structs:
         files[f"src/{disasm.RECURSIVE_STRUCTS_MODULE}.hx"] = rewrite(structs + "\n")
+    # hxbit's marker interface is erased from the image: without the library, a class that names it
+    # needs one to name.
+    if "src/hxbit/Serializable.hx" not in files and any(
+        re.search(r"\bhxbit\.Serializable\b", text) for path, text in files.items() if path.endswith(".hx")
+    ):
+        files["src/hxbit/Serializable.hx"] = "package hxbit;\n\ninterface Serializable {}\n"
     if plan.imports:
         files["src/import.hx"] = "".join(f"import {path};\n" for path in plan.imports)
     files["build.hxml"] = build_file(plan)
