@@ -330,3 +330,9 @@ def test_array_literal_keeps_the_cast_on_its_last_element(tmp_path: Path) -> Non
 def test_native_array_element_of_another_structure_type_is_cast(tmp_path: Path) -> None:
     # From Dead Cells' AmazonBase: a `hl.NativeArray<Big>` only takes a structure with other fields through a cast.
     _behaves_like_the_original(tmp_path, "FuzzNativeArrayStruct")
+
+
+def test_map_fields_read_through_one_register_keep_their_own_value_types(tmp_path: Path) -> None:
+    # A class holding an Int-valued and an Array-valued map: the compiler reads both fields through
+    # one register, which must not make them the same map.
+    _behaves_like_the_original(tmp_path, "FuzzMapFieldsShareTemp")
