@@ -1703,7 +1703,7 @@ def default_arg_regs(code: Bytecode, func: Function) -> Dict[int, Opcode]:
             and test.df["offset"].value == 2
             and test.df["reg"].value < arity
             and loaded is not None
-            and skip.op == "Mov"
+            and skip.op in ("Mov", "ToDyn")
             and skip.df["dst"].value == test.df["reg"].value
             and skip.df["src"].value == loaded.value
         ):
@@ -2026,9 +2026,15 @@ class IRDefaultArgumentRecovery(IROptimizer):
         for child in expr.get_children():
             self._calls(child, found)
 
-    def _callee(self, call: IRCall) -> Tuple[Optional[Function], int]:
+    def _callee(self, call: IRCall, writes: Dict[int, List[IRAssign]]) -> Tuple[Optional[Function], int]:
         """The called function and the register its first argument lands in."""
         target = call.target
+        if call.call_type == IRCall.CallType.CLOSURE and isinstance(target, IRLocal):
+            # A local that holds one static function throughout (`final rnd = Lib.rnd`).
+            held = writes.get(id(target), [])
+            if len(held) == 1 and isinstance(held[0].expr, IRConst) and isinstance(held[0].expr.value, Function):
+                return held[0].expr.value, 0
+            return None, 0
         if call.call_type == IRCall.CallType.FUNC and isinstance(target, IRConst):
             return (target.value, 0) if isinstance(target.value, Function) else (None, 0)
         if call.call_type == IRCall.CallType.METHOD and isinstance(target, IRField):
@@ -2098,7 +2104,7 @@ class IRDefaultArgumentRecovery(IROptimizer):
         writes: Dict[int, List[IRAssign]],
         rewritten: Dict[int, int],
     ) -> None:
-        callee, first = self._callee(call)
+        callee, first = self._callee(call, writes)
         defaults = default_arg_regs(self.func.code, callee) if callee is not None else {}
         if callee is not None:
             for reg, (_, load) in overriding_default_arg_regs(self.func.code, callee).items():
