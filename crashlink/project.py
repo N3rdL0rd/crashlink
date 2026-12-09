@@ -412,17 +412,14 @@ def _alias_shadowed_packages(modules: List[Module], files: Dict[str, str]) -> No
     module_types = {module.dotted: {d.name for d in module.declarations} for module in modules}
     private_types = {f"{m.dotted}.{d.name}" for m in modules for d in m.declarations if d.private}
     module_files = {f"src/{module.path}": module.dotted for module in modules}
+    # A name a class or function declares anywhere may reach a file through inheritance or a closure.
+    declaring = re.compile(r"\b(?:var|final|function)\s+([a-z_]\w*)")
+    named_by_code = {name for text in files.values() for name in declaring.findall(text)}
     for file, text in files.items():
         if not file.endswith(".hx"):
             continue
         own = module_files.get(file)
-        code_text = re.sub(r"^package [^;]*;", "", text, count=1)
-        used = [root for root in roots if f"{root}." in text]
-        hidden = [
-            root
-            for root in used
-            if re.search(rf"(?<![\w.]){re.escape(root)}\b(?!\.(?:[a-z_]\w*\.)*[A-Z])", code_text)
-        ]
+        hidden = [root for root in roots & named_by_code if f"{root}." in text]
         if not hidden:
             continue
         pattern = re.compile(
@@ -469,12 +466,15 @@ def _publish_named_privates(modules: List[Module], files: Dict[str, str]) -> Non
         if not d.private
     }
     owners: Dict[str, Tuple[Module, Declaration]] = {}
+    clashing: Set[str] = set()
     for module in modules:
         if not module.package:
             continue  # a top-level private type is named bare: no reliable reference to find
         for declaration in module.declarations:
-            if declaration.private and f"{module.package}.{declaration.name}" not in public_names:
+            if declaration.private:
                 owners[f"{module.dotted}.{declaration.name}"] = (module, declaration)
+                if f"{module.package}.{declaration.name}" in public_names:
+                    clashing.add(f"{module.dotted}.{declaration.name}")
     if not owners:
         return
     index = _PathIndex(owners)
@@ -489,10 +489,22 @@ def _publish_named_privates(modules: List[Module], files: Dict[str, str]) -> Non
             return chunk
 
         disasm.outside_literals(files[f"src/{module.path}"], scan)
-    for path in named:
+    taken = set(public_names)
+    renames: Dict[str, str] = {}
+    for path in sorted(named):
         module, declaration = owners[path]
-        declaration.private = False
         file = f"src/{module.path}"
+        if path in clashing:
+            # A public type of the package has the name: this one is published under another.
+            fresh = f"{declaration.name}_{module.name}"
+            while f"{module.package}.{fresh}" in taken:
+                fresh += "_"
+            taken.add(f"{module.package}.{fresh}")
+            renames[path] = f"{module.dotted}.{fresh}"
+            bare = re.compile(rf"(?<![\w.]){re.escape(declaration.name)}(?!\w)")
+            files[file] = disasm.outside_literals(files[file], lambda chunk: bare.sub(fresh, chunk))
+            declaration.name = fresh
+        declaration.private = False
         files[file] = re.sub(
             rf"^private ((?:class|interface|enum|abstract) {re.escape(declaration.name)}\b)",
             r"\1",
@@ -500,6 +512,20 @@ def _publish_named_privates(modules: List[Module], files: Dict[str, str]) -> Non
             count=1,
             flags=re.M,
         )
+    if renames:
+        rename_index = _PathIndex(renames)
+
+        def renamed(chunk: str) -> str:
+            def replace(match: "re.Match[str]") -> str:
+                token = match.group(0)
+                path = rename_index.longest(token)
+                return token if path is None else renames[path] + token[len(path) :]
+
+            return _DOTTED_NAME.sub(replace, chunk)
+
+        for file, text in files.items():
+            if file.endswith(".hx"):
+                files[file] = disasm.outside_literals(text, renamed)
 
 
 def _name_privates_locally(modules: List[Module], files: Dict[str, str]) -> None:
