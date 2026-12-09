@@ -395,7 +395,11 @@ def _qualify_shadowed_std(modules: List[Module], files: Dict[str, str]) -> None:
             def replace(match: "re.Match[str]") -> str:
                 # An enum constructor of that name, declared where a line begins with it.
                 before = chunk[: match.start()]
-                if not before[before.rfind("\n") + 1 :].strip() and chunk[match.end() :].lstrip(" ")[:1] in "(;":
+                following = chunk[match.end() :].lstrip(" ")[:1]
+                if not before[before.rfind("\n") + 1 :].strip() and following and following in "(;":
+                    return match.group(0)
+                # `Name(...)` outside `new Name(...)` builds or matches an enum constructor.
+                if following == "(" and not before.rstrip().endswith("new"):
                     return match.group(0)
                 return f"std.{match.group(1)}"
 
