@@ -530,6 +530,7 @@ class IRFunction:
         has_this_ops = any(op.op in ("SetThis", "GetThis") for op in self.func.ops)
         param_start = 1 if (is_instance or has_this_ops) else 0
         param_idx = 0
+        seen_names: Dict[int, Set[str]] = {}
         for assign in self.func.assigns:
             val = assign[1].value - 1
             if val < 0:
@@ -545,6 +546,12 @@ class IRFunction:
                 continue
             name = _source_local_name(self.code, assign[0].resolve(self.code))
             self._user_reg_indices.add(reg)
+            if reg in _op_reads(op) and reg in self._reg_first_assign and name not in seen_names.get(reg, ()):
+                # An update in place (`i++`) is not the first write of a variable: a name the debug
+                # info gives it belongs to a variable compiled onto the register already in use
+                # (`var j = i` after a loop), and splitting here would lose the update.
+                continue
+            seen_names.setdefault(reg, set()).add(name)
             if val not in self._op_assigns:
                 self._op_assigns[val] = {}
             # Keep the first debug name for a given op+reg: later names at the
