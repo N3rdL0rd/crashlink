@@ -2284,8 +2284,8 @@ class IRInterfaceCacheCollapser(TraversingIROptimizer):
         ):
             return None
         source = cond.left
-        null_arm = stmt.true_block.statements
-        value_arm = stmt.false_block.statements if stmt.false_block is not None else []
+        null_arm = self._tail(stmt.true_block.statements)
+        value_arm = self._tail(stmt.false_block.statements) if stmt.false_block is not None else []
         if cond.op == IRBoolExpr.CompareType.NOT_NULL:
             null_arm, value_arm = value_arm, null_arm
         if not (len(null_arm) == 1 and len(value_arm) == 2):
@@ -2311,6 +2311,99 @@ class IRInterfaceCacheCollapser(TraversingIROptimizer):
         collapsed.target = null_write.target
         return collapsed.adopt(stmt, null_write)
 
+    def _tail(self, statements: List[IRStatement]) -> List[IRStatement]:
+        """`statements` without a `continue` ending them, which stays in the loop the conversion ends:
+        every path of a conversion at a loop's end leaves it that way, so one is put back after it."""
+        if statements and isinstance(statements[-1], IRContinue):
+            self._continued = True
+            return statements[:-1]
+        return statements
+
+    def _no_else(self, fill: IRConditional) -> bool:
+        return fill.false_block is None or not self._tail(fill.false_block.statements)
+
+    def _collapse_with_copies(self, stmt: IRConditional) -> Optional[List[IRStatement]]:
+        """The conversion of an object that is then copied to other variables the debug info
+        names: `if (x == null) c = null else { t = x.<cache>; c = t; if (t == null) { t = x; c = t;
+        x.<cache> = t } }` is `t = x; c = t`."""
+        cond = stmt.condition
+        if not (
+            isinstance(cond, IRBoolExpr)
+            and cond.op in (IRBoolExpr.CompareType.NULL, IRBoolExpr.CompareType.NOT_NULL)
+            and isinstance(cond.left, IRLocal)
+            and stmt.false_block is not None
+        ):
+            return None
+        source = cond.left
+        null_arm, value_arm = self._tail(stmt.true_block.statements), self._tail(stmt.false_block.statements)
+        if cond.op == IRBoolExpr.CompareType.NOT_NULL:
+            null_arm, value_arm = value_arm, null_arm
+        if not (null_arm and len(value_arm) >= 3):
+            return None
+        null_write = null_arm[0]
+        load, fill, copies = value_arm[0], value_arm[-1], value_arm[1:-1]
+        if not (
+            isinstance(null_write, IRAssign)
+            and isinstance(null_write.target, IRLocal)
+            and isinstance(null_write.expr, IRConst)
+            and null_write.expr.const_type == IRConst.ConstType.NULL
+            and isinstance(load, IRAssign)
+            and isinstance(load.target, IRLocal)
+            and isinstance(load.expr, IRField)
+            and load.expr.target == source
+            and isinstance(load.expr.get_type().definition, Virtual)
+            and self._is_cache_slot(source, load.expr.field_name)
+            and isinstance(fill, IRConditional)
+            and isinstance(fill.condition, IRBoolExpr)
+            and fill.condition.op == IRBoolExpr.CompareType.NULL
+            and fill.condition.left == load.target
+            and self._no_else(fill)
+        ):
+            return None
+        temp = load.target
+
+        def copied(statements: List[IRStatement]) -> Optional[List[Tuple[IRLocal, IRAssign]]]:
+            found: List[Tuple[IRLocal, IRAssign]] = []
+            for step in statements:
+                if not (
+                    isinstance(step, IRAssign)
+                    and isinstance(step.target, IRLocal)
+                    and step.expr == temp
+                ):
+                    return None
+                found.append((step.target, step))
+            return found
+
+        outer = copied(copies)
+        inner_statements = self._tail(fill.true_block.statements)
+        if outer is None or len(inner_statements) < 3:
+            return None
+        # A null source leaves the converted value null in `t` and in each copy.
+        null_copies = copied(null_arm[1:])
+        if null_copies is not None and null_copies:
+            if [t for t, _ in null_copies] != [t for t, _ in outer] or null_write.target != temp:
+                return None
+        elif null_arm[1:]:
+            return None
+        convert, store = inner_statements[0], inner_statements[-1]
+        inner = copied(inner_statements[1:-1])
+        if not (
+            inner is not None
+            and [t for t, _ in inner] == [t for t, _ in outer]
+            and (null_write.target == temp or any(t == null_write.target for t, _ in outer))
+            and isinstance(convert, IRAssign)
+            and convert.target == temp
+            and IRSelfAssignOptimizer._strip_casts(convert.expr) == source
+            and isinstance(store, IRAssign)
+            and isinstance(store.target, IRField)
+            and store.target.target == source
+            and store.target.field_name == load.expr.field_name
+            and store.expr == convert.target
+        ):
+            return None
+        head = IRAssign(self.func.code, temp, convert.expr).adopt(load, fill, convert, store, stmt, null_write)
+        return [head, *(step for _, step in outer)]
+
     def _load_and_fill(
         self, load: IRStatement, fill: IRStatement, temp: IRLocal, source: IRLocal
     ) -> Optional[IRAssign]:
@@ -2326,11 +2419,11 @@ class IRInterfaceCacheCollapser(TraversingIROptimizer):
             and isinstance(fill.condition, IRBoolExpr)
             and fill.condition.op == IRBoolExpr.CompareType.NULL
             and fill.condition.left == temp
-            and not (fill.false_block and fill.false_block.statements)
-            and len(fill.true_block.statements) == 2
+            and self._no_else(fill)
+            and len(self._tail(fill.true_block.statements)) == 2
         ):
             return None
-        convert, store = fill.true_block.statements
+        convert, store = self._tail(fill.true_block.statements)
         if not (
             isinstance(convert, IRAssign)
             and isinstance(convert.target, IRLocal)
@@ -2419,12 +2512,23 @@ class IRInterfaceCacheCollapser(TraversingIROptimizer):
             stmt = stmts[i]
             collapsed: Optional[IRAssign] = None
             span = 1
+            self._continued = False
             if isinstance(stmt, IRConditional) and self._unused_conversion(stmt):
                 changed = True
                 i += 1
                 continue
             if isinstance(stmt, IRConditional):
                 collapsed = self._collapse(stmt)
+                if collapsed is None:
+                    self._continued = False
+                    several = self._collapse_with_copies(stmt)
+                    if several is not None:
+                        new_statements.extend(several)
+                        if self._continued:
+                            new_statements.append(IRContinue(self.func.code, synthetic=True))
+                        i += 1
+                        changed = True
+                        continue
             elif (
                 i + 1 < len(stmts)
                 and isinstance(stmt, IRAssign)
@@ -2440,6 +2544,8 @@ class IRInterfaceCacheCollapser(TraversingIROptimizer):
                 i += 1
                 continue
             new_statements.append(collapsed)
+            if self._continued:
+                new_statements.append(IRContinue(self.func.code, synthetic=True))
             i += span
             changed = True
         if changed:

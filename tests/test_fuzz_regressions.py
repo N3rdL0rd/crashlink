@@ -297,3 +297,13 @@ def test_expression_over_a_variable_just_updated_is_not_a_recompute(tmp_path: Pa
     # A generated program (hxsmith seed 3212): `++v + i` unrolled gives `v = v + 1; t = v + 1`, which is not
     # the same value computed twice.
     _behaves_like_the_original(tmp_path, "FuzzRecomputeAfterUpdate")
+
+
+@pytest.mark.parametrize(
+    "name", ["FuzzInterfaceCacheCopies", "FuzzInterfaceCacheLoop", "FuzzInterfaceCacheContinue"]
+)
+def test_conversion_to_an_interface_in_its_other_shapes(tmp_path: Path, name: str) -> None:
+    # Generated programs (hxsmith seeds 3203, 3380, 3419): the conversion of an object to an interface,
+    # copied on to other variables, ending a loop body, or leaving the loop with `continue`; the
+    # compiler's cache field was left in the output.
+    _behaves_like_the_original(tmp_path, name)
