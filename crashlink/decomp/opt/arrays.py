@@ -1328,6 +1328,17 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
         new_assign.adopt(*stmts[start - preceding_to_pop : alloc_idx + 1])
         return new_assign, consume_count, preceding_to_pop
 
+    def _source_names(self) -> Set[str]:
+        """The names the debug info gives the function's variables."""
+        names: Optional[Set[str]] = getattr(self, "_source_name_cache", None)
+        if names is None:
+            func = self.func.func
+            names = (
+                {name.resolve(self.func.code) for name, _ in func.assigns} if func.has_debug and func.assigns else set()
+            )
+            self._source_name_cache = names
+        return names
+
     def _parse_literal_stores(
         self, stmts: List[IRStatement], i: int, bytes_var: IRLocal
     ) -> Optional[Tuple[int, int, List[IRExpression]]]:
@@ -1371,6 +1382,8 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
             if isinstance(target, IRLocal):
                 if target.name == bytes_var.name:
                     break
+                if target.name in self._source_names():
+                    break  # a source variable outlives the window: its write is not folded away
                 value = int_value(stmt.expr)
                 pending.pop(target.name, None)
                 known.pop(target.name, None)

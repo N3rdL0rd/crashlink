@@ -243,3 +243,9 @@ def test_constant_a_try_body_ends_with_survives(tmp_path: Path) -> None:
     # A generated program (hxsmith seed 3004): `try (if (false) throw x else "caf\u00e9") catch ...`
     # evaluates to a constant the code after the try reads; the body's temporary was inlined away.
     _behaves_like_the_original(tmp_path, "FuzzTryValueConst")
+
+
+def test_decrement_inside_a_typed_array_literal_keeps_the_variable_write(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 3128) with `[--v, 16, ...]` in a loop, `v` read after it:
+    # the write to `v` was folded into the literal as if it were a temporary.
+    _behaves_like_the_original(tmp_path, "FuzzSourceVarInLiteral")
