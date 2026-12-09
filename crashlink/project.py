@@ -26,7 +26,7 @@ import collections
 import os
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 from .recovery import abstracts, typeinit
 from . import disasm
@@ -281,19 +281,35 @@ def layout(code: Bytecode) -> Layout:
     return Layout(modules, paths, sorted(imports), main)
 
 
+_DOTTED_NAME = re.compile(r"(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+
+
+def _longest_path(token: str, known: Mapping[str, object]) -> Optional[str]:
+    """The longest dotted prefix of `token` (cut at a name boundary) that is a key of `known`.
+    Paths are looked up whole rather than searched for as one alternative among thousands."""
+    parts = token.split(".")
+    for length in range(len(parts), 0, -1):
+        path = ".".join(parts[:length])
+        if path in known:
+            return path
+    return None
+
+
 def _rewriter(paths: Dict[str, str]) -> Callable[[str], str]:
     """Rewrite references to types declared in another type's module: the image's own
     (`paths`), private ones and the std's (`disasm.source_paths`)."""
     if not paths:
         return disasm.source_paths
-    pattern = re.compile(
-        r"(?<![\w.])("
-        + "|".join(re.escape(name) for name in sorted(paths, key=len, reverse=True))
-        + r")(?!\w)"
-    )
-    return lambda text: disasm.source_paths(
-        disasm.outside_literals(text, lambda chunk: pattern.sub(lambda m: paths[m.group(1)], chunk))
-    )
+
+    def rewrite_chunk(chunk: str) -> str:
+        def replace(match: "re.Match[str]") -> str:
+            token = match.group(0)
+            path = _longest_path(token, paths)
+            return token if path is None else paths[path] + token[len(path) :]
+
+        return _DOTTED_NAME.sub(replace, chunk)
+
+    return lambda text: disasm.source_paths(disasm.outside_literals(text, rewrite_chunk))
 
 
 def _render(code: Bytecode, declaration: Declaration, stubs: bool, externs: "pseudo.ProjectExterns") -> str:
@@ -371,16 +387,14 @@ def _publish_named_privates(modules: List[Module], files: Dict[str, str]) -> Non
                 owners[f"{module.dotted}.{declaration.name}"] = (module, declaration)
     if not owners:
         return
-    pattern = re.compile(
-        r"(?<![\w.])("
-        + "|".join(re.escape(path) for path in sorted(owners, key=len, reverse=True))
-        + r")(?!\w)"
-    )
     named = set()
     for module in modules:
 
         def scan(chunk: str, module: Module = module) -> str:
-            named.update(path for path in pattern.findall(chunk) if owners[path][0] is not module)
+            for match in _DOTTED_NAME.finditer(chunk):
+                path = _longest_path(match.group(0), owners)
+                if path is not None and owners[path][0] is not module:
+                    named.add(path)
             return chunk
 
         disasm.outside_literals(files[f"src/{module.path}"], scan)
@@ -449,11 +463,6 @@ def _move_private_users(plan: Layout, texts: Dict[int, str], code: Bytecode) -> 
                     owners[f"{module.dotted}.{declaration.name}"] = module
     if not owners:
         return
-    pattern = re.compile(
-        r"(?<![\w.])("
-        + "|".join(re.escape(path) for path in sorted(owners, key=len, reverse=True))
-        + r")(?!\w)"
-    )
     moved = True
     while moved:
         moved = False
@@ -464,7 +473,10 @@ def _move_private_users(plan: Layout, texts: Dict[int, str], code: Bytecode) -> 
                 named: List[str] = []
 
                 def collect(chunk: str) -> str:
-                    named.extend(pattern.findall(chunk))
+                    for match in _DOTTED_NAME.finditer(chunk):
+                        path = _longest_path(match.group(0), owners)
+                        if path is not None:
+                            named.append(path)
                     return chunk
 
                 disasm.outside_literals(texts[id(declaration)], collect)
