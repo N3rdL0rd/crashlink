@@ -21,6 +21,7 @@ from ..decomp import (
     IRCall,
     IRArrayLiteral,
     IREnumField,
+    IRField,
 )
 from ..decomp.opt.arraytypes import function_return_elem_type
 
@@ -222,7 +223,7 @@ def _erased_array_into_typed(value_str: str, value: IRExpression, code: Bytecode
     if erased_cast is not None:
         # `(cast x : Array<Dynamic>)` ascribes the erased type; the declaration's own type is the target.
         return f"cast {erased_cast.group(1)}"
-    if strip(value_str).startswith("cast ") or not isinstance(value, (IRCall, IREnumField, IRLocal)):
+    if strip(value_str).startswith("cast ") or not isinstance(value, (IRCall, IREnumField, IRLocal, IRField)):
         return value_str
     if isinstance(value, IRLocal) and value.array_elem_type is not None and not value.is_enum_binding:
         return value_str

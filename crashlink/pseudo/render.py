@@ -415,6 +415,24 @@ def _null_guarded_copy(
     return IRAssign(code, copied.target, condition.left)
 
 
+def _calls_into_another_class(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction]) -> bool:
+    """Whether a call's callee is declared by a class other than the one being rendered."""
+    if ir_function is None:
+        return False
+    here = code.full_func_name(ir_function.func).rpartition(".")[0].replace("$", "")
+    target = expr.target
+    if isinstance(target, IRConst) and isinstance(target.value, Function):
+        owner = code.full_func_name(target.value).rpartition(".")[0].replace("$", "")
+    elif isinstance(target, IRField):
+        definition = target.target.get_type().definition
+        if not isinstance(definition, Obj):
+            return False
+        owner = definition.name.resolve(code).replace("$", "")
+    else:
+        return False
+    return owner != here
+
+
 def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], skip: int = 0) -> List[str]:
     """Rendered arguments of a call. HL passes an optional basic argument as an
     `hl.Ref` (null when omitted); Haxe source leaves an omitted trailing one out, and
@@ -447,6 +465,20 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
     if offset < 0:
         return _with_comment(rendered, pos_comment)
     params = [arg.resolve(code).definition for arg in signature.args[offset : offset + len(call_args)]]
+    # An erased `Array<Dynamic>` handed to another class: its method may take the array with an element
+    # type that class recovered, which this one can't see; an untyped cast takes the parameter's own.
+    if _calls_into_another_class(expr, code, ir_function):
+        declared = getattr(ir_function, "_local_types", {})
+        for i, arg in enumerate(call_args):
+            if not (i < len(params) and isinstance(params[i], Obj) and "Array" in disasm.type_name(code, signature.args[offset + i].resolve(code))):
+                continue
+            erased = (
+                declared.get(arg.name) == "Array<Dynamic>"
+                if isinstance(arg, IRLocal)
+                else isinstance(arg, IRField) and disasm._haxe_annotation(code, arg.get_type()) == "Array<Dynamic>"
+            )
+            if erased and not strip(rendered[i]).startswith(("cast ", "(cast ")):
+                rendered[i] = f"cast {rendered[i]}"
     if isinstance(expr.target, IRConst) and isinstance(expr.target.value, Function):
         # Arguments of one type variable `T` must unify: of two different classes the call names
         # none, so Haxe takes the first as `T` and rejects the other. The first one stands as Dynamic.
@@ -2102,6 +2134,34 @@ def _generate_statements(
                     and getattr(ir_function, "_local_types", {}).get(stmt.target.name, "").startswith("Array<")
                 ):
                     value_str = _erased_array_into_typed(value_str, stmt.expr, code)
+                copied = stmt.expr
+                while isinstance(copied, IRCast):
+                    copied = copied.expr
+                if isinstance(stmt.target, IRLocal) and isinstance(copied, IRLocal):
+                    # A register copied into one declared as an array from one declared as a boxed
+                    # basic value (the same dynamic value, read as either): Haxe has no conversion.
+                    declared = getattr(ir_function, "_local_types", {})
+                    to_type, from_type = declared.get(stmt.target.name, ""), declared.get(copied.name, "")
+                    if (to_type.startswith("Array<")) != (from_type.startswith("Array<")) and (
+                        to_type.startswith("Array<") or from_type.startswith("Null<")
+                    ) and to_type not in ("Dynamic", "") and from_type not in ("Dynamic", ""):
+                        value_str = f"cast {value_str}"
+            if isinstance(stmt.target, IRArrayAccess) and isinstance(stmt.target.array, IRLocal):
+                # A native array's element type is a structure; one with other fields only unifies
+                # through a cast (`hl.NativeArray<T>` is written with exactly `T`).
+                declared_array = getattr(ir_function, "_local_types", {}).get(stmt.target.array.name, "")
+                if declared_array.startswith("hl.NativeArray<{") and declared_array.endswith("}>"):
+                    element = declared_array[len("hl.NativeArray<") : -1]
+                    stored = stmt.expr
+                    while isinstance(stored, IRCast):
+                        stored = stored.expr
+                    stored_type = (
+                        getattr(ir_function, "_local_types", {}).get(stored.name)
+                        if isinstance(stored, IRLocal)
+                        else disasm._haxe_annotation(code, stmt.expr.get_type())
+                    )
+                    if not strip(value_str).startswith(("cast ", "(cast ")) and stored_type != element:
+                        value_str = f"cast {value_str}"
             # A private field can't be written through `(@:privateAccess x.f)`: the
             # metadata has to cover the whole assignment.
             access = ""
