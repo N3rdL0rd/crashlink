@@ -29,6 +29,7 @@ from ...core import (
     tIndex,
 )
 from ...errors import DecompError
+from ...recovery import typeinit
 from ... import disasm
 from ...globals import DEBUG, dbg_print
 from ..ir import (
@@ -2039,6 +2040,21 @@ class IRDefaultArgumentRecovery(IROptimizer):
             return (target.value, 0) if isinstance(target.value, Function) else (None, 0)
         if call.call_type == IRCall.CallType.METHOD and isinstance(target, IRField):
             current = target.target.get_type().definition
+            if isinstance(current, Virtual):
+                # A value of an interface: the method is the one an implementor declares.
+                interface = typeinit.interface_of_virtual(self.func.code, current)
+                for implementor in interface.implementors if interface is not None else []:
+                    obj: Optional[Obj] = implementor
+                    while obj is not None:
+                        for proto in obj.protos:
+                            if proto.name.resolve(self.func.code) == target.field_name:
+                                fn = proto.findex.resolve(self.func.code)
+                                return (fn, 1) if isinstance(fn, Function) else (None, 0)
+                        if obj.super is None or obj.super.value < 0:
+                            break
+                        parent = obj.super.resolve(self.func.code).definition
+                        obj = parent if isinstance(parent, Obj) else None
+                return None, 0
             while isinstance(current, Obj):
                 for proto in current.protos:
                     if proto.name.resolve(self.func.code) == target.field_name:
