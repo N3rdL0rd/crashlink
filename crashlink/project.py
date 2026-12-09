@@ -366,14 +366,19 @@ def build_file(layout_: Layout) -> str:
 
 
 def _qualify_shadowed_std(modules: List[Module], files: Dict[str, str]) -> None:
-    """In a package declaring a type named like a top-level std one (`Array`), an
-    unqualified name means the package's: write the std one `std.Array`. The renderer
-    always qualifies a packaged type, so every bare occurrence there is the std's."""
+    """In a package declaring a type named like a top-level one (the std's `Array`, the
+    project's own), an unqualified name means the package's: write the top-level one
+    `std.Array`. The renderer always qualifies a packaged type, so every bare occurrence
+    there is the top-level type's."""
+    # A top-level type of the project is shadowed the same way as a std one: `std.` names it.
+    top_level = {
+        module.name for module in modules if not module.package and any(d.name == module.name for d in module.declarations)
+    }
     shadowing: Dict[str, set] = collections.defaultdict(set)
     for module in modules:
         if module.package:
             for declaration in module.declarations:
-                if declaration.name in STD_TYPES:
+                if declaration.name in STD_TYPES or declaration.name in top_level:
                     shadowing[module.package].add(declaration.name)
     for module in modules:
         names = shadowing.get(module.package)
@@ -385,7 +390,71 @@ def _qualify_shadowed_std(modules: List[Module], files: Dict[str, str]) -> None:
             + r")(?!\w)"
         )
         file = f"src/{module.path}"
-        files[file] = disasm.outside_literals(files[file], lambda chunk: pattern.sub(r"std.\1", chunk))
+
+        def qualify(chunk: str) -> str:
+            def replace(match: "re.Match[str]") -> str:
+                # An enum constructor of that name, declared where a line begins with it.
+                before = chunk[: match.start()]
+                if not before[before.rfind("\n") + 1 :].strip() and chunk[match.end() :].lstrip(" ")[:1] in "(;":
+                    return match.group(0)
+                return f"std.{match.group(1)}"
+
+            return pattern.sub(replace, chunk)
+
+        files[file] = disasm.outside_literals(files[file], qualify)
+
+
+def _alias_shadowed_packages(modules: List[Module], files: Dict[str, str]) -> None:
+    """A variable or field named like a package (`level`, beside the package `level`) hides it
+    where the file writes a path through it (`level.LoreEvent`): Haxe reads the path as a member
+    of the variable. The types such paths name are imported under an alias, which nothing hides."""
+    roots = {module.package.split(".")[0] for module in modules if module.package}
+    module_types = {module.dotted: {d.name for d in module.declarations} for module in modules}
+    private_types = {f"{m.dotted}.{d.name}" for m in modules for d in m.declarations if d.private}
+    module_files = {f"src/{module.path}": module.dotted for module in modules}
+    for file, text in files.items():
+        if not file.endswith(".hx"):
+            continue
+        own = module_files.get(file)
+        code_text = re.sub(r"^package [^;]*;", "", text, count=1)
+        used = [root for root in roots if f"{root}." in text]
+        hidden = [
+            root
+            for root in used
+            if re.search(rf"(?<![\w.]){re.escape(root)}\b(?!\.(?:[a-z_]\w*\.)*[A-Z])", code_text)
+        ]
+        if not hidden:
+            continue
+        pattern = re.compile(
+            r"(?<![\w.])((?:" + "|".join(map(re.escape, hidden)) + r")(?:\.[a-z_]\w*)*\.[A-Z]\w*)(\.[A-Z]\w*)?"
+        )
+        aliases: Dict[str, str] = {}
+
+        def alias(chunk: str) -> str:
+            def replace(match: "re.Match[str]") -> str:
+                path, after = match.group(1), match.group(2) or ""
+                declared = module_types.get(path)
+                home, name = path, path.rsplit(".", 1)[-1]
+                if declared is not None and (name not in declared or (after and after[1:] in declared)):
+                    # `pkg.Module.Type`: the type is the next name, the path up to it names the module.
+                    if not after or after[1:] not in declared:
+                        return match.group(0)
+                    home, name = path, after[1:]
+                    path, after = path + after, ""
+                if home == own and declared is not None and name in declared:
+                    return name + after  # its own module's type needs no path at all
+                if path in private_types:
+                    return match.group(0)  # only its own module can name it
+                return aliases.setdefault(path, "Pkg_" + path.replace(".", "_")) + after
+
+            return pattern.sub(replace, chunk)
+
+        body = disasm.outside_literals(text, alias)
+        if not aliases:
+            continue
+        imports = "".join(f"import {path} as {name};\n" for path, name in sorted(aliases.items()))
+        head, sep, rest = body.partition("\n\n") if body.startswith("package ") else ("", "", body)
+        files[file] = f"{head}{sep}{imports}\n{rest}" if head else f"{imports}\n{rest}"
 
 
 def _publish_named_privates(modules: List[Module], files: Dict[str, str]) -> None:
@@ -618,6 +687,7 @@ def _assemble(
     _publish_named_privates(modules, files)
     _name_privates_locally(modules, files)
     _name_shadowing_constructors(modules, files, code)
+    _alias_shadowed_packages(modules, files)
     for name, text in externs.declarations(code).items():
         if f"src/{name}.hx" in files:
             raise ValueError(f"the image declares a type {name!r}, which the project's externs need")
