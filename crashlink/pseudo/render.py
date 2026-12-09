@@ -1612,6 +1612,9 @@ def _render_expression(
             # ArrayDyn (`new Array<Dynamic>()`) uses a different allocation
             # pattern, so leave it as `new Array<Dynamic>()`.
             return "new Array()"
+        elif type_name in ("haxe.Int64", "haxe._Int64.___Int64") and len(expr.constructor_args) == 2:
+            # The abstract's backing class takes (high, low); source builds one with `make`.
+            return f"haxe.Int64.make({', '.join(_expression_to_haxe(a, code, ir_function) for a in expr.constructor_args)})"
         else:
             ctor_args = [_expression_to_haxe(a, code, ir_function) for a in expr.constructor_args]
             ctor_owner = expr.get_type().definition

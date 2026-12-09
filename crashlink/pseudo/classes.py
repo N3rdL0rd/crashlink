@@ -88,6 +88,10 @@ def _closure_context_body(helper_ir: IRFunction) -> Optional[Tuple[List[str], st
     if not isinstance(ctx_type, Enum) or ctx_type.name.value != 0:
         return None
     ctx_name = helper_ir.locals[0].name
+    # A lambda cannot declare a parameter named `this`, whatever the debug info calls it.
+    for local in helper_ir.all_locals:
+        if local.name == "this" and local.reg_idx is not None and 0 < local.reg_idx < len(signature.args):
+            local.name = f"arg{local.reg_idx}"
     # A helper lifted out as a static function names its `this` parameter `arg0` as it renders.
     names = frozenset({ctx_name, "arg0"} if ctx_name == "this" else {ctx_name})
     setattr(helper_ir, "_ctx_param", names)
