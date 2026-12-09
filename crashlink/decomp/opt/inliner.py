@@ -1249,7 +1249,11 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                         if (
                             isinstance(assigned_local, IRLocal)
                             and not used_outside
-                            and id(block) in self._handler_blocks()
+                            and (
+                                id(block) in self._handler_blocks()
+                                # an update in place (`v = v - 1`) is a variable, not a temporary
+                                or self._expr_contains_local(expr_to_inline, assigned_local)
+                            )
                             and not (
                                 isinstance(assign_next_stmt.target, IRLocal)
                                 and _ScopedLocalLifetime.kills(assign_next_stmt.target, assigned_local)

@@ -279,3 +279,9 @@ def test_value_assigned_in_a_handler_to_the_exceptions_register(tmp_path: Path) 
     # A generated program (hxsmith seed 3390): `try thr0(7) catch (e:Dynamic) 65535` leaves its value in the
     # register the exception arrives in; the handler's write went to the catch variable of the same name.
     _behaves_like_the_original(tmp_path, "FuzzCatchVarShadow")
+
+
+def test_in_place_update_ending_a_switch_arm_is_kept(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 3209): `new Counts(--v, v)` ends a switch arm and `v` is read after
+    # the switch; folding the decrement into the call dropped the update.
+    _behaves_like_the_original(tmp_path, "FuzzUpdateInArm")
