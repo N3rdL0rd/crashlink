@@ -319,3 +319,14 @@ def test_default_behind_a_boxed_default(tmp_path: Path) -> None:
     # From Dead Cells' AnimManager: `spd:Null<Float> = 1.0` opens a function whose later `loop:Bool = true`
     # went unrecognised, leaving the callers' optional argument a reference.
     _behaves_like_the_original(tmp_path, "FuzzNullFloatThenBool")
+
+
+def test_array_literal_keeps_the_cast_on_its_last_element(tmp_path: Path) -> None:
+    # From Dead Cells' Hero.initSpeechDeck: `[(cast load(a) : Sound), (cast load(b) : Sound)]` lost the cast on
+    # the last element, which `load` returns as its base type.
+    _behaves_like_the_original(tmp_path, "FuzzArrayLastCast")
+
+
+def test_native_array_element_of_another_structure_type_is_cast(tmp_path: Path) -> None:
+    # From Dead Cells' AmazonBase: a `hl.NativeArray<Big>` only takes a structure with other fields through a cast.
+    _behaves_like_the_original(tmp_path, "FuzzNativeArrayStruct")
