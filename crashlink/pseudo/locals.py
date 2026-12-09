@@ -7,7 +7,7 @@ from __future__ import annotations
 import threading
 from contextlib import contextmanager
 import re
-from typing import Optional, List, Set, Dict, FrozenSet, Tuple, Union, Iterator
+from typing import Optional, List, Set, Dict, FrozenSet, Tuple, Union, Iterator, Any
 from .doc import mark
 from .symbols import SymbolRef
 from ..core import Bytecode, Obj, Function, Type, is_static_name, gIndex
@@ -267,6 +267,34 @@ def _count_local_reads_and_writes(root: IRStatement, name: str) -> Tuple[int, in
 
     walk(root)
     return reads, writes
+
+
+def _read_write_counts(root: IRStatement) -> Dict[str, Tuple[int, int]]:
+    """`_count_local_reads_and_writes` for every local name at once, in one walk."""
+    reads: Dict[str, int] = {}
+    writes: Dict[str, int] = {}
+    seen: Set[int] = set()
+    pending: List[Optional[IRStatement]] = [root]
+    while pending:
+        s = pending.pop()
+        if s is None or id(s) in seen:
+            continue
+        seen.add(id(s))
+        if isinstance(s, IRAssign) and isinstance(s.target, IRLocal):
+            writes[s.target.name] = writes.get(s.target.name, 0) + 1
+            pending.append(s.expr)
+            continue
+        if isinstance(s, IRLocal):
+            reads[s.name] = reads.get(s.name, 0) + 1
+        if isinstance(s, IRArithmetic):
+            pending.extend((s.left, s.right))
+            continue
+        for child in s.get_children():
+            if isinstance(child, IRBlock):
+                pending.extend(child.statements)
+            else:
+                pending.append(child)
+    return {name: (reads.get(name, 0), writes.get(name, 0)) for name in {*reads, *writes}}
 
 
 def _redefined_locals(stmt: IRStatement) -> Set[IRLocal]:
@@ -533,9 +561,32 @@ def _plan_declarations(
 
 def _assigned_in_try(local_name: str, stmt: IRStatement) -> bool:
     """Whether `local_name` is assigned inside a try body or handler anywhere in `stmt`."""
+    tries = getattr(_local_reads_state, "tries", None)
+    if tries is not None:
+        found = tries.get(id(stmt))
+        if found is None:
+            found = tries[id(stmt)] = _try_statements(stmt)
+        return any(_find_assignment_recursive(local_name, t) is not None for t in found)
     if isinstance(stmt, IRTryCatch):
         return _find_assignment_recursive(local_name, stmt) is not None
     return any(_assigned_in_try(local_name, child) for child in stmt.get_children())
+
+
+def _try_statements(root: IRStatement) -> List[IRTryCatch]:
+    """The outermost try statements under `root`."""
+    found: List[IRTryCatch] = []
+    seen: Set[int] = set()
+    pending: List[IRStatement] = [root]
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IRTryCatch):
+            found.append(node)
+        else:
+            pending.extend(node.get_children())
+    return found
 
 
 def _has_explicit_assignment(local_name: str, stmt: IRStatement) -> bool:
@@ -619,7 +670,7 @@ def _switch_defines_local(switch_stmt: IRSwitch, local_name: str) -> Optional[IR
     return target
 
 
-def _is_definitely_assigned_before_use(local_name: str, block: IRBlock) -> bool:
+def _is_definitely_assigned_before_use(local_name: str, block: IRStatement, _exits: bool = False) -> Any:
     """Prove that removing a hoisted default cannot expose an unassigned read.
 
     Exit states record definite assignment separately for normal fallthrough,
@@ -643,9 +694,31 @@ def _is_definitely_assigned_before_use(local_name: str, block: IRBlock) -> bool:
             return assigned or stmt.name != local_name
         return all(reads_safely(child, assigned) for child in stmt.get_children())
 
+    mentions = getattr(_local_reads_state, "reads", None)
+    writes = getattr(_local_reads_state, "assigned", None)
+    shapes: Optional[Dict[Any, Any]] = getattr(_local_reads_state, "shapes", None)
+    shaping = local_name == _SHAPE_ONLY
+
     def walk(stmt: Optional[IRStatement], assigned: bool) -> Optional[Dict[str, bool]]:
         if stmt is None:
             return {"normal": assigned}
+        if shapes is None or writes is None or mentions is None:
+            return walk_node(stmt, assigned)
+        if shaping:
+            key = id(stmt)
+            if key in shapes:
+                found = shapes[key]
+                return None if found is None else dict(found)
+            found = shapes[key] = walk_node(stmt, assigned)
+            return None if found is None else dict(found)
+        # A statement that never touches the local proves the same whatever its state is: the
+        # exits it has (a plain fall through, a break, ...) are all it can change.
+        if local_name not in _assigned_names(stmt, writes) and local_name not in _read_names(stmt, mentions):
+            shape = _definite_shape(stmt, shapes)
+            return None if shape is None else {kind: assigned for kind in shape}
+        return walk_node(stmt, assigned)
+
+    def walk_node(stmt: IRStatement, assigned: bool) -> Optional[Dict[str, bool]]:
         if isinstance(stmt, IRBlock):
             exits = {"normal": assigned}
             for child in stmt.statements:
@@ -724,7 +797,22 @@ def _is_definitely_assigned_before_use(local_name: str, block: IRBlock) -> bool:
         return {"normal": assigned} if reads_safely(stmt, assigned) else None
 
     exits = walk(block, False)
+    if _exits:
+        return exits
     return exits is not None and "break" not in exits and "continue" not in exits
+
+
+_SHAPE_ONLY = "\0shape"
+
+
+def _definite_shape(stmt: IRStatement, shapes: Dict[Any, Any]) -> Optional[FrozenSet[str]]:
+    """The exits `_is_definitely_assigned_before_use` sees in a statement that does not mention the
+    local at all (None where it cannot prove anything), memoized by node."""
+    key = (id(stmt), "kinds")
+    if key not in shapes:
+        exits = _is_definitely_assigned_before_use(_SHAPE_ONLY, stmt, _exits=True)
+        shapes[key] = None if exits is None else frozenset(exits)
+    return shapes[key]
 
 
 def _find_defining_assignment(local_name: str, block: IRBlock) -> Optional[Union[IRAssign, IRSwitch]]:
@@ -866,12 +954,42 @@ _local_reads_state = threading.local()
 
 @contextmanager
 def _memoized_local_reads() -> Iterator[None]:
-    previous = getattr(_local_reads_state, "reads", None)
-    _local_reads_state.reads = {}
+    previous = tuple(getattr(_local_reads_state, name, None) for name in _MEMO_NAMES)
+    for name in _MEMO_NAMES:
+        setattr(_local_reads_state, name, {})
     try:
         yield
     finally:
-        _local_reads_state.reads = previous
+        for name, value in zip(_MEMO_NAMES, previous):
+            setattr(_local_reads_state, name, value)
+
+
+_MEMO_NAMES = ("reads", "assigned", "shapes", "tries")
+
+
+def _assigned_names(stmt: Optional[IRStatement], memo: Dict[int, FrozenSet[str]]) -> FrozenSet[str]:
+    """Every local name that is written (assigned, or bound as a loop element or catch variable)
+    anywhere in `stmt`, memoized by node."""
+    if stmt is None:
+        return frozenset()
+    key = id(stmt)
+    found = memo.get(key)
+    if found is not None:
+        return found
+    names: Set[str] = set()
+    if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal):
+        names.add(stmt.target.name)
+    elif isinstance(stmt, (IRForEachLoop, IRIntRangeLoop)):
+        names.add(stmt.elem.name)
+    elif isinstance(stmt, IRTryCatch):
+        for binding in (stmt.catch_local, *(local for local, _ in stmt.extra_catches)):
+            if binding is not None:
+                names.add(binding.name)
+    for child in stmt.get_children():
+        names |= _assigned_names(child, memo)
+    found = frozenset(names)
+    memo[key] = found
+    return found
 
 
 def _read_names(stmt: Optional[IRStatement], memo: Dict[int, FrozenSet[str]]) -> FrozenSet[str]:
@@ -1067,6 +1185,9 @@ def _assigned_before_in_block(local_name: str, block: IRBlock, stmt: IRStatement
 
 def _find_assignment_recursive(local_name: str, stmt: IRStatement) -> Optional[IRAssign]:
     """Recursively search `stmt` for a top-level assignment to `local_name`."""
+    memo = getattr(_local_reads_state, "assigned", None)
+    if memo is not None and local_name not in _assigned_names(stmt, memo):
+        return None
     if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal) and stmt.target.name == local_name:
         return stmt
     for child in stmt.get_children():

@@ -200,7 +200,7 @@ from .locals import (
     _is_single_use_render_expr,
     _free_locals_in_expr,
     _source_redefined_before_use,
-    _count_local_reads_and_writes,
+    _read_write_counts,
     _redefined_locals,
     _redefined_before_expression,
     _contains_call,
@@ -2769,7 +2769,11 @@ def _generate_statements(
                 and re.fullmatch(r"var\d+", stmt.target.name)
                 and _is_single_use_render_expr(stmt.expr)
             ):
-                reads, writes = _count_local_reads_and_writes(ir_function.block, stmt.target.name)
+                counts = getattr(ir_function, "_read_write_counts", None)
+                if counts is None:
+                    counts = _read_write_counts(ir_function.block)
+                    setattr(ir_function, "_read_write_counts", counts)
+                reads, writes = counts.get(stmt.target.name, (0, 0))
                 registerable = (
                     reads == 1
                     and writes == 1
@@ -3434,6 +3438,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             output_lines,
         )
     op_to_line: Dict[int, int] = {}
+    setattr(ir_func, "_read_write_counts", None)
     body_lines = _generate_statements(
         ir_func.block.statements,
         code,
