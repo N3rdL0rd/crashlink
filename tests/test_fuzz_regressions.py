@@ -285,3 +285,9 @@ def test_in_place_update_ending_a_switch_arm_is_kept(tmp_path: Path) -> None:
     # A generated program (hxsmith seed 3209): `new Counts(--v, v)` ends a switch arm and `v` is read after
     # the switch; folding the decrement into the call dropped the update.
     _behaves_like_the_original(tmp_path, "FuzzUpdateInArm")
+
+
+def test_temporary_copied_to_a_variable_but_read_after_the_block(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 3339): each arm of a switch ends `tmp = "pink"; v = tmp` and the code
+    # after the switch reads `tmp` (the compiler's alias of `v`); the temporary was folded into the copy.
+    _behaves_like_the_original(tmp_path, "FuzzCopyIntoAlias")
