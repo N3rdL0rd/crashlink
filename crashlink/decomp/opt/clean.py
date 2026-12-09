@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import copy
 import re
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union, cast
 
 if TYPE_CHECKING:
     from ..function import IRFunction
@@ -2161,10 +2161,19 @@ class IRDefaultArgumentRecovery(IROptimizer):
         if nulls and callee is not None:
             fun_type = callee.type.resolve(self.func.code).definition
             if isinstance(fun_type, Fun):
-                self._restore_skipped_nulls(call, nulls, fun_type, first)
+                def is_null(arg: IRExpression) -> bool:
+                    value = self._passed_value(arg, stmts, j, writes) if isinstance(arg, IRLocal) else arg
+                    return isinstance(value, IRConst) and value.const_type == IRConst.ConstType.NULL
+
+                self._restore_skipped_nulls(call, nulls, fun_type, first, is_null)
 
     def _restore_skipped_nulls(
-        self, call: IRCall, nulls: Dict[int, IRConst], fun_type: Fun, first: int
+        self,
+        call: IRCall,
+        nulls: Dict[int, IRConst],
+        fun_type: Fun,
+        first: int,
+        is_null: Callable[[IRExpression], bool],
     ) -> None:
         code = self.func.code
 
@@ -2175,6 +2184,9 @@ class IRDefaultArgumentRecovery(IROptimizer):
             if i >= len(call.args) or i + first >= len(fun_type.args) or not basic(i):
                 continue
             wanted = basic(i)
+            # A later argument that is itself a bare null says nothing about which parameter it is for.
+            if any(is_null(a) for a in call.args[i + 1 :]):
+                continue
             if all(
                 wanted != nullable_basic_name(code, call.args[j].get_type())
                 and (j + first >= len(fun_type.args) or wanted != basic(j))

@@ -307,3 +307,9 @@ def test_conversion_to_an_interface_in_its_other_shapes(tmp_path: Path, name: st
     # copied on to other variables, ending a loop body, or leaving the loop with `continue`; the
     # compiler's cache field was left in the output.
     _behaves_like_the_original(tmp_path, name)
+
+
+def test_null_passed_for_a_parameter_with_a_default(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 3432): `f(d0:Int = 25, ?d1:String)` called as `f()`; the skipped Int stayed
+    # a null, which Haxe rejects for a basic type.
+    _behaves_like_the_original(tmp_path, "FuzzNullForDefault")
