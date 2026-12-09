@@ -649,23 +649,41 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
         def is_map(reg: int) -> bool:
             return regs[reg] in holders
 
+        # A register that holds a map read from several different slots over its life (a compiler
+        # temp reused for `this.a`, then `this.b`) is a different map each time: its slots must not
+        # be joined through it. Each write to such a register starts a new node.
+        loaded: Dict[int, Set[Tuple[Any, ...]]] = {}
+        for op in func.ops:
+            if op.op in ("Field", "GetThis") and is_map(op.df["dst"].value):
+                loaded.setdefault(op.df["dst"].value, set()).add(
+                    (op.df["obj"].value if op.op == "Field" else 0, op.df["field"].value)
+                )
+        reused = {reg for reg, slots in loaded.items() if len(slots) > 1}
+        generation: Dict[int, int] = dict.fromkeys(reused, 0)
+
+        def reg_node(reg: int) -> Node:
+            return ("r", findex, reg, generation[reg]) if reg in reused else ("r", findex, reg)
+
         signature = func.type.resolve(code).definition
         ret_type = signature.ret.value if isinstance(signature, Fun) else -1
         for index, op in enumerate(func.ops):
             name, df = op.op, op.df
+            written = df.get("dst")
+            if written is not None and written.value in reused:
+                generation[written.value] += 1
             if name == "Mov":
                 if is_map(df["dst"].value) and is_map(df["src"].value):
-                    union(("r", findex, df["dst"].value), ("r", findex, df["src"].value))
+                    union(reg_node(df["dst"].value), reg_node(df["src"].value))
             elif name == "ToDyn":
                 # A map boxed to Dynamic to be passed to a generic function is the same map.
                 if is_map(df["src"].value):
-                    union(("r", findex, df["dst"].value), ("r", findex, df["src"].value))
+                    union(reg_node(df["dst"].value), reg_node(df["src"].value))
             elif name == "Ret":
                 if ret_type in holders:
-                    union(("ret", findex), ("r", findex, df["ret"].value))
+                    union(("ret", findex), reg_node(df["ret"].value))
             elif name == "ToVirtual":
                 if regs[df["dst"].value] in imap_types and regs[df["src"].value] in map_types:
-                    union(("r", findex, df["dst"].value), ("r", findex, df["src"].value))
+                    union(reg_node(df["dst"].value), reg_node(df["src"].value))
             elif name in ("GetArray", "SetArray"):
                 # An array of maps is as much a map as its element: they share the value type. A
                 # read comes out of the backing array as a Dynamic that is cast to the map.
@@ -676,7 +694,7 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                 else:
                     element = df["dst"].value
                 if regs[element] in map_types:
-                    union(("r", findex, df["array"].value), ("r", findex, element))
+                    union(reg_node(df["array"].value), reg_node(element))
             elif name == "Field" and (regs[df["obj"].value] in node_types or _is_list(regs[df["obj"].value])):
                 # A list's nodes share its element type, which a read of a node's item is cast to.
                 owner = code.types[regs[df["obj"].value]].definition
@@ -688,12 +706,12 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                         and follow.op == "UnsafeCast"
                         and follow.df["src"].value == df["dst"].value
                     ):
-                        note(("r", findex, df["obj"].value), regs[follow.df["dst"].value])
+                        note(reg_node(df["obj"].value), regs[follow.df["dst"].value])
                 elif regs[df["dst"].value] in node_types:
-                    union(("r", findex, df["obj"].value), ("r", findex, df["dst"].value))
+                    union(reg_node(df["obj"].value), reg_node(df["dst"].value))
             elif name in ("Field", "GetThis", "SetField", "SetThis"):
                 if name == "Field" and regs[df["obj"].value] in array_types:
-                    union(("r", findex, df["obj"].value), ("r", findex, df["dst"].value))
+                    union(reg_node(df["obj"].value), reg_node(df["dst"].value))
                     continue
                 if name == "Field":
                     obj_reg, reg = df["obj"].value, df["dst"].value
@@ -708,11 +726,11 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                 owner = code.types[regs[obj_reg]].definition
                 if name == "Field" and not isinstance(owner, Obj):
                     # Read off a structure: its declared field type cannot be refined.
-                    poisoned.append(("r", findex, reg))
+                    poisoned.append(reg_node(reg))
                 if isinstance(owner, Obj):
                     slot = _owner_slot(code, owner, df["field"].value)
                     if slot is not None:
-                        union(("field",) + slot, ("r", findex, reg))
+                        union(("field",) + slot, reg_node(reg))
             elif name is not None and name.startswith("Call"):
                 args = _call_args(op)
                 if args is None:
@@ -729,7 +747,7 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                             and follow.op == "UnsafeCast"
                             and follow.df["src"].value == df["dst"].value
                         ):
-                            note(("r", findex, args[0]), regs[follow.df["dst"].value])
+                            note(reg_node(args[0]), regs[follow.df["dst"].value])
                         continue
                     if isinstance(receiver, Obj):
                         proto = code.proto_by_pindex(receiver, df["field"].value)
@@ -745,13 +763,13 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                 if code.full_func_name(target).startswith("hl.types.Array") and regs[args[0]] in array_types:
                     for reg in [*args[1:], df["dst"].value if "dst" in df else args[0]]:
                         if regs[reg] in map_types:
-                            union(("r", findex, args[0]), ("r", findex, reg))
+                            union(reg_node(args[0]), reg_node(reg))
                 elif not code.full_func_name(target).startswith("haxe.ds."):
                     for position, reg in enumerate(args):
                         if is_map(reg):
-                            union(("r", findex, reg), ("r", callee, position))
+                            union(reg_node(reg), ("r", callee, position))
                     if "dst" in df and is_map(df["dst"].value):
-                        union(("r", findex, df["dst"].value), ("ret", callee))
+                        union(reg_node(df["dst"].value), ("ret", callee))
                     # Arguments (and the result) of one type variable `T` are one type at this call.
                     by_variable: Dict[int, List[int]] = {}
                     for position, variable in type_variables(code, target).items():
@@ -762,23 +780,28 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                         by_variable.setdefault(returned, []).append(df["dst"].value)
                     for group in by_variable.values():
                         for other in group[1:]:
-                            union(("r", findex, group[0]), ("r", findex, other))
+                            union(reg_node(group[0]), reg_node(other))
                 if args and regs[args[0]] in map_types:
                     method = code.partial_func_name(target)
-                    node = ("r", findex, args[0])
+                    node = reg_node(args[0])
                     if method == "set" and len(args) == 3:
                         value = args[2]
-                        if _boxed_by_to_dyn(func, index, value):
+                        # A value that is already a reference (an array, an object) is handed over as
+                        # it is; only a basic one is boxed first.
+                        if _boxed_by_to_dyn(func, index, value) or (
+                            not is_map(value)
+                            and code.types[regs[value]].kind.value in (Type.Kind.OBJ.value, Type.Kind.VIRTUAL.value)
+                        ):
                             note(node, regs[value])
                     elif method == "copy" and "dst" in df and regs[df["dst"].value] in map_types:
-                        union(node, ("r", findex, df["dst"].value))
+                        union(node, reg_node(df["dst"].value))
                     elif method == "get" and "dst" in df and index + 1 < len(func.ops):
                         follow = func.ops[index + 1]
                         if follow.op == "UnsafeCast" and follow.df["src"].value == df["dst"].value:
                             cast_reg = follow.df["dst"].value
                             if regs[cast_reg] in map_types:
                                 # A map of maps: the inner map's own value type refines this one's.
-                                nested.append((node, regs[cast_reg], ("r", findex, cast_reg)))
+                                nested.append((node, regs[cast_reg], reg_node(cast_reg)))
                             else:
                                 note(node, regs[cast_reg])
 
