@@ -261,3 +261,9 @@ def test_array_copied_into_a_register_later_reused_for_another_array(tmp_path: P
     # A generated program (hxsmith seed 3343): a `Array<Bool>` is copied into a register that then holds an
     # `Array<String>`, which gave the first one the second's element type.
     _behaves_like_the_original(tmp_path, "FuzzReusedArrayRegister")
+
+
+def test_basic_default_after_a_reference_type_default(tmp_path: Path) -> None:
+    # A generated program (hxsmith seed 3430): `f(d0:String = "", d1:Float = 2.0)`. The prologue of the
+    # String default comes first, which ended the search for the Float default behind it.
+    _behaves_like_the_original(tmp_path, "FuzzDefaultAfterReference")

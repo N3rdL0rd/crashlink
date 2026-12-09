@@ -1695,6 +1695,20 @@ def default_arg_regs(code: Bytecode, func: Function) -> Dict[int, Opcode]:
     i = 0
     while i + 3 < len(ops):
         test, load, skip, unref = ops[i : i + 4]
+        loaded = load.df.get("dst")
+        if (
+            test.op == "JNotNull"
+            and test.df["offset"].value == 2
+            and test.df["reg"].value < arity
+            and loaded is not None
+            and skip.op == "Mov"
+            and skip.df["dst"].value == test.df["reg"].value
+            and skip.df["src"].value == loaded.value
+        ):
+            # A default of a reference type (`s = ""`) is set in place, and comes before or between
+            # the ones that open on a reference.
+            i += 3
+            continue
         if not (
             test.op == "JNotNull"
             and test.df["offset"].value == 2
@@ -1872,9 +1886,14 @@ class IRDefaultArgumentRecovery(IROptimizer):
     def _strip_prologue(self) -> None:
         regs = set(default_arg_regs(self.func.code, self.func.func))
         stmts = self.func.block.statements
-        while regs and stmts:
-            entry = self._prologue_entry(stmts[0], regs)
+        # The defaults of reference types (`s = ""`) are set in place ahead of or between these.
+        skipped = 0
+        while regs and len(stmts) > skipped:
+            entry = self._prologue_entry(stmts[skipped], regs)
             if entry is None:
+                if self._is_in_place_default(stmts[skipped]):
+                    skipped += 1
+                    continue
                 break
             param, values, const, copies = entry
             assert param.reg_idx is not None  # matched against `regs`
@@ -1886,8 +1905,24 @@ class IRDefaultArgumentRecovery(IROptimizer):
             for value in values:
                 value.name = param.name
             self.func.default_args[param.reg_idx] = (values[0], const)
-            stmts.pop(0)
-            stmts[0:0] = copies
+            stmts.pop(skipped)
+            stmts[skipped:skipped] = copies
+
+    @staticmethod
+    def _is_in_place_default(stmt: IRStatement) -> bool:
+        """`if (p == null) p = K` on a parameter."""
+        if not (isinstance(stmt, IRConditional) and isinstance(stmt.condition, IRBoolExpr)):
+            return False
+        cond = stmt.condition
+        if cond.op not in (IRBoolExpr.CompareType.NULL, IRBoolExpr.CompareType.NOT_NULL):
+            return False
+        if not isinstance(cond.left, IRLocal) or cond.left.reg_idx is None:
+            return False
+        arms = [arm for arm in (stmt.true_block, stmt.false_block) if arm is not None and arm.statements]
+        if len(arms) != 1 or not all(isinstance(s, IRAssign) for s in arms[0].statements):
+            return False
+        last = cast(IRAssign, arms[0].statements[-1])
+        return isinstance(last.target, IRLocal) and last.target.reg_idx == cond.left.reg_idx
 
     @staticmethod
     def _prologue_entry(
