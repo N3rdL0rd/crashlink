@@ -3712,7 +3712,7 @@ def _temporary_name_hint(expr: IRExpression, code: Bytecode) -> Optional[str]:
         elif isinstance(target, IRField):
             name = target.field_name
     elif isinstance(expr, IRNew):
-        name = disasm.type_name(code, expr.get_type()).rpartition(".")[2]
+        name = disasm.type_name(code, expr.get_type()).rpartition(".")[2].lstrip("$")
         name = name[:1].lower() + name[1:] if name else None
     if not name or name.startswith("_") or name in ("<none>", "new", "toString"):
         return None
@@ -3740,12 +3740,12 @@ def _qualified_hint(expr: IRExpression, hint: str, code: Bytecode) -> Optional[s
     elif isinstance(receiver, IRField) and re.fullmatch(r"[a-z]\w*", receiver.field_name):
         owner = receiver.field_name
     elif isinstance(receiver, IRConst) and isinstance(receiver.value, Type):
-        simple = disasm.type_name(code, receiver.value).lstrip("$").rpartition(".")[2]
+        simple = disasm.type_name(code, receiver.value).rpartition(".")[2].lstrip("$")
         owner = simple[:1].lower() + simple[1:] if simple else None
     if owner is None or owner.startswith("_"):
         return None
     candidate = owner + hint[:1].upper() + hint[1:]
-    return candidate if candidate not in _HAXE_KEYWORDS else None
+    return candidate if re.fullmatch(r"[a-z]\w*", candidate) and candidate not in _HAXE_KEYWORDS else None
 
 
 def _name_temporaries(text: str, ir_func: IRFunction, code: Bytecode) -> str:

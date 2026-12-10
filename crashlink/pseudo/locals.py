@@ -1401,6 +1401,7 @@ def _map_values_stored(
     nothing about any one of them. None where the stores disagree or are Dynamic."""
     stored: Dict[str, Set[str]] = {}
     copies: List[Tuple[str, str]] = []
+    read_from: Set[str] = set()
     seen: Set[int] = set()
     pending: List[IRStatement] = [root]
     while pending:
@@ -1409,6 +1410,13 @@ def _map_values_stored(
             continue
         seen.add(id(stmt))
         pending.extend(stmt.get_children())
+        if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal):
+            read = stmt.expr
+            while isinstance(read, IRCast):
+                read = read.expr
+            if isinstance(read, (IRField, IRArrayAccess)):
+                # A map read out of a field is typed by that field, not by what is stored into it here.
+                read_from.add(stmt.target.name)
         if (
             isinstance(stmt, IRAssign)
             and isinstance(stmt.target, IRLocal)
@@ -1445,7 +1453,8 @@ def _map_values_stored(
             found = "?" if kind == Type.Kind.DYN.value else disasm._haxe_annotation(code, value.get_type())
             stored.setdefault(receiver.name, set()).add(found)
     values: Dict[str, Optional[str]] = {
-        name: next(iter(found)) if len(found) == 1 and "?" not in found else None for name, found in stored.items()
+        name: next(iter(found)) if len(found) == 1 and "?" not in found and name not in read_from else None
+        for name, found in stored.items()
     }
     # A copy holds what its source does.
     trusted = {**(known or {}), **{n: v for n, v in values.items() if v is not None}}
