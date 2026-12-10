@@ -1265,6 +1265,13 @@ def _render_expression(
                 )
                 left, right = _type_i64_literals(left_expr, right_expr, left, right)
                 left, right = _float_beside_ternary(left_expr, right_expr, left, right)
+                if (
+                    isinstance(left_expr, IRLocal)
+                    and left_expr.get_type().kind.value == Type.Kind.I32.value
+                    and isinstance(right_expr, IRField)
+                    and re.fullmatch(r"\$?Xml", disasm.type_name(code, right_expr.target.get_type()))
+                ):
+                    right = f"(cast {right} : Int)"  # `Xml.Element` is an XmlType, which is no Int
             if (
                 actual_op in (IRBoolExpr.CompareType.EQ, IRBoolExpr.CompareType.NEQ)
                 and isinstance(right_expr, IRConst)
@@ -2461,6 +2468,21 @@ def _generate_statements(
                     if isinstance(stmt.expr, IRStoreExpr)
                     else _expression_to_haxe(stmt.expr, code, ir_function)
                 )
+                if (
+                    isinstance(stmt.target, IRField)
+                    and isinstance(stmt.expr, IRLocal)
+                    and stmt.expr.array_elem_type is None
+                    and disasm.type_name(code, stmt.expr.get_type()) == "hl.types.ArrayObj"
+                    and not strip(value_str).startswith("cast ")
+                ):
+                    # An erased array stored into a field whose array type was recovered.
+                    owner = stmt.target.target.get_type().definition
+                    if isinstance(owner, Obj):
+                        recovered = getattr(code, "_global_field_elem_types", {}).get(
+                            (owner.name.resolve(code), stmt.target.field_name)
+                        )
+                        if recovered is not None and disasm._haxe_annotation(code, recovered) != "Dynamic":
+                            value_str = f"cast {value_str}"
                 if isinstance(stmt.target, IRLocal) and (
                     stmt.target.array_elem_type is not None
                     or getattr(ir_function, "_local_types", {}).get(stmt.target.name, "Array<Dynamic>")
