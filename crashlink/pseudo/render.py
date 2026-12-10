@@ -645,7 +645,7 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
     if isinstance(expr.target, IRConst) and isinstance(expr.target.value, Function):
         # A std parameter declared as an enum abstract takes its value (a String or an Int constant)
         # only through a cast.
-        for position in _ENUM_ABSTRACT_PARAMS.get(code.full_func_name(expr.target.value), ()):
+        for position in _ENUM_ABSTRACT_PARAMS.get(code.full_func_name(expr.target.value).replace("$", ""), ()):
             index = position - offset
             if 0 <= index < len(rendered) and not strip(rendered[index]).startswith(("cast ", "(cast ")):
                 rendered[index] = f"cast {rendered[index]}"
@@ -1815,6 +1815,9 @@ def _render_expression(
             std_api = _std_native_api(expr.target.value, code)
             if std_api is not None:
                 owner, method, is_static, is_public = std_api
+                for position in _ENUM_ABSTRACT_PARAMS.get(f"{owner}.{method}", ()):
+                    if position < len(arg_strs) and not strip(arg_strs[position]).startswith("cast "):
+                        arg_strs[position] = f"cast {arg_strs[position]}"
                 call = None
                 if is_static:
                     call = f"{owner}.{method}({', '.join(arg_strs)})"
@@ -1901,6 +1904,10 @@ def _render_expression(
         type_name = disasm.type_name(code, expr.get_type())
         if type_name == "DynObj":
             return "{}"
+        if type_name == "String" and len(expr.constructor_args) == 2:
+            # A string allocated from its bytes and length (what `String.__alloc__` does).
+            bytes_str, length_str = (_expression_to_haxe(a, code, ir_function) for a in expr.constructor_args)
+            return f"(@:privateAccess String.__alloc__({bytes_str}, {length_str}))"
         if type_name.startswith("Virtual["):
             # A structure whose fields are stored one by one (a literal that could not be
             # folded): an empty literal does not satisfy the structure.
