@@ -144,6 +144,9 @@ def _load_code_from_cli_path(path: str, no_constants: bool) -> Bytecode:
 
 
 def _read_code_from_cli_path(path: str, no_constants: bool) -> Bytecode:
+    if not os.path.isfile(path):
+        print(f"error: {path}: no such file", file=sys.stderr)
+        sys.exit(1)
     is_haxe = True
     with open(path, "rb") as f:
         if f.read(3) == b"HLB":
@@ -559,6 +562,51 @@ def _lookup_function(code: Bytecode, token: str, out: Any = None) -> Optional[Fu
         print(f"  {disasm.func_header(code, h)}", file=out)
     if len(hits) > 10:
         print(f"  ... and {len(hits) - 10} more", file=out)
+    return None
+
+
+def _lookup_class(code: Bytecode, token: str, out: Any = None) -> Optional[int]:
+    """
+    Resolve a class tIndex from ``17`` / ``t@17`` or a class name (exact, else unique substring).
+    On failure prints a reason with close matches to ``out`` (default stderr) and returns None.
+    """
+    out = out or sys.stderr
+    t = token.strip()
+    num = t[2:] if t.lower().startswith("t@") else t
+    if num.isdigit():
+        idx = int(num)
+        if idx >= len(code.types):
+            print(f"Type t@{idx} not found (valid tIndexes: 0-{len(code.types) - 1}).", file=out)
+            return None
+        if not isinstance(code.types[idx].definition, Obj):
+            print(f"Type t@{idx} is not a class.", file=out)
+            return None
+        return idx
+    classes = {
+        i: d.name.resolve(code) for i, ty in enumerate(code.types) if isinstance(d := ty.definition, Obj)
+    }
+    exact = [i for i, n in classes.items() if n == t]
+    if len(exact) == 1:
+        return exact[0]
+    low = t.lower()
+    hits = [i for i, n in classes.items() if low in n.lower()]
+    # `$Foo` is the static half of `Foo`; only offer it when nothing else matches.
+    hits = [i for i in hits if not classes[i].startswith("$")] or hits
+    if len(hits) == 1:
+        return hits[0]
+    if hits:
+        print(f"{t!r} is ambiguous, {len(hits)} matches; pass a tIndex:", file=out)
+        for i in hits[:10]:
+            print(f"  t@{i} {classes[i]}", file=out)
+        if len(hits) > 10:
+            print(f"  ... and {len(hits) - 10} more", file=out)
+        return None
+    import difflib
+
+    close = difflib.get_close_matches(t, list(classes.values()), n=5, cutoff=0.6)
+    print(f"No class named {t!r}.", file=out)
+    for n in close:
+        print(f"  did you mean {n}? (t@{next(i for i, v in classes.items() if v == n)})", file=out)
     return None
 
 
@@ -983,7 +1031,9 @@ def decompile_main(argv: List[str]) -> None:
         ),
     )
     parser.add_argument("file", help="Input .hl / .dat file")
-    parser.add_argument("index", help="findex (42 or f@42) or name for a function, or tIndex with --class")
+    parser.add_argument(
+        "index", help="findex (42 or f@42) or name for a function, or tIndex/name with --class"
+    )
     parser.add_argument(
         "--class",
         dest="is_class",
@@ -1006,19 +1056,9 @@ def decompile_main(argv: List[str]) -> None:
     if args.is_class:
         from .decomp import IRClass
 
-        try:
-            tidx = int(args.index.lower().removeprefix("t@"))
-            typ = code.types[tidx]
-        except ValueError:
-            print(f"--class needs a numeric tIndex, got {args.index!r}.", file=sys.stderr)
-            sys.exit(1)
-        except IndexError:
-            print(
-                f"Type t@{args.index} not found (valid tIndexes: 0-{len(code.types) - 1}).", file=sys.stderr
-            )
-            sys.exit(1)
-        if not isinstance(typ.definition, Obj):
-            print(f"Type t@{tidx} is not a class.", file=sys.stderr)
+        tidx = _lookup_class(code, args.index)
+        typ = code.types[tidx] if tidx is not None else None
+        if typ is None or not isinstance(typ.definition, Obj):
             sys.exit(1)
         ir_class = IRClass(code, typ.definition)
         print(ir_class.pseudo(max_classes=None if args.with_deps else 1))
@@ -3184,19 +3224,16 @@ class Commands(BaseCommands):
         with_deps = "--with-deps" in args
         args = [arg for arg in args if arg != "--with-deps"]
         if len(args) == 0:
-            print("Usage: class <tIndex> [--with-deps]")
+            print("Usage: class <tIndex | name> [--with-deps]")
             return
-        try:
-            index = int(args[0])
-        except ValueError:
-            print("Invalid tIndex.")
+        found = _lookup_class(self.code, " ".join(args), sys.stdout)
+        if found is None:
             return
+        index = found
 
         try:
             typ = self.code.types[index]
-            if not isinstance(typ.definition, Obj):
-                print(f"Type t@{index} is not a class (Obj).")
-                return
+            assert isinstance(typ.definition, Obj)
 
             ir_class = decomp.IRClass(self.code, typ.definition)
             res = ir_class.pseudo(max_classes=None if with_deps else 1)
