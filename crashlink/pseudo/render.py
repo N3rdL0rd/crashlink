@@ -384,7 +384,13 @@ def _float_beside_ternary(
     return left, right
 
 
-def _cast_erased_array(arg: IRExpression, rendered: str, ir_function: Optional[IRFunction], code: Bytecode) -> str:
+def _cast_erased_array(
+    arg: IRExpression,
+    rendered: str,
+    ir_function: Optional[IRFunction],
+    code: Bytecode,
+    any_local: bool = False,
+) -> str:
     """`cast` an array handed to a call whose declaration may have lost its element type: a parameter
     or a captured variable of an erased method, or an element of an array of arrays."""
     if (
@@ -392,6 +398,8 @@ def _cast_erased_array(arg: IRExpression, rendered: str, ir_function: Optional[I
             (isinstance(arg, IRLocal) and arg.name in getattr(ir_function, "_erased_params", ()))
             # A variable the closure captured is declared where it was made, maybe erased.
             or isinstance(arg, (IREnumField, IRArrayAccess))
+            # A constructor's array parameter is typed in the enum, which the array may not match.
+            or (any_local and isinstance(arg, IRLocal) and arg.array_elem_type is None)
             # A value of an erased container (a map's `get`), typed by the compiler's own cast.
             or (
                 isinstance(arg, IRCast)
@@ -594,6 +602,14 @@ def _writes_to(name: str, root: IRStatement) -> List[IRAssign]:
     return found
 
 
+#: Std functions by name, with the positions of the parameters declared as an enum abstract.
+_ENUM_ABSTRACT_PARAMS: Dict[str, Tuple[int, ...]] = {
+    "hl.Format.decodeJPG": (6,),
+    "hl.Format.decodePNG": (6,),
+    "sys.ssl.Digest.make": (1,),
+}
+
+
 def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], skip: int = 0) -> List[str]:
     """Rendered arguments of a call. HL passes an optional basic argument as an
     `hl.Ref` (null when omitted); Haxe source leaves an omitted trailing one out, and
@@ -626,6 +642,27 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
     if offset < 0:
         return _with_comment(rendered, pos_comment)
     params = [arg.resolve(code).definition for arg in signature.args[offset : offset + len(call_args)]]
+    if isinstance(expr.target, IRConst) and isinstance(expr.target.value, Function):
+        # A std parameter declared as an enum abstract takes its value (a String or an Int constant)
+        # only through a cast.
+        for position in _ENUM_ABSTRACT_PARAMS.get(code.full_func_name(expr.target.value), ()):
+            index = position - offset
+            if 0 <= index < len(rendered) and not strip(rendered[index]).startswith(("cast ", "(cast ")):
+                rendered[index] = f"cast {rendered[index]}"
+    if (
+        isinstance(expr.target, IRConst)
+        and isinstance(expr.target.value, Function)
+        and code.full_func_name(expr.target.value) == "hl.types.ArrayObj.concat"
+        and len(expr.args) == 2
+        and skip <= 1
+    ):
+        # An array joined to one of another element type (the compiler cast one of them).
+        receiver, joined = (_strip_casts(arg) for arg in expr.args)
+        if isinstance(receiver, IRLocal) and isinstance(joined, IRLocal):
+
+            declared = getattr(ir_function, "_local_types", {})
+            if declared.get(receiver.name) != declared.get(joined.name) and not strip(rendered[1 - skip]).startswith("cast "):
+                rendered[1 - skip] = f"cast {rendered[1 - skip]}"
     # An erased `Array<Dynamic>` handed to another class: its method may take the array with an element
     # type that class recovered, which this one can't see; an untyped cast takes the parameter's own.
     if _calls_into_another_class(expr, code, ir_function):
@@ -1239,6 +1276,9 @@ def _render_expression(
             target_str = _receiver_text(expr.target, code, ir_function)
         target_type = expr.target.get_type()
         type_name = disasm.type_name(code, target_type)
+        if type_name == "haxe.xml.Xml" and expr.field_name == "nodeType" and not expr.dynamic:
+            # An enum abstract over Int, which only a cast turns into the Int the bytecode holds.
+            return f"(cast {target_str}.nodeType : Int)"
         if isinstance(expr.target, IRCast) and isinstance(target_type.definition, Virtual):
             # A class or Dynamic value viewed as an interface to read one of its fields: the value itself has no such field.
             # A class converted to one of its interfaces caches the conversion, which only naming the interface repeats.
@@ -1480,7 +1520,7 @@ def _render_expression(
                     # the method's recovered `Array<T>` parameters do not unify with `Array<Dynamic>`.
                     arg = f"cast {arg}" if re.fullmatch(r"[\w.]+", strip(arg)) else f"cast ({arg})"
                 else:
-                    arg = _cast_erased_array(a, arg, ir_function, code)
+                    arg = _cast_erased_array(a, arg, ir_function, code, any_local=not synthesized)
                 rendered_args.append(arg)
             return f"{construct_name}({', '.join(rendered_args)})"
         return construct_name
@@ -1648,6 +1688,16 @@ def _render_expression(
                 )
                 if instance_method:
                     rest_args = expr.args[1:]
+                    if (
+                        instance_method.endswith(".blit")
+                        and code.full_func_name(expr.target.value).startswith("hl.types.Array")
+                        and len(rest_args) == 4
+                    ):
+                        # `blit` is a member of the class behind `Array`, not of `Array` itself.
+                        blit_args = [_expression_to_haxe(arg, code, ir_function) for arg in rest_args]
+                        if not strip(blit_args[1]).startswith("cast "):
+                            blit_args[1] = f"cast {blit_args[1]}"
+                        return f"(cast {instance_method[: -len('.blit')]} : hl.types.ArrayBase).blit({', '.join(blit_args)})"
                     # get_X()/set_X(v) calls into a std-lib property accessor
                     # collapse to `obj.X` / `obj.X = v` sugar, since the
                     # accessor method itself is private and can't be called
@@ -1700,6 +1750,20 @@ def _render_expression(
                 if _containing_class_name(ir_function, code) == "String":
                     return f"__alloc__({bytes_str}, {len_str})"
                 return f"(@:privateAccess String.__alloc__({bytes_str}, {len_str}))"
+
+            if (
+                expr.call_type == IRCall.CallType.METHOD
+                and isinstance(expr.target, IRField)
+                and expr.target.field_name == "blit"
+                and len(expr.args) == 4
+                and disasm.type_name(code, expr.target.target.get_type()).startswith("hl.types.Array")
+            ):
+                # `blit` is a member of the class behind `Array`, not of `Array` itself.
+                blit_args = [_expression_to_haxe(arg, code, ir_function) for arg in expr.args]
+                if not strip(blit_args[1]).startswith("cast "):
+                    blit_args[1] = f"cast {blit_args[1]}"
+                receiver = _expression_to_haxe(expr.target.target, code, ir_function)
+                return f"(cast {receiver} : hl.types.ArrayBase).blit({', '.join(blit_args)})"
 
             callee_str = _expression_to_haxe(expr.target, code, ir_function)
             if strip(callee_str) == "null":
@@ -1775,6 +1839,9 @@ def _render_expression(
             )
         if "ArrayBase.alloc" in call_name:
             return f"cast {callee_str}({args_str})"
+        if call_name == "hl.UI.loop":
+            # Returns an enum abstract over Int.
+            return f"(cast {callee_str}({args_str}) : Int)"
         if call_name.endswith("ArrayDyn.alloc") and len(expr.args) == 2:
             value = _expression_to_haxe(expr.args[0], code, ir_function)
             source_type = expr.args[0].get_type()
@@ -1921,9 +1988,9 @@ def _render_expression(
         inner = _expression_to_haxe(expr.expr, code, ir_function)
         boxed = expr.expr
         if (
-            source_name in {"I32", "F32", "F64", "Bool", "U8", "U16"}
+            (source_name in {"I32", "F32", "F64", "Bool", "U8", "U16"} or isinstance(boxed.get_type().definition, Null))
             and isinstance(expr.get_type().definition, (Obj, Virtual))
-            and not isinstance(boxed, IRConst)
+            and not (isinstance(boxed, IRConst) and boxed.const_type == IRConst.ConstType.NULL)
         ):
             # A basic value read as a structure (the unreachable arm of a generic body the compiler
             # specialised): no static type conversion exists, so the cast is the unchecked one.
@@ -2380,6 +2447,13 @@ def _generate_statements(
             if unwrapped_target.startswith("(@:privateAccess ") and unwrapped_target.endswith(")"):
                 access = "@:privateAccess "
                 target_str = unwrapped_target[len("(@:privateAccess ") : -1]
+            elif (
+                isinstance(stmt.target, IRField)
+                and stmt.target.field_name == "length"
+                and disasm.type_name(code, stmt.target.target.get_type()) == "String"
+            ):
+                # A String's `length` is read-only outside the class.
+                access = "@:privateAccess "
 
             # Compare locals by name since splitting can create different instances.
             def _same_local(a: Optional[IRStatement], b: Optional[IRStatement]) -> bool:
