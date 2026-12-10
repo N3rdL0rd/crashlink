@@ -290,7 +290,37 @@ def _record_array_source(
             # A referenced class rendered later can pick up this field type.
             cls = _class_name_of(expr.target, code)
             if cls is not None:
-                global_cache[(cls, expr.field_name)] = elem_type
+                key = (cls, expr.field_name)
+                previous = global_cache.get(key)
+                global_cache[key] = elem_type if previous is None else _join_class_types(previous, elem_type, code)
+
+
+def _class_chain(typ: Type, code: Bytecode) -> List[Type]:
+    """`typ` and its superclasses, nearest first (empty when it is not a class)."""
+    chain: List[Type] = []
+    seen: Set[int] = set()
+    current: Optional[Type] = typ
+    while current is not None and isinstance(current.definition, Obj) and id(current.definition) not in seen:
+        seen.add(id(current.definition))
+        chain.append(current)
+        sup = current.definition.super
+        current = sup.resolve(code) if sup.value >= 0 else None
+    return chain
+
+
+def _join_class_types(a: Type, b: Type, code: Bytecode) -> Type:
+    """The element type that holds both: the nearer one when it is also a superclass of the other,
+    else their nearest common superclass, else the later one (the old behaviour)."""
+    if a.definition is b.definition:
+        return b
+    chain_a, chain_b = _class_chain(a, code), _class_chain(b, code)
+    if not chain_a or not chain_b:
+        return b
+    in_b = {id(t.definition) for t in chain_b}
+    for t in chain_a:
+        if id(t.definition) in in_b:
+            return t
+    return b
 
 
 def _walk_statement(
