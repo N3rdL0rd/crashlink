@@ -24,6 +24,7 @@ from ..core import (
     Virtual,
     Dyn,
     Null,
+    fIndex,
 )
 from .. import disasm
 from ..errors import MalformedBytecode
@@ -809,7 +810,7 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
                 made = defining.expr
         guarded = (
             _null_guarded_ref_source(arg, ir_function.block)
-            if isinstance(arg, IRLocal) and ir_function is not None and made is arg
+            if isinstance(arg, IRLocal) and ir_function is not None
             else None
         )
         if guarded is not None and isinstance(params[i], Ref):
@@ -2001,6 +2002,19 @@ def _render_expression(
             ctor_owner = expr.get_type().definition
             ctor = _find_constructor(code, ctor_owner) if isinstance(ctor_owner, Obj) else None
             ctor_sig = ctor.type.resolve(code).definition if ctor is not None else None
+            if ctor is not None and expr.constructor_args and isinstance(ctor_sig, Fun):
+                # Optional basic parameters arrive as references, as for any call.
+                index = fIndex()
+                index.value = ctor.findex.value
+                ctor_call = IRCall(
+                    code,
+                    IRCall.CallType.FUNC,
+                    IRConst(code, IRConst.ConstType.FUN, idx=index),
+                    [IRConst(code, IRConst.ConstType.NULL), *expr.constructor_args],
+                )
+                with_refs = _call_args(ctor_call, code, ir_function, skip=1)
+                if len(with_refs) == len(ctor_args) and any(r != c for r, c in zip(with_refs, ctor_args)):
+                    ctor_args = with_refs
             if isinstance(ctor_sig, Fun) and len(ctor_sig.args) == len(expr.constructor_args) + 1:
                 for i, a in enumerate(expr.constructor_args):
                     if isinstance(ctor_sig.args[i + 1].resolve(code).definition, Dyn):
