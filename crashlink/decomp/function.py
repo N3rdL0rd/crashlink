@@ -1310,6 +1310,10 @@ class IRFunction:
                 if named_op is not None and named_op > 0 and first_def.get(i, float("inf")) < named_op:
                     continue
                 local.name = reg_assigns[i][0]
+                if local.name == "this" and i != 0:
+                    # Only register 0 can be the receiver; a variable the source named
+                    # `this` elsewhere (an abstract's inlined method) is an ordinary one.
+                    local.name = "this_"
 
         # If the same debug name is assigned to two different registers with
         # different types, suffix the later one so Haxe sees two distinct
