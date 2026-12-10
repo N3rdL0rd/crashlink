@@ -40,6 +40,7 @@ from ..ir import (
     IRTrace,
     IRSwitch,
     IRTernary,
+    IRNullCoalesce,
     IRPrimitiveJump,
     IRWhileLoop,
     IRForEachLoop,
@@ -86,6 +87,11 @@ def _is_pure_numeric_cast_tree(expr: IRExpression) -> bool:
             return False
         return _is_pure_numeric_cast_tree(expr.expr)
     return not _has_observable_effects(expr)
+
+
+_NARROW_NUMERIC_KINDS = frozenset(
+    (Type.Kind.U8.value, Type.Kind.U16.value, Type.Kind.I64.value, Type.Kind.F32.value)
+)
 
 
 class _Continuation:
@@ -1488,6 +1494,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         aggressive: bool = False,
         past_kills: bool = False,
         move_into_reads: bool = False,
+        final: bool = False,
     ):
         super().__init__(function)
         self.aggressive = aggressive
@@ -1500,6 +1507,10 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         # statements; e.g. `return []` for an `Array<Dynamic>` otherwise loses its
         # `ArrayDyn.alloc` wrapper match.
         self.move_into_reads = move_into_reads
+        # final: the pass that runs after every pattern recovery. Only it folds effect-free memory
+        # reads and single-use temps inside loops, because the recovery passes (counted loops,
+        # inline-function calls, ...) match the unfolded shapes.
+        self.final = final
         self._census: Optional[_ReadCensus] = None
 
         # --- NEW: Pre-calculate the set of all user-named variables ---
@@ -2284,6 +2295,107 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
 
         return walk(stmt.expr) and count == 1
 
+    def _is_effect_free(self, expr: Optional[IRExpression]) -> bool:
+        """True if evaluating `expr` neither writes memory nor calls out: only reads and arithmetic.
+
+        It may still throw (a null receiver, a division by zero, a failed cast), so it can be
+        moved across other effect-free code but never across a call, allocation or store.
+        Enum index/field reads are excluded: `IREnumSwitchOptimizer` matches their raw shape.
+        """
+        if expr is None or isinstance(expr, (IRConst, IRLocal)):
+            return True
+        if isinstance(expr, (IRArithmetic, IRBoolExpr, IRField, IRArrayAccess, IRCast, IRNeg, IRNot, IRTernary)):
+            return all(self._is_effect_free(op) for op in self._expr_operands(expr))
+        return False
+
+    def _evaluation_steps(self, expr: IRExpression) -> Optional[List[Tuple[IRExpression, bool]]]:
+        """The sub-expressions `expr` evaluates, in order, each flagged `True` when it runs only
+        under a condition (`a && b`'s right side, a ternary's branches). None for a kind whose
+        evaluation order is not modelled."""
+        if isinstance(expr, IRBoolExpr) and expr.op in (IRBoolExpr.CompareType.AND, IRBoolExpr.CompareType.OR):
+            if expr.left is None or expr.right is None:
+                return None
+            return [(expr.left, False), (expr.right, True)]
+        if isinstance(expr, IRTernary):
+            return [(expr.condition, False), (expr.then_expr, True), (expr.else_expr, True)]
+        if isinstance(
+            expr,
+            (IRArithmetic, IRBoolExpr, IRField, IRArrayAccess, IRCast, IRNeg, IRNot, IRTypeOf, IRTypeKind, IRCall),
+        ):
+            return [(op, False) for op in self._expr_operands(expr)]
+        return None
+
+    def _reaches_unconditionally(self, expr: Optional[IRExpression], temp: IRLocal) -> bool:
+        """True if `temp` is evaluated whenever `expr` is, and everything `expr` evaluates before
+        reaching it is effect-free (so a value read earlier cannot differ at that point)."""
+        if expr is None:
+            return False
+        if expr == temp:
+            return True
+        steps = self._evaluation_steps(expr)
+        if steps is None:
+            return False
+        for child, conditional in steps:
+            if self._expr_contains_local(child, temp):
+                return not conditional and self._reaches_unconditionally(child, temp)
+            if not self._is_effect_free(child):
+                return False
+        return False
+
+    @staticmethod
+    def _is_returned_join(stmt: IRStatement, temp: IRLocal, expr: IRExpression) -> bool:
+        """`t = c ? a : b; return t`: Haxe compiles `return c ? a : b` to a different CFG, so the
+        temp is what keeps a recompile structurally identical."""
+        if not (isinstance(stmt, IRReturn) and stmt.value == temp):
+            return False
+        return isinstance(expr, (IRTernary, IRNullCoalesce)) or (
+            isinstance(expr, IRBoolExpr) and expr.op in (IRBoolExpr.CompareType.AND, IRBoolExpr.CompareType.OR)
+        )
+
+    def _pure_move_ok(self, stmt: IRStatement, temp: IRLocal, expr: IRExpression) -> bool:
+        """True if the effect-free `expr` defining `temp` can move into the single, unconditionally
+        evaluated read of `temp` in `stmt`: nothing evaluated before that read writes memory or
+        calls out, so the value computed there is the one computed at the definition."""
+        if not self._is_effect_free(expr) or self._count_local_reads(stmt, temp) != 1:
+            return False
+        # The temp's declared type is what makes a literal-heavy expression `I64` or `F32`;
+        # inlined it would be retyped by the literals.
+        try:
+            if expr.get_type().kind.value in _NARROW_NUMERIC_KINDS:
+                return False
+        except Exception:
+            return False
+        if isinstance(stmt, IRAssign):
+            if not isinstance(stmt.expr, IRExpression):
+                return False
+            target = stmt.target
+            if isinstance(target, IRLocal):
+                pass
+            elif isinstance(target, IRField):
+                if not self._is_effect_free(target.target) or self._expr_contains_local(target.target, temp):
+                    return False
+            elif isinstance(target, IRArrayAccess):
+                if not (
+                    self._is_effect_free(target.array)
+                    and self._is_effect_free(target.index)
+                    and not self._expr_contains_local(target, temp)
+                ):
+                    return False
+            else:
+                return False
+            return self._reaches_unconditionally(stmt.expr, temp)
+        if isinstance(stmt, IRConditional):
+            return self._reaches_unconditionally(stmt.condition, temp)
+        if isinstance(stmt, IRSwitch):
+            return self._reaches_unconditionally(stmt.value, temp)
+        if isinstance(stmt, (IRReturn, IRThrow)):
+            if stmt.value is None:
+                return False
+            return self._reaches_unconditionally(stmt.value, temp)
+        if isinstance(stmt, IRExpression):
+            return self._reaches_unconditionally(stmt, temp)
+        return False
+
     def _count_expr_occurrences(self, expr: Optional[IRExpression], local: IRLocal) -> int:
         """Total occurrences of `local` in `expr`'s tree. Never descends into
         `IRRef`/`IRRefNew` (address-of): a match there is storage identity,
@@ -2673,9 +2785,20 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         # The expression must be pure: we move it across intervening statements,
         # so it cannot itself have observable effects (calls, allocation,
         # throwing reads). Numeric casts/consts/locals/arithmetic qualify.
+        # With debug info (the late, `move_into_reads` passes) a value built from memory reads
+        # may also move, but only across plain local assignments of effect-free values: nothing
+        # then writes memory or calls out between the definition and the use.
+        reads_memory = False
         if _has_observable_effects(expr) and not _is_pure_numeric_cast_tree(expr):
-            return False
-        if self._is_throw_capable_read(expr):
+            if not (
+                self.final
+                and self.func.func.has_debug
+                and self._is_effect_free(expr)
+                and not self._reads_address_taken(expr)
+            ):
+                return False
+            reads_memory = True
+        elif self._is_throw_capable_read(expr):
             return False
         # No self-reference.
         if _ScopedLocalLifetime(self.func.block).reads(expr, temp):
@@ -2697,7 +2820,18 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             # Stop (fail) at anything that isn't a plain side-effect-free
             # assignment or pure expression statement: control flow, calls,
             # returns, etc. all reorder or guard evaluation.
-            if not (isinstance(s, IRAssign) and isinstance(s.target, (IRLocal, IRField, IRArrayAccess))) and not (
+            if reads_memory:
+                if not self._stmt_contains_local(s, temp):
+                    if not (
+                        isinstance(s, IRAssign)
+                        and isinstance(s.target, IRLocal)
+                        and not self._is_address_taken(s.target)
+                        and self._is_effect_free(s.expr if isinstance(s.expr, IRExpression) else None)
+                        and isinstance(s.expr, IRExpression)
+                        and not self._reads_address_taken(s.expr)
+                    ):
+                        return False
+            elif not (isinstance(s, IRAssign) and isinstance(s.target, (IRLocal, IRField, IRArrayAccess))) and not (
                 isinstance(s, IRExpression) and not _has_observable_effects(s)
             ):
                 return False
@@ -2728,6 +2862,10 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         # Exactly one read at the use site.
         if self._count_local_reads(use_stmt, temp) != 1:
             return False
+        if reads_memory and (
+            self._is_returned_join(use_stmt, temp, expr) or not self._pure_move_ok(use_stmt, temp, expr)
+        ):
+            return False
         # The use may write the temp itself only when the read is its own RHS —
         # `temp = f(temp)` becomes `temp = f(expr)`, still evaluating `expr`
         # exactly once before the store. Any other redefinition means the read
@@ -2749,7 +2887,16 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         # No reuse of the register after the use. Uses the already-known
         # continuation instead of `dead_after`'s expensive root-to-block
         # search (see `_visit_block_conservative`).
-        if hazardous or not _ScopedLocalLifetime(self.func.block).dead_in(
+        if hazardous:
+            # A loop body or try arm may carry the value to another reader: the move is exact only
+            # when the read being replaced is the only one in the whole function.
+            if not (
+                self.final
+                and self.func.func.has_debug
+                and (self._read_only_by(use_stmt, temp) or self._read_only_in(use_stmt, temp))
+            ):
+                return False
+        elif not _ScopedLocalLifetime(self.func.block).dead_in(
             _Continuation.after(statements, use_idx + 1, continuation), temp
         ):
             return False
@@ -2876,7 +3023,17 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                     and not getattr(statements[i + 1], "_no_user_inline", False)
                 ):
                     expr_to_inline = current_stmt.expr
-                    if not self.is_safe_to_inline_conservatively(expr_to_inline):
+                    # With debug info every user variable is named, so an anonymous temp holding
+                    # an effect-free value is compiler scaffolding: fold it into the single
+                    # unconditional read in the next statement (`_pure_move_ok`).
+                    pure_move = (
+                        self.final
+                        and self.func.func.has_debug
+                        and isinstance(expr_to_inline, IRExpression)
+                        and i + 1 < len(statements)
+                        and self._pure_move_ok(statements[i + 1], temp_local, expr_to_inline)
+                    )
+                    if not pure_move and not self.is_safe_to_inline_conservatively(expr_to_inline):
                         # Anything `is_safe_to_inline_conservatively` didn't already
                         # clear (a call/allocation, or a read `_has_observable_effects`
                         # flags defensively, e.g. a static field's GLOBAL_OBJ class
@@ -2906,7 +3063,11 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                             new_statements.append(current_stmt)
                             i += 1
                             continue
-                    if self._is_preheader_copy(current_stmt):
+                    if self._is_preheader_copy(current_stmt) or (
+                        isinstance(expr_to_inline, IRExpression)
+                        and i + 1 < len(statements)
+                        and self._is_returned_join(statements[i + 1], temp_local, expr_to_inline)
+                    ):
                         new_statements.append(current_stmt)
                         i += 1
                         continue
@@ -2920,7 +3081,9 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                         # A read that can throw must not migrate into a context
                         # that executes on fewer paths than it did before (one
                         # branch of a conditional, a loop body, a switch case).
-                        self._is_throw_capable_read(expr_to_inline) and self._use_is_speculative(statements[i + 1])
+                        not pure_move
+                        and self._is_throw_capable_read(expr_to_inline)
+                        and self._use_is_speculative(statements[i + 1])
                     ):
                         next_stmt = statements[i + 1]
                         # A bare `temp = temp` next statement is the
@@ -3010,6 +3173,13 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                                         if self._census is not None
                                         else 0
                                     )
+                                    # Nothing else reads the temp, so inside a loop no later iteration
+                                    # can need the definition kept either.
+                                    sole_reader = (
+                                        self.final
+                                        and self.func.func.has_debug
+                                        and self._read_only_by(next_stmt, temp_local)
+                                    )
                                     substituted = self._substitute_in_statement(next_stmt, temp_local, expr_to_inline)
                                     if substituted:
                                         if self._census is not None:
@@ -3021,7 +3191,11 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                                         dbg_print(
                                             f"Conservatively inlining assignment for temporary '{temp_local.name}'."
                                         )
-                                        if inside_loop_body and not self._provably_loop_fresh(block, i, temp_local):
+                                        if (
+                                            inside_loop_body
+                                            and not sole_reader
+                                            and not self._provably_loop_fresh(block, i, temp_local)
+                                        ):
                                             new_statements.append(current_stmt)
                                             new_statements.append(next_stmt)
                                             i += 2
@@ -3044,7 +3218,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             # speculatively-executed context.
             if (
                 not inlined
-                and not inside_loop_body
+                and (not inside_loop_body or (self.final and self.func.func.has_debug))
                 and isinstance(current_stmt, IRAssign)
                 and isinstance(current_stmt.target, IRLocal)
                 and not self._is_user_local(current_stmt.target)

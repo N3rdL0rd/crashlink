@@ -448,6 +448,7 @@ class IRFunction:
                 IRPosInfosFolder(self),
                 IRPostIncrementRecovery(self),
                 IRCastCheckRecovery(self),
+                IRTempAssignmentInliner(self, aggressive=False, move_into_reads=True, final=True),
             ]
             # Splice in plugin optimizers gated to this bytecode (see
             # crashlink.plugins). Which classes apply is a property of the image, so
