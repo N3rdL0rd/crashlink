@@ -1345,6 +1345,13 @@ def _compute_class_generics(code: Bytecode) -> ClassGenerics:
                 needs_open = False
                 for pid in inherited:
                     value, ok = agreed(pid, below)
+                    if ok and value is None:
+                        # Nothing below reads the slot: the class takes the one type every read of it
+                        # elsewhere agrees on, which a `Dynamic` argument would not unify with.
+                        everywhere = {id(view) for slot in pid_slots[pid] for view, _, _ in evidence[slot]}
+                        wide, wide_ok = agreed(pid, everywhere)
+                        if wide_ok and wide is not None:
+                            value = wide
                     closed[pid] = value
                     if not ok:
                         needs_open = True
