@@ -688,7 +688,7 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         # the structure's own signatures do not.
         pushed_into = _strip_casts(expr.args[0])
         declared_array = getattr(ir_function, "_local_types", {}).get(getattr(pushed_into, "name", ""), "")
-        if declared_array.startswith("Array<{") and not strip(rendered[1 - skip]).startswith("cast "):
+        if declared_array.startswith(("Array<{", "std.Array<{")) and not strip(rendered[1 - skip]).startswith("cast "):
             rendered[1 - skip] = f"cast {rendered[1 - skip]}"
     if (
         isinstance(expr.target, IRConst)

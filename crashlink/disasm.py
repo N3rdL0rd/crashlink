@@ -1073,7 +1073,9 @@ def _haxe_annotation(code: Bytecode, typ: Type, *, native: bool = False, body: O
                 return f"{{ {' '.join(members)} }}" if members else "{}"
             if isinstance(definition, Abstract):
                 name = definition.name.resolve(code).replace('"', '\\"')
-                return f'hl.Abstract<"{name}">'
+                # The std's own abstract over this native type, which the source holds values as.
+                known = {"ui_sentinel": "hl.UI.Sentinel", "uv_loop": "hl.uv.Loop"}
+                return known.get(name) or f'hl.Abstract<"{name}">'
             if current.kind.value == Type.Kind.I64.value:
                 return "hl.I64"
             if current.kind.value == Type.Kind.U8.value:
