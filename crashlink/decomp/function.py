@@ -425,6 +425,7 @@ class IRFunction:
                 IRForEachLoopOptimizer(self),
                 IRIntRangeLoopOptimizer(self),
                 IRTempAssignmentInliner(self, aggressive=False, move_into_reads=True),
+                IRConstructorFolder(self),
                 IRDeadTempEliminator(self),
                 IRDeadCodeEliminator(self),
                 IRDowncastRecovery(self),

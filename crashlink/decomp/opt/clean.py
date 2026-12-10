@@ -3946,12 +3946,44 @@ class IRConstructorFolder(TraversingIROptimizer):
                 break
         return False
 
+    def _fold_string_alloc(self, block: IRBlock) -> bool:
+        """`s = new String; s.bytes = b; s.length = n` is `String.__alloc__(b, n)`."""
+        statements = block.statements
+        for index in range(len(statements) - 2):
+            alloc, first, second = statements[index : index + 3]
+            if not (
+                isinstance(alloc, IRAssign)
+                and isinstance(alloc.target, IRLocal)
+                and isinstance(alloc.expr, IRNew)
+                and not alloc.expr.constructor_args
+                and disasm.type_name(self.func.code, alloc.expr.get_type()) == "String"
+            ):
+                continue
+            values: Dict[str, IRExpression] = {}
+            for write in (first, second):
+                if (
+                    isinstance(write, IRAssign)
+                    and isinstance(write.target, IRField)
+                    and write.target.target == alloc.target
+                    and write.target.field_name in ("bytes", "length")
+                    and isinstance(write.expr, IRExpression)
+                ):
+                    values[write.target.field_name] = write.expr
+            if set(values) != {"bytes", "length"}:
+                continue
+            alloc.expr.constructor_args = [values["bytes"], values["length"]]
+            alloc.adopt(first)
+            alloc.adopt(second)
+            del statements[index + 1 : index + 3]
+            return True
+        return False
+
     @staticmethod
     def _ends_the_flow(block: IRBlock) -> bool:
         return bool(block.statements) and isinstance(block.statements[-1], (IRReturn, IRThrow))
 
     def visit_block(self, block: IRBlock) -> None:
-        while self._fold_across_conditional(block):
+        while self._fold_across_conditional(block) or self._fold_string_alloc(block):
             pass
         made_change = True
         while made_change:
