@@ -614,6 +614,36 @@ def _writes_to(name: str, root: IRStatement) -> List[IRAssign]:
     return found
 
 
+def _cast_pushed(expr: IRCall, rendered: str, ir_function: Optional[IRFunction], code: Bytecode) -> str:
+    """The value `array.push(value)` pushes, cast where it is a structure or object of another type than
+    the array's elements: the structure's own signatures carry types the class's methods do not."""
+    if strip(rendered).startswith("cast "):
+        return rendered
+    into = _strip_casts(expr.args[0])
+    pushed = _strip_casts(expr.args[1])
+    declared_types = getattr(ir_function, "_local_types", {})
+    if isinstance(into, IRField) and isinstance(pushed, IRObjectLiteral):
+        # A literal pushed into an array field whose structure has more fields than the literal gives.
+        return f"cast {rendered}"
+    if not isinstance(into, IRLocal) or not isinstance(pushed.get_type().definition, (Obj, Virtual)):
+        return rendered
+    declared_array = declared_types.get(into.name, "")
+    element = declared_array[declared_array.index("<") + 1 : -1] if "<" in declared_array else ""
+    if (
+        into.array_elem_type is not None
+        and isinstance(into.array_elem_type.definition, Virtual)
+        and isinstance(pushed.get_type().definition, Virtual)
+        and pushed.get_type().definition is not into.array_elem_type.definition
+    ):
+        return f"cast {rendered}"  # another structure type than the array holds
+    if declared_array.startswith(("Array<{", "std.Array<{")) and not (
+        # A structure of the very type the array holds needs no cast.
+        isinstance(pushed, IRLocal) and declared_types.get(pushed.name) == element
+    ):
+        return f"cast {rendered}"
+    return rendered
+
+
 #: Std functions by name, with the positions of the parameters declared as an enum abstract.
 _ENUM_ABSTRACT_PARAMS: Dict[str, Tuple[int, ...]] = {
     "hl.Format.decodeJPG": (6,),
@@ -684,48 +714,8 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         and code.full_func_name(expr.target.value) == "hl.types.ArrayObj.push"
         and len(expr.args) == 2
         and skip <= 1
-        and isinstance(_strip_casts(expr.args[0]), IRLocal)
-        and isinstance(_strip_casts(expr.args[1]).get_type().definition, (Obj, Virtual))
     ):
-        # An object pushed into an array of structures: the class's methods carry recovered types
-        # the structure's own signatures do not.
-        pushed_into = _strip_casts(expr.args[0])
-        declared_array = getattr(ir_function, "_local_types", {}).get(getattr(pushed_into, "name", ""), "")
-        pushed = _strip_casts(expr.args[1])
-        element = declared_array[declared_array.index("<") + 1 : -1] if "<" in declared_array else ""
-        into = _strip_casts(expr.args[0])
-        if (
-            isinstance(into, IRLocal)
-            and into.array_elem_type is not None
-            and isinstance(into.array_elem_type.definition, Virtual)
-            and isinstance(pushed.get_type().definition, Virtual)
-            and pushed.get_type().definition is not into.array_elem_type.definition
-            and not strip(rendered[1 - skip]).startswith("cast ")
-        ):
-            # Another structure type than the array holds.
-            rendered[1 - skip] = f"cast {rendered[1 - skip]}"
-        if (
-            declared_array.startswith(("Array<{", "std.Array<{"))
-            and not strip(rendered[1 - skip]).startswith("cast ")
-            # A structure of the very type the array holds needs no cast.
-            and not (
-                isinstance(pushed, IRLocal)
-                and getattr(ir_function, "_local_types", {}).get(pushed.name) == element
-            )
-        ):
-            rendered[1 - skip] = f"cast {rendered[1 - skip]}"
-    if (
-        isinstance(expr.target, IRConst)
-        and isinstance(expr.target.value, Function)
-        and code.full_func_name(expr.target.value) == "hl.types.ArrayObj.push"
-        and len(expr.args) == 2
-        and skip <= 1
-        and isinstance(_strip_casts(expr.args[0]), IRField)
-        and isinstance(_strip_casts(expr.args[1]), IRObjectLiteral)
-        and not strip(rendered[1 - skip]).startswith("cast ")
-    ):
-        # A literal pushed into an array field whose structure has more fields than the literal gives.
-        rendered[1 - skip] = f"cast {rendered[1 - skip]}"
+        rendered[1 - skip] = _cast_pushed(expr, rendered[1 - skip], ir_function, code)
     if (
         isinstance(expr.target, IRConst)
         and isinstance(expr.target.value, Function)
@@ -1709,6 +1699,8 @@ def _render_expression(
                 if instance is not None:
                     rest = expr.args[1:] if partial == "push" else []
                     args_str = ", ".join(_expression_to_haxe(arg, code, ir_function) for arg in rest)
+                    if partial == "push" and len(expr.args) == 2:
+                        args_str = _cast_pushed(expr, args_str, ir_function, code)
                     return f"{instance}({args_str})"
             # ArrayDyn/ArrayObj length may be accessed via a static get_length helper.
             if partial == "get_length" and len(expr.args) == 1:
