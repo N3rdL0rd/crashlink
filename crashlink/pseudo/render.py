@@ -361,6 +361,38 @@ def _null_test(
     return f"{_null_operand(expr, code, ir_function)} {op} null"
 
 
+def _float_beside_ternary(
+    left_expr: Optional[IRExpression], right_expr: Optional[IRExpression], left: str, right: str
+) -> Tuple[str, str]:
+    """An Int compared with a Float conditional (`a >= (x < 0.0 ? -x : x)`, an inlined `Math.abs`):
+    Haxe gives the conditional the Int's type and rejects its Float branches, unless the Int is a Float."""
+    if left_expr is None or right_expr is None:
+        return left, right
+    floats = (Type.Kind.F64.value, Type.Kind.F32.value)
+    left_kind, right_kind = left_expr.get_type().kind.value, right_expr.get_type().kind.value
+    if left_kind == Type.Kind.I32.value and right_kind in floats and " ? " in right:
+        return f"({left} : Float)", right
+    if right_kind == Type.Kind.I32.value and left_kind in floats and " ? " in left:
+        return left, f"({right} : Float)"
+    return left, right
+
+
+def _cast_erased_array(arg: IRExpression, rendered: str, ir_function: Optional[IRFunction], code: Bytecode) -> str:
+    """`cast` an array handed to a call whose declaration may have lost its element type: a parameter
+    or a captured variable of an erased method, or an element of an array of arrays."""
+    if (
+        (
+            (isinstance(arg, IRLocal) and arg.name in getattr(ir_function, "_erased_params", ()))
+            # A variable the closure captured is declared where it was made, maybe erased.
+            or isinstance(arg, (IREnumField, IRArrayAccess))
+        )
+        and disasm.type_name(code, arg.get_type()) == "hl.types.ArrayObj"
+        and not strip(rendered).startswith("cast ")
+    ):
+        return f"cast {rendered}"
+    return rendered
+
+
 def _has_top_level_logic(text: str, comparisons: bool = False) -> bool:
     """Whether `text` joins operands with `&&` or `||` (or, with `comparisons`, a comparison) outside
     any brackets or string."""
@@ -482,9 +514,22 @@ def _reads_through_dynamic(expr: IRExpression, ir_function: Optional[IRFunction]
         root = root.expr
     if not isinstance(root, IRLocal):
         return False
-    return root.name in getattr(ir_function, "_dynamic_names", ()) or root.name in getattr(
-        ir_function, "_declared_dynamic", ()
+    return (
+        root.is_enum_binding  # an enum constructor's (erased) parameter
+        or root.name in getattr(ir_function, "_dynamic_names", ())
+        or root.name in getattr(ir_function, "_declared_dynamic", ())
     )
+
+
+def _arithmetic_on_dynamic(expr: IRExpression, ir_function: Optional[IRFunction]) -> bool:
+    """Whether the arithmetic `expr` has an operand read off a Dynamic value."""
+    pending: List[IRStatement] = [expr]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, IRField) and _reads_through_dynamic(node, ir_function):
+            return True
+        pending.extend(node.get_children())
+    return False
 
 
 def _chain_default(code: Bytecode, dynamic: Optional[Obj], name: str, local_idx: int) -> Optional[str]:
@@ -622,13 +667,7 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             continue
         rendered[i] = _spell_dynamic_cast(arg, rendered[i], code)
     for i, arg in enumerate(call_args):
-        if (
-            isinstance(arg, IRLocal)
-            and arg.name in getattr(ir_function, "_erased_params", ())
-            and disasm.type_name(code, arg.get_type()) == "hl.types.ArrayObj"
-            and not strip(rendered[i]).startswith("cast ")
-        ):
-            rendered[i] = f"cast {rendered[i]}"
+        rendered[i] = _cast_erased_array(arg, rendered[i], ir_function, code)
         if not isinstance(arg.get_type().definition, Ref):
             continue
         # A reference made for this call only stands for the value it holds.
@@ -1117,6 +1156,7 @@ def _render_expression(
                     right_expr, _paren_comparison_operand(right_expr, code, ir_function), code
                 )
                 left, right = _type_i64_literals(left_expr, right_expr, left, right)
+                left, right = _float_beside_ternary(left_expr, right_expr, left, right)
             if (
                 actual_op in (IRBoolExpr.CompareType.EQ, IRBoolExpr.CompareType.NEQ)
                 and isinstance(right_expr, IRConst)
@@ -1299,6 +1339,8 @@ def _render_expression(
             return f"{arr_str}.get{method_kind}({idx_str})"
         if idx_str == "0" and strip(arr_str) in getattr(ir_function, "_unboxed_captures", ()):
             return arr_str  # the variable itself: its capture box is not part of the source
+        if isinstance(expr.index, IRArithmetic) and _arithmetic_on_dynamic(expr.index, ir_function):
+            idx_str = f"Std.int({idx_str})"  # arithmetic on Dynamic fields is a Float to Haxe
         return f"{arr_str}[{idx_str}]"
 
     elif isinstance(expr, IRClassCast):
@@ -1388,6 +1430,8 @@ def _render_expression(
                     # argument's own type (`Option<Int>`) for the value, which the erased `Option<Dynamic>`
                     # signatures it is passed to and returned from do not accept.
                     arg = f"({arg} : Dynamic)"
+                else:
+                    arg = _cast_erased_array(a, arg, ir_function, code)
                 rendered_args.append(arg)
             return f"{construct_name}({', '.join(rendered_args)})"
         return construct_name
@@ -1764,13 +1808,7 @@ def _render_expression(
                     if isinstance(ctor_sig.args[i + 1].resolve(code).definition, Dyn):
                         ctor_args[i] = _ascribe_literal_for_dynamic(a, ctor_args[i], code)
             for i, a in enumerate(expr.constructor_args):
-                if (
-                    isinstance(a, IRLocal)
-                    and a.name in getattr(ir_function, "_erased_params", ())
-                    and disasm.type_name(code, a.get_type()) == "hl.types.ArrayObj"
-                    and not strip(ctor_args[i]).startswith("cast ")
-                ):
-                    ctor_args[i] = f"cast {ctor_args[i]}"
+                ctor_args[i] = _cast_erased_array(a, ctor_args[i], ir_function, code)
             args_str = ", ".join(ctor_args)
             rendered = f"new {typeargs.refine_map(disasm.STD_WRAPPED.get(type_name) or disasm.type_to_haxe(type_name), getattr(expr, 'map_value', None))}{disasm.generic_arguments(code, expr.get_type())}({args_str})"
             owner = expr.get_type().definition
@@ -2038,6 +2076,7 @@ def _inverted_bool_expr_to_haxe(expr: IRBoolExpr, code: Bytecode, ir_function: I
         left = _expression_to_haxe(left_expr, code, ir_function)
         right = _expression_to_haxe(right_expr, code, ir_function)
         left, right = _type_i64_literals(left_expr, right_expr, left, right)
+        left, right = _float_beside_ternary(left_expr, right_expr, left, right)
         return f"{left} {op_map[actual_op]} {right}"
     # Inverting a NaN-safe `!(a < b)` gives back the ordered comparison itself.
     ordered = {
@@ -2649,6 +2688,14 @@ def _generate_statements(
                     isinstance(source, IRField)
                     and disasm._haxe_annotation(code, source.get_type()) == "Array<Dynamic>"
                     and not isinstance(source.target, IRConst)
+                )
+                or (
+                    isinstance(source, IRLocal)
+                    and (
+                        source.is_enum_binding
+                        or source.name in getattr(ir_function, "_erased_params", ())
+                        or getattr(ir_function, "_local_types", {}).get(source.name) == "Array<Dynamic>"
+                    )
                 )
             ):
                 dynamic_names = getattr(ir_function, "_dynamic_names", None)
@@ -4156,6 +4203,9 @@ def _abstract_receiver(
         if match:
             type_args = f"<{match.group(1)}>"
             rendered = _expression_to_haxe(element, code, ir_function)
+    if abstract.std and abstract.module.startswith("haxe.xml."):
+        # `Xml` converts to `Access` only through its constructor: a check would not compile.
+        return f"(cast {rendered} : {_abstract_ref(abstract, code, ir_function)}{type_args})."
     return f"({rendered} : {_abstract_ref(abstract, code, ir_function)}{type_args})."
 
 

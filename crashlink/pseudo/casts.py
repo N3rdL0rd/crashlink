@@ -22,6 +22,7 @@ from ..decomp import (
     IRArrayLiteral,
     IREnumField,
     IRField,
+    IRArrayAccess,
 )
 from ..decomp.opt.arraytypes import function_return_elem_type
 from .hierarchy import _in_override_chain
@@ -248,7 +249,9 @@ def _erased_array_into_typed(value_str: str, value: IRExpression, code: Bytecode
     outer = value
     while isinstance(value, IRCast):
         value = value.expr
-    if strip(value_str).startswith("cast ") or not isinstance(value, (IRCall, IREnumField, IRLocal, IRField)):
+    if strip(value_str).startswith("cast ") or not isinstance(
+        value, (IRCall, IREnumField, IRLocal, IRField, IRArrayAccess)
+    ):
         return value_str
     if isinstance(value, IRLocal) and value.array_elem_type is not None and not value.is_enum_binding:
         return value_str
