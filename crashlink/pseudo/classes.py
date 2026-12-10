@@ -800,14 +800,22 @@ def _class_body(
     def named(findex: int, text: str) -> bool:
         return re.search(rf"\b__anon_{findex}\b", text) is not None
 
-    for findex, helper_ir in sorted(helper_irs.items()):
-        if findex in inlined and not named(findex, methods_text):
-            continue
-        setattr(helper_ir, "_containing_class", ir_class)
-        setattr(helper_ir, "_force_static", True)
-        setattr(helper_ir, "_anon_name", f"__anon_{findex}")
-        rendered_helpers[findex] = _generate_function_pseudo(helper_ir)
-    helpers_text = "\n".join(rendered_helpers.values())
+    helpers_text = ""
+    rendering = True
+    while rendering:
+        # A helper another helper still names is rendered too, and may name one in turn.
+        rendering = False
+        for findex, helper_ir in sorted(helper_irs.items()):
+            if findex in rendered_helpers:
+                continue
+            if findex in inlined and not named(findex, methods_text) and not named(findex, helpers_text):
+                continue
+            setattr(helper_ir, "_containing_class", ir_class)
+            setattr(helper_ir, "_force_static", True)
+            setattr(helper_ir, "_anon_name", f"__anon_{findex}")
+            rendered_helpers[findex] = _generate_function_pseudo(helper_ir)
+            helpers_text = "\n".join(rendered_helpers.values())
+            rendering = True
     for findex, func_str in sorted(rendered_helpers.items()):
         if findex in inlined and not named(findex, methods_text) and not named(findex, helpers_text):
             continue
