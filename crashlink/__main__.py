@@ -21,7 +21,7 @@ import tempfile
 import textwrap
 import traceback
 import webbrowser
-from typing import Any, Callable, Dict, List, Optional, Tuple, Set
+from typing import Any, Callable, Dict, List, Optional, Tuple, Set, cast
 
 from crashlink.hlc import code_to_c, code_to_c_files
 
@@ -40,7 +40,6 @@ from .core import (
     Function,
     Native,
     Virtual,
-    tIndex,
     strRef,
     gIndex,
     Enum,
@@ -565,10 +564,32 @@ def _lookup_function(code: Bytecode, token: str, out: Any = None) -> Optional[Fu
     return None
 
 
-def _lookup_class(code: Bytecode, token: str, out: Any = None) -> Optional[int]:
+def _lookup_function_body(code: Bytecode, args: List[str], what: str, out: Any = None) -> Optional[Function]:
+    """`_lookup_function` for commands that need bytecode: natives are reported, not returned."""
+    out = out or sys.stdout
+    target = _lookup_function(code, " ".join(args), out)
+    if isinstance(target, Native):
+        print(
+            f"{code.full_func_name(target)} (f@{target.findex.value}) is a native and has no {what}.",
+            file=out,
+        )
+        return None
+    return target
+
+
+def _lookup_class(
+    code: Bytecode,
+    token: str,
+    out: Any = None,
+    kinds: Tuple[type, ...] = (Obj,),
+    label: str = "class",
+    any_index: bool = False,
+) -> Optional[int]:
     """
-    Resolve a class tIndex from ``17`` / ``t@17`` or a class name (exact, else unique substring).
-    On failure prints a reason with close matches to ``out`` (default stderr) and returns None.
+    Resolve a tIndex from ``17`` / ``t@17`` or a type name (exact, else unique substring).
+    ``kinds`` are the type definitions that count (``label`` names them in messages); with
+    ``any_index`` a numeric index of any kind is accepted. On failure prints a reason with close
+    matches to ``out`` (default stderr) and returns None.
     """
     out = out or sys.stderr
     t = token.strip()
@@ -578,13 +599,18 @@ def _lookup_class(code: Bytecode, token: str, out: Any = None) -> Optional[int]:
         if idx >= len(code.types):
             print(f"Type t@{idx} not found (valid tIndexes: 0-{len(code.types) - 1}).", file=out)
             return None
-        if not isinstance(code.types[idx].definition, Obj):
-            print(f"Type t@{idx} is not a class.", file=out)
+        if not any_index and not isinstance(code.types[idx].definition, kinds):
+            print(f"Type t@{idx} is not a {label}.", file=out)
             return None
         return idx
     classes = {
-        i: d.name.resolve(code) for i, ty in enumerate(code.types) if isinstance(d := ty.definition, Obj)
+        i: cast(Any, d).name.resolve(code)
+        for i, ty in enumerate(code.types)
+        if isinstance(d := ty.definition, kinds) and hasattr(d, "name")
     }
+    if not classes:
+        print(f"{label.capitalize()} types have no names; pass a tIndex (0-{len(code.types) - 1}).", file=out)
+        return None
     exact = [i for i, n in classes.items() if n == t]
     if len(exact) == 1:
         return exact[0]
@@ -604,7 +630,7 @@ def _lookup_class(code: Bytecode, token: str, out: Any = None) -> Optional[int]:
     import difflib
 
     close = difflib.get_close_matches(t, list(classes.values()), n=5, cutoff=0.6)
-    print(f"No class named {t!r}.", file=out)
+    print(f"No {label} named {t!r}.", file=out)
     for n in close:
         print(f"  did you mean {n}? (t@{next(i for i, v in classes.items() if v == n)})", file=out)
     return None
@@ -1604,92 +1630,71 @@ class Commands(BaseCommands):
         if not rest:
             print("Usage: sig <index> [--relaxed] [--explain]")
             return
-        try:
-            index = int(rest[0])
-        except ValueError:
-            print("Invalid index.")
+        func = _lookup_function_body(self.code, rest, "body to hash")
+        if func is None:
             return
+        index = func.findex.value
         strict = "--relaxed" not in flags
-        for func in self.code.functions:
-            if func.findex.value == index:
-                result = signature(self.code, func, strict=strict)
-                print(f"f@{index} {self.code.full_func_name(func)}")
-                print(f"  {result}" if result else f"  no signature: {result.reason}")
-                if "--explain" in flags and result:
-                    print(explain(self.code, func, strict=strict))
-                return
-        if any(native.findex.value == index for native in self.code.natives):
-            print("Natives have no body to hash.")
-            return
-        print("Function not found.")
+        result = signature(self.code, func, strict=strict)
+        print(f"f@{index} {self.code.full_func_name(func)}")
+        print(f"  {result}" if result else f"  no signature: {result.reason}")
+        if "--explain" in flags and result:
+            print(explain(self.code, func, strict=strict))
 
     def cfg(self, args: List[str]) -> None:
         """Renders a control flow graph for a given findex and attempts to open it in the default image viewer. `cfg <idx>`"""
         if self._inspection_guard():
             return
         if len(args) == 0:
-            print("Usage: cfg <index>")
+            print("Usage: cfg <findex | name>")
             return
+        func = _lookup_function_body(self.code, args, "control flow graph")
+        if func is None:
+            return
+        cfg = decomp.CFGraph(func)
+        print("Building control flow graph...")
+        cfg.build()
+        print("DOT:")
+        dot = cfg.graph(self.code)
+        print(dot)
+        print("Attempting to render graph...")
+        with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as f:
+            f.write(dot.encode())
+            dot_file = f.name
+
+        png_file = dot_file.replace(".dot", ".png")
         try:
-            index = int(args[0])
-        except ValueError:
-            print("Invalid index.")
+            subprocess.run(
+                ["dot", "-Tpng", dot_file, "-o", png_file, "-Gdpi=300"],
+                check=True,
+            )
+        except FileNotFoundError:
+            print("Graphviz not found. Install Graphviz to generate PNGs.")
             return
-        for func in self.code.functions:
-            if func.findex.value == index:
-                cfg = decomp.CFGraph(func)
-                print("Building control flow graph...")
-                cfg.build()
-                print("DOT:")
-                dot = cfg.graph(self.code)
-                print(dot)
-                print("Attempting to render graph...")
-                with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as f:
-                    f.write(dot.encode())
-                    dot_file = f.name
 
-                png_file = dot_file.replace(".dot", ".png")
-                try:
-                    subprocess.run(
-                        ["dot", "-Tpng", dot_file, "-o", png_file, "-Gdpi=300"],
-                        check=True,
-                    )
-                except FileNotFoundError:
-                    print("Graphviz not found. Install Graphviz to generate PNGs.")
-                    return
-
-                try:
-                    if platform.system() == "Windows":
-                        subprocess.run(["start", png_file], shell=True)
-                    elif platform.system() == "Darwin":
-                        subprocess.run(["open", png_file])
-                    else:
-                        subprocess.run(["xdg-open", png_file])
-                    os.unlink(dot_file)
-                except Exception:
-                    print(
-                        f"Control flow graph saved to {png_file}. Use your favourite image viewer to open it."
-                    )
-                return
-        print("Function not found.")
+        try:
+            if platform.system() == "Windows":
+                subprocess.run(["start", png_file], shell=True)
+            elif platform.system() == "Darwin":
+                subprocess.run(["open", png_file])
+            else:
+                subprocess.run(["xdg-open", png_file])
+            os.unlink(dot_file)
+        except Exception:
+            print(f"Control flow graph saved to {png_file}. Use your favourite image viewer to open it.")
 
     def ir(self, args: List[str]) -> None:
         """Prints the IR of a function in object-notation. `ir <idx>`"""
         if self._inspection_guard():
             return
         if len(args) == 0:
-            print("Usage: ir <index>")
-        try:
-            index = int(args[0])
-        except ValueError:
-            print("Invalid index.")
+            print("Usage: ir <findex | name>")
             return
-        for func in self.code.functions:
-            if func.findex.value == index:
-                text = decomp.IRFunction(self.code, func).block.pprint()
-                print(text if _colour_output() else decomp._strip_ansi(text))
-                return
-        print("Function not found.")
+        func = _lookup_function_body(self.code, args, "IR")
+        if func is None:
+            return
+        text = decomp.IRFunction(self.code, func).block.pprint()
+        print(text if _colour_output() else decomp._strip_ansi(text))
 
     @alias("decompile", "dec", "pseudo", "d")
     def decomp(self, args: List[str]) -> None:
@@ -1991,21 +1996,12 @@ class Commands(BaseCommands):
         if self._inspection_guard():
             return
         if len(args) == 0:
-            print("Usage: patch <index>")
+            print("Usage: patch <findex | name>")
             return
-        try:
-            index = int(args[0])
-        except ValueError:
-            print("Invalid index.")
+        func = _lookup_function_body(self.code, args, "body to patch")
+        if func is None:
             return
-        try:
-            func = self.code.fn(index)
-        except ValueError:
-            print("Function not found.")
-            return
-        if isinstance(func, Native):
-            print("Cannot patch native.")
-            return
+        index = func.findex.value
         content = (
             f"# Editing f@{index}. Save and close the editor to apply the changes.\n"
             "# The notation is .hlasm (see 'Writing HashLink Bytecode by Hand' in the docs).\n\n"
@@ -2144,21 +2140,16 @@ class Commands(BaseCommands):
     def obj(self, args: List[str]) -> None:
         """Prints a short overview of a class's fields, protos, and bindings. `obj <tIndex>`"""
         if len(args) == 0:
-            print("Usage: obj <tIndex>")
+            print("Usage: obj <tIndex | name>")
             return
-        try:
-            index = int(args[0])
-        except ValueError:
-            print("Invalid tIndex.")
+        index = _lookup_class(self.code, " ".join(args), sys.stdout)
+        if index is None:
             return
 
         try:
             typ = self.code.types[index]
-            if not isinstance(typ.definition, Obj):
-                print(f"Type t@{index} is not a class (Obj).")
-                return
-
-            obj_def: Obj = typ.definition
+            obj_def = typ.definition
+            assert isinstance(obj_def, Obj)
             class_name = obj_def.name.resolve(self.code)
 
             print(f"--- Overview for class {class_name} (t@{index}) ---")
@@ -2208,19 +2199,14 @@ class Commands(BaseCommands):
     def type_command(self, args: List[str]) -> None:
         """Prints information about a type by tIndex. `type <tIndex>`"""
         if not args:
-            print("Usage: type <tIndex>")
+            print("Usage: type <tIndex | name>")
             return
-        try:
-            index = int(args[0])
-        except ValueError:
-            print("Invalid tIndex: must be an integer.")
+        index = _lookup_class(
+            self.code, " ".join(args), sys.stdout, kinds=(Obj, Enum), label="class or enum", any_index=True
+        )
+        if index is None:
             return
-
-        try:
-            resolved_type = self.code.types[index]
-        except IndexError:
-            print(f"Type t@{index} not found (index out of range).")
-            return
+        resolved_type = self.code.types[index]
 
         print(f"Type t@{index}:")
         kind_val = resolved_type.kind.value
@@ -2660,23 +2646,14 @@ class Commands(BaseCommands):
     def locals(self, args: List[str]) -> None:
         """List all IR locals for a function with their rename keys. `locals <findex>`"""
         if not args:
-            print("Usage: locals <findex>")
+            print("Usage: locals <findex | name>")
             return
-        try:
-            findex = int(args[0])
-        except ValueError:
-            print("Invalid findex.")
-            return
-        func_map = self.code.get_findex_map()
-        if findex not in func_map:
-            print(f"f@{findex} not found.")
-            return
-        func = func_map[findex]
         from .decomp.function import IRFunction
 
-        if not isinstance(func, Function):
-            print("Natives have no locals.")
+        func = _lookup_function_body(self.code, args, "locals")
+        if func is None:
             return
+        findex = func.findex.value
         ir = IRFunction(self.code, func)
         print(f"Locals for f@{findex} ({self.code.full_func_name(func)}):")
         seen: Dict[int, object] = {}
@@ -2969,21 +2946,12 @@ class Commands(BaseCommands):
     def virt(self, args: List[str]) -> None:
         """Prints a virtual type by tIndex. `virt <index>`"""
         if len(args) == 0:
-            print("Usage: virt <index>")
+            print("Usage: virt <tIndex>")
             return
-        try:
-            index = int(args[0])
-        except ValueError:
-            print("Invalid index.")
+        index = _lookup_class(self.code, " ".join(args), sys.stdout, kinds=(Virtual,), label="virtual")
+        if index is None:
             return
-        try:
-            virt = tIndex(index).resolve(self.code)
-        except IndexError:
-            print("Type not found.")
-            return
-        if not isinstance(virt.definition, Virtual):
-            print("Type is not a Virtual.")
-            return
+        virt = self.code.types[index]
         print(f"Virtual t@{index}")
         print("Fields:")
         assert isinstance(virt.definition, Virtual), "Virtual type is not a Virtual."
@@ -2995,19 +2963,12 @@ class Commands(BaseCommands):
     def enum(self, args: List[str]) -> None:
         """Prints information about an enum by tIndex. `enum <index>`"""
         if len(args) == 0:
-            print("Usage: enum <index>")
+            print("Usage: enum <tIndex | name>")
             return
-        try:
-            index = int(args[0])
-        except ValueError:
-            print("Invalid index.")
+        index = _lookup_class(self.code, " ".join(args), sys.stdout, kinds=(Enum,), label="enum")
+        if index is None:
             return
-
-        try:
-            enum_type = self.code.types[index]
-        except IndexError:
-            print(f"Type t@{index} not found.")
-            return
+        enum_type = self.code.types[index]
 
         if not isinstance(enum_type.definition, Enum):
             print(f"Type t@{index} is not an Enum.")
