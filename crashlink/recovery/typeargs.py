@@ -4,7 +4,7 @@ import re
 import threading
 import weakref
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 from ..core import Bytecode, Dyn, Enum, Fun, Function, Native, Null, Obj, Opcode, Type, Virtual, tIndex
 
@@ -576,6 +576,110 @@ def field_node(code: Bytecode, owner: Obj, name: str) -> Optional[Node]:
     return None
 
 
+_State = Dict[int, FrozenSet[int]]
+
+
+def _register_webs(
+    func: Function, registers: Set[int]
+) -> Tuple[Dict[Tuple[int, int], int], Dict[Tuple[int, int], int]]:
+    """Split registers by what they hold over their life: definitions that reach one read are one web.
+    Returns (register, defining op) -> web and (reading op, register) -> web, a web being named by its
+    first definition; -1 stands for the value a parameter arrives with."""
+    from ..decomp.function import _op_reads, _op_writes
+
+    ops = func.ops
+    count = len(ops)
+    successors: List[List[int]] = []
+    for i, op in enumerate(ops):
+        name = op.op
+        following: List[int] = []
+        if name in ("Ret", "Throw", "Rethrow"):
+            pass
+        elif name == "JAlways":
+            following = [i + op.df["offset"].value + 1]
+        elif name == "Switch":
+            following = [i + 1, *(i + o.value + 1 for o in op.df["offsets"].value)]
+        elif name in _JUMPS or name == "Trap":
+            following = [i + 1, i + op.df["offset"].value + 1]
+        else:
+            following = [i + 1]
+        successors.append([k for k in following if 0 <= k < count])
+    entry: _State = {reg: frozenset({-1}) for reg in registers}
+    states: List[Optional[_State]] = [None] * count
+    if count:
+        states[0] = entry
+    pending = [0] if count else []
+    queued = {0} if count else set()
+    while pending:
+        i = pending.pop()
+        queued.discard(i)
+        state = states[i]
+        assert state is not None
+        written = _op_writes(ops[i])
+        out = state
+        if written is not None and written in registers:
+            out = dict(state)
+            out[written] = frozenset({i})
+        for k in successors[i]:
+            before = states[k]
+            if before is None:
+                states[k] = out
+            else:
+                merged: _State = {reg: before[reg] | out.get(reg, frozenset()) for reg in registers}
+                if merged == before:
+                    continue
+                states[k] = merged
+            if k not in queued:
+                queued.add(k)
+                pending.append(k)
+    parent: Dict[int, int] = {}
+
+    def find(x: int) -> int:
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    reads: Dict[Tuple[int, int], int] = {}
+    for i, op in enumerate(ops):
+        state = states[i]
+        if state is None:
+            continue
+        for reg in set(_op_reads(op)) & registers:
+            defs = sorted(state.get(reg, ()))
+            for other in defs[1:]:
+                parent[find(other)] = find(defs[0])
+            if defs:
+                reads[(i, reg)] = defs[0]
+    def_web: Dict[Tuple[int, int], int] = {}
+    for i, op in enumerate(ops):
+        written = _op_writes(op)
+        if written is not None and written in registers:
+            def_web[(written, i)] = find(i)
+    return def_web, {key: find(d) for key, d in reads.items()}
+
+
+_JUMPS = frozenset(
+    {
+        "JTrue",
+        "JFalse",
+        "JNull",
+        "JNotNull",
+        "JSLt",
+        "JSGte",
+        "JSGt",
+        "JSLte",
+        "JULt",
+        "JUGte",
+        "JNotLt",
+        "JNotGte",
+        "JEq",
+        "JNotEq",
+    }
+)
+
+
 def _compute_values(code: Bytecode) -> Dict[Node, str]:
     from .. import disasm
 
@@ -641,7 +745,7 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
         if name is not None:
             evidence.setdefault(node, set()).add(name)
 
-    generations: List[Tuple[int, Dict[int, int]]] = []
+    webs_of: List[Tuple[int, Dict[int, Set[int]]]] = []
     for func in code.functions:
         findex = func.findex.value
         regs = [r.value for r in func.regs]
@@ -668,25 +772,27 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
             elif op.op not in _COPYING_OPS:
                 loaded.setdefault(made.value, set()).add(("op", at))
         reused = {reg for reg, origins in loaded.items() if len(origins) > 1}
-        generation: Dict[int, int] = dict.fromkeys(reused, 0)
-        generations.append((findex, generation))
+        def_web, read_web = _register_webs(func, reused) if reused else ({}, {})
+        webs_of.append((findex, {reg: {w for (r, _), w in def_web.items() if r == reg} for reg in reused}))
+        here = [0]
 
         def reg_node(reg: int) -> Node:
-            return ("r", findex, reg, generation[reg]) if reg in reused else ("r", findex, reg)
+            # The register as the op being read reads it: the web of the definitions reaching it.
+            if reg not in reused:
+                return ("r", findex, reg)
+            return ("r", findex, reg, read_web.get((here[0], reg), -2))
 
-        def dst_node(reg: int) -> Node:
-            # The register as the op being read writes it: its next generation.
-            return ("r", findex, reg, generation[reg] + 1) if reg in reused else ("r", findex, reg)
+        def dst_node(reg: int, at: Optional[int] = None) -> Node:
+            # The register as the op writes it: the web of that definition.
+            if reg not in reused:
+                return ("r", findex, reg)
+            return ("r", findex, reg, def_web.get((reg, here[0] if at is None else at), -2))
 
         signature = func.type.resolve(code).definition
         ret_type = signature.ret.value if isinstance(signature, Fun) else -1
-        bump: Optional[int] = None
         for index, op in enumerate(func.ops):
             name, df = op.op, op.df
-            if bump is not None:
-                generation[bump] += 1
-            written = df.get("dst")
-            bump = written.value if written is not None and written.value in reused else None
+            here[0] = index
             if name == "Mov":
                 if is_map(df["dst"].value) and is_map(df["src"].value):
                     union(dst_node(df["dst"].value), reg_node(df["src"].value))
@@ -818,7 +924,7 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                             cast_reg = follow.df["dst"].value
                             if regs[cast_reg] in map_types:
                                 # A map of maps: the inner map's own value type refines this one's.
-                                nested.append((node, regs[cast_reg], dst_node(cast_reg)))
+                                nested.append((node, regs[cast_reg], dst_node(cast_reg, index + 1)))
                             else:
                                 note(node, regs[cast_reg])
 
@@ -858,9 +964,9 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
         if names is not None and len(names) == 1 and find(node) not in unrefinable:
             result[node] = next(iter(names))
     # A register that was split by what it held answers for the whole register where all its parts agree.
-    for findex, generation in generations:
-        for reg, last in generation.items():
-            parts = [("r", findex, reg, g) for g in range(last + 1)]
+    for findex, regs_webs in webs_of:
+        for reg, web_ids in regs_webs.items():
+            parts = [("r", findex, reg, g) for g in sorted(web_ids)]
             agreed = {result[part] for part in parts if part in result}
             # A part that is joined to others but recovered nothing is a map of unknown type.
             unknown = any(part in parent and part not in result for part in parts)
