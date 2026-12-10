@@ -747,7 +747,11 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         if isinstance(arg, IRLocal):
             # A value bound by an enum pattern has no declaration of its own: erased as well.
             erased = foreign and declared.get(arg.name) in ("Array<Dynamic>", "haxe.ds.List<Dynamic>")
-            erased = erased or (arg.is_enum_binding and declared.get(arg.name) in (None, "Array<Dynamic>"))
+            erased = erased or (
+                (arg.is_enum_binding or arg.name not in declared)
+                and arg.array_elem_type is None
+                and declared.get(arg.name) in (None, "Array<Dynamic>")
+            )
         else:
             # A structure's field is erased wherever the call is.
             from_structure = isinstance(arg, IRField) and isinstance(arg.target.get_type().definition, Virtual)
@@ -2559,7 +2563,13 @@ def _generate_statements(
                             recovered = elem_types.get((walked.name.resolve(code), stmt.target.field_name))
                             super_type = walked.super.resolve(code).definition if walked.super.value >= 0 else None
                             walked = super_type if isinstance(super_type, Obj) and super_type is not walked else None
-                        if recovered is not None and disasm._haxe_annotation(code, recovered) != "Dynamic":
+                        # An inherited field is typed by a class that may not have been rendered yet.
+                        inherited = recovered is None and not any(
+                            f.name.resolve(code) == stmt.target.field_name for f in owner.fields
+                        )
+                        if inherited or (
+                            recovered is not None and disasm._haxe_annotation(code, recovered) != "Dynamic"
+                        ):
                             value_str = f"cast {value_str}"
                 if isinstance(stmt.target, IRLocal) and (
                     stmt.target.array_elem_type is not None
@@ -2580,6 +2590,16 @@ def _generate_statements(
                         to_type.startswith("Array<") or from_type.startswith("Null<")
                     ) and to_type not in ("Dynamic", "") and from_type not in ("Dynamic", ""):
                         value_str = f"cast {value_str}"
+            if (
+                isinstance(stmt.target, IRLocal)
+                and isinstance(copied, IRBoundClosure)
+                and "Array<Dynamic>" in getattr(ir_function, "_local_types", {}).get(stmt.target.name, "")
+                and not strip(value_str).startswith(("cast ", "(cast ", "("))
+                and "->" not in value_str
+            ):
+                # A method whose array parameters have an element type of their own, held as the erased
+                # function type the bytecode records.
+                value_str = f"cast {value_str}"
             if isinstance(stmt.target, IRLocal) and isinstance(copied, IRCall) and _is_map_read(copied, code):
                 # A map's own `get` hands back its value type, which the local may declare differently
                 # (a map of maps whose inner type was recovered at the use).
