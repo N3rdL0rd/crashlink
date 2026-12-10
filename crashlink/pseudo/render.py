@@ -410,6 +410,7 @@ def _cast_erased_array(
             or isinstance(arg, (IREnumField, IRArrayAccess))
             # A constructor's array parameter is typed in the enum, which the array may not match.
             or (any_local and isinstance(arg, IRLocal) and arg.array_elem_type is None)
+            or (any_local and isinstance(arg, IRField))
             # A value of an erased container (a map's `get`), typed by the compiler's own cast.
             or (
                 isinstance(arg, IRCast)
@@ -682,13 +683,23 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         and len(expr.args) == 2
         and skip <= 1
         and isinstance(_strip_casts(expr.args[0]), IRLocal)
-        and isinstance(_strip_casts(expr.args[1]).get_type().definition, Obj)
+        and isinstance(_strip_casts(expr.args[1]).get_type().definition, (Obj, Virtual))
     ):
         # An object pushed into an array of structures: the class's methods carry recovered types
         # the structure's own signatures do not.
         pushed_into = _strip_casts(expr.args[0])
         declared_array = getattr(ir_function, "_local_types", {}).get(getattr(pushed_into, "name", ""), "")
-        if declared_array.startswith(("Array<{", "std.Array<{")) and not strip(rendered[1 - skip]).startswith("cast "):
+        pushed = _strip_casts(expr.args[1])
+        element = declared_array[declared_array.index("<") + 1 : -1]
+        if (
+            declared_array.startswith(("Array<{", "std.Array<{"))
+            and not strip(rendered[1 - skip]).startswith("cast ")
+            # A structure of the very type the array holds needs no cast.
+            and not (
+                isinstance(pushed, IRLocal)
+                and getattr(ir_function, "_local_types", {}).get(pushed.name) == element
+            )
+        ):
             rendered[1 - skip] = f"cast {rendered[1 - skip]}"
     if (
         isinstance(expr.target, IRConst)
