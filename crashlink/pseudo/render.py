@@ -2486,6 +2486,17 @@ def _generate_statements(
                     if isinstance(stmt.expr, IRStoreExpr)
                     else _expression_to_haxe(stmt.expr, code, ir_function)
                 )
+                if isinstance(stmt.target, IRLocal) and isinstance(_strip_casts(stmt.expr), IRLocal):
+                    declared_types = getattr(ir_function, "_local_types", {})
+                    target_type = declared_types.get(stmt.target.name, "")
+                    source_type = declared_types.get(getattr(_strip_casts(stmt.expr), "name", ""), "")
+                    if (
+                        target_type != source_type
+                        and target_type.startswith(("{", "CrashlinkStructs."))
+                        and source_type.startswith(("{", "CrashlinkStructs."))
+                        and not strip(value_str).startswith("cast ")
+                    ):
+                        value_str = f"cast {value_str}"  # two structure types are not each other
                 if (
                     isinstance(stmt.target, IRField)
                     and isinstance(stmt.expr, IRLocal)

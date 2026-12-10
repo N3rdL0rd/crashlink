@@ -112,6 +112,9 @@ def _detect_enum_value_from_cases(stmt: "IRSwitch") -> Optional["IRExpression"]:
         for s in case_block.statements:
             if isinstance(s, IRAssign) and isinstance(s.expr, IREnumField):
                 base = s.expr.value
+                base_enum = base.get_type().definition
+                if isinstance(base_enum, Enum) and base_enum.name.value == 0:
+                    continue  # a closure's context: nothing is ever switched on it
                 if candidate is None:
                     candidate = base
                 elif candidate is not base:
