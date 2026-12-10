@@ -238,16 +238,29 @@ class FileIoMixin(_Base):
 
         # Pre-warm the xref/search/source-map indices in the background so the
         # first 'X' lookup doesn't stall the UI thread building them on demand.
+        self._progress_bar.setValue(0)
+        self._progress_bar.setVisible(True)
         self._busy.start("Building xref table...", key="index")
         self._index_build_thread = _IndexBuildThread(self._worker, code, generation)
+        self._index_build_thread.signals.progress.connect(self._on_index_progress)
         self._index_build_thread.signals.finished.connect(self._on_index_finished)
         self._index_build_thread.signals.error.connect(self._on_index_error)
         self._start_thread(self._index_build_thread)
 
+    @Slot(int, float, str)
+    def _on_index_progress(self, generation: int, frac: float, status: str) -> None:
+        if self._is_current(generation):
+            self._progress_bar.setValue(int(frac * 100))
+            self._status_label.setText(status)
+
     @Slot(int)
     def _on_index_finished(self, generation: int) -> None:
         if self._is_current(generation):
+            self._progress_bar.setVisible(False)
             self._busy.stop(key="index")
+            self._status_label.setText(
+                f"Loaded, {len(self._code.functions)} functions" if self._code else "Ready"
+            )
 
     @Slot(int, str)
     def _on_index_error(self, generation: int, msg: str) -> None:

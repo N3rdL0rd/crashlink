@@ -152,6 +152,7 @@ class _DecompJob(QObject):
 
 
 class _IndexBuildSignals(QObject):
+    progress = Signal(int, float, str)  # generation, fraction 0..1, status
     finished = Signal(int)
     error = Signal(int, str)
 
@@ -166,9 +167,13 @@ class _IndexBuildThread(QThread):
         self._code = code
         self._future = worker.build_indices(code, self._progress)
 
-    def _progress(self, _frac: float, _status: str) -> None:
+    def _progress(self, frac: float, status: str) -> None:
         if self.isInterruptionRequested():
             raise InterruptedError("Index build cancelled")
+        # AnalysisWorker covers the first 80% (xref, search, source map).
+        self.signals.progress.emit(
+            self.generation, frac * 0.8, f"Building {status.removeprefix('building ')}..."
+        )
 
     def run(self) -> None:
         try:
@@ -177,8 +182,10 @@ class _IndexBuildThread(QThread):
                 if not self._code.inspection_only and not self.isInterruptionRequested():
                     # The first decompile would otherwise pay these whole-image scans
                     # (~1 s and ~15 s on large games) while the user waits for the tab.
+                    self.signals.progress.emit(self.generation, 0.8, "Building enum map...")
                     _cached_enum_global_map(self._code)
                     if not self.isInterruptionRequested():
+                        self.signals.progress.emit(self.generation, 0.9, "Building inline index...")
                         inline_index(self._code)
             self.signals.finished.emit(self.generation)
         except Exception as e:
