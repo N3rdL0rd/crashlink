@@ -364,6 +364,8 @@ class IRFunction:
         self._untracked_reuse_cache: Dict[int, bool] = {}
         # id(loop context) -> number of regions being lifted in that loop that stop
         # before its header (see `_lift_block`).
+        self._entry_counts: Optional[Tuple[CFGraph, Dict[CFNode, Set[CFNode]]]] = None
+        self._inlined_nodes: Set[CFNode] = set()
         self._bounded_regions: Dict[Optional[int], int] = {}
         self._loop_pdoms: Dict[int, _DominatorMap] = {}
         self._lift(no_lift=no_lift)
@@ -3063,25 +3065,42 @@ class IRFunction:
             return branch_block
         return None
 
-    @staticmethod
-    def _only_returns(start: CFNode, loop_nodes: Set[CFNode]) -> bool:
+    def _only_returns(self, start: CFNode, loop_nodes: Set[CFNode]) -> bool:
         """Whether every path from `start` ends in a return or throw without re-entering `loop_nodes`:
-        a branch out of a loop that is only a return, however many blocks it takes."""
+        a branch out of a loop that is only a return, however many blocks it takes. Only a region
+        of its own counts (entered at one block, a handful of blocks): a shared tail would be written
+        out at every branch that reaches it."""
+        assert self.cfg is not None
+        if self._entry_counts is None or self._entry_counts[0] is not self.cfg:
+            self._inlined_nodes = set()
+            found: Dict[CFNode, Set[CFNode]] = {}
+            for node in self.cfg.nodes:
+                for target, _ in node.branches:
+                    found.setdefault(target, set()).add(node)
+            self._entry_counts = (self.cfg, found)
+        entries = self._entry_counts[1]
+        if start in self._inlined_nodes:
+            return True  # a block of a region already written out in the loop
+        region: Set[CFNode] = set()
         pending = [start]
-        seen: Set[CFNode] = set()
         while pending:
             node = pending.pop()
-            if node in seen:
+            if node in region:
                 continue
-            seen.add(node)
-            if node in loop_nodes:
+            region.add(node)
+            if node in loop_nodes or len(region) > 12:
                 return False
             if not node.branches:
                 if not (node.ops and node.ops[-1].op in ("Ret", "Throw", "Rethrow")):
                     return False
                 continue
             pending.extend(target for target, _ in node.branches)
-        return True
+        if len(entries.get(start, ())) > 1:
+            return False
+        if all(entries.get(node, set()) <= region for node in region if node is not start):
+            self._inlined_nodes |= region
+            return True
+        return False
 
     def _lift_block(
         self,
