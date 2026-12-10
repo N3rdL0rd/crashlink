@@ -692,7 +692,18 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         pushed_into = _strip_casts(expr.args[0])
         declared_array = getattr(ir_function, "_local_types", {}).get(getattr(pushed_into, "name", ""), "")
         pushed = _strip_casts(expr.args[1])
-        element = declared_array[declared_array.index("<") + 1 : -1]
+        element = declared_array[declared_array.index("<") + 1 : -1] if "<" in declared_array else ""
+        into = _strip_casts(expr.args[0])
+        if (
+            isinstance(into, IRLocal)
+            and into.array_elem_type is not None
+            and isinstance(into.array_elem_type.definition, Virtual)
+            and isinstance(pushed.get_type().definition, Virtual)
+            and pushed.get_type().definition is not into.array_elem_type.definition
+            and not strip(rendered[1 - skip]).startswith("cast ")
+        ):
+            # Another structure type than the array holds.
+            rendered[1 - skip] = f"cast {rendered[1 - skip]}"
         if (
             declared_array.startswith(("Array<{", "std.Array<{"))
             and not strip(rendered[1 - skip]).startswith("cast ")
