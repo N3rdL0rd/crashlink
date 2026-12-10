@@ -732,6 +732,23 @@ def hlasm_main(argv: List[str]) -> None:
         sys.stdout.write(text)
 
 
+def _project_folder_problem(folder: str) -> Optional[str]:
+    """Why `folder` can't safely receive a project (an existing file, or a non-empty folder), else None."""
+    if os.path.isfile(folder):
+        return f"{folder} is a file, not a folder."
+    if os.path.isdir(folder) and os.listdir(folder):
+        return (
+            f"{folder} already exists and is not empty; its files with matching names would be overwritten."
+        )
+    return None
+
+
+def _report_project_written(files: Dict[str, str], folder: str) -> None:
+    print(f"Wrote {len(files)} files to {os.path.abspath(folder)}")
+    if "build.hxml" in files:
+        print(f"Build it with: cd {shlex.quote(folder)} && haxe build.hxml")
+
+
 def project_main(argv: List[str]) -> None:
     from . import project
 
@@ -760,7 +777,17 @@ def project_main(argv: List[str]) -> None:
     parser.add_argument("output", help="Folder to write the project into")
     parser.add_argument("--stubs", action="store_true", help="Stub every function body")
     parser.add_argument("-N", "--no-constants", action="store_true", help="Skip constant resolution")
+    parser.add_argument(
+        "-f", "--force", action="store_true", help="Write into the output folder even if it isn't empty"
+    )
     args = parser.parse_args(argv)
+    problem = _project_folder_problem(args.output)
+    if problem and (os.path.isfile(args.output) or not args.force):
+        print(
+            f"error: {problem}" + ("" if os.path.isfile(args.output) else " Pass --force to write anyway."),
+            file=sys.stderr,
+        )
+        sys.exit(1)
     code = _load_code_from_cli_path(args.file, args.no_constants)
     progress = None
     bar = None
@@ -780,7 +807,7 @@ def project_main(argv: List[str]) -> None:
     if bar is not None:
         bar.close()
     project.write(args.output, files)
-    print(f"Wrote {len(files)} files to {args.output}")
+    _report_project_written(files, args.output)
 
 
 def search_main(argv: List[str]) -> None:
@@ -1930,8 +1957,16 @@ class Commands(BaseCommands):
         self._export_project(args, "project", stubs=False)
 
     def _export_project(self, args: List[str], command: str, stubs: bool) -> None:
+        force = "--force" in args
+        args = [a for a in args if a != "--force"]
         if not args:
-            print(f"Usage: {command} <folder>")
+            print(f"Usage: {command} <folder> [--force]")
+            return
+        problem = _project_folder_problem(args[0])
+        if problem and (os.path.isfile(args[0]) or not force):
+            print(
+                f"[error] {problem}" + ("" if os.path.isfile(args[0]) else " Pass --force to write anyway.")
+            )
             return
         from . import project
 
@@ -1956,7 +1991,7 @@ class Commands(BaseCommands):
         except OSError as e:
             print(f"[error] could not write {args[0]}: {e}", file=sys.stderr)
             return
-        print(f"Wrote {len(files)} file(s) to {args[0]}")
+        _report_project_written(files, args[0])
 
     @alias("cp")
     def copy(self, args: List[str]) -> None:
@@ -3362,6 +3397,20 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] in _subcommands:
         _freeze_gc_after_load = sys.argv[1] in _ONE_SHOT_SUBCOMMANDS
         _subcommands[sys.argv[1]](sys.argv[2:])
+        return
+    # `crashlink FILE info` is the order people type; the subcommand takes the file first.
+    if (
+        len(sys.argv) > 2
+        and sys.argv[2] in _subcommands
+        and sys.argv[2] not in ("mcp", "db")
+        and not sys.argv[1].startswith("-")
+    ):
+        print(
+            f"note: the subcommand goes first; running 'crashlink {sys.argv[2]} {sys.argv[1]} ...'",
+            file=sys.stderr,
+        )
+        _freeze_gc_after_load = sys.argv[2] in _ONE_SHOT_SUBCOMMANDS
+        _subcommands[sys.argv[2]]([sys.argv[1], *sys.argv[3:]])
         return
 
     epilog_lines = ["subcommands:"]
