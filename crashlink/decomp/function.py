@@ -1400,7 +1400,12 @@ class IRFunction:
             # parameter is the receiver, named or not.
             signature = self.func.type.resolve(self.code).definition
             owner = self.code.full_func_name(self.func).rsplit(".", 1)[0]
-            if isinstance(signature, Fun) and signature.args and "$" not in owner and not owner.endswith("_Impl_"):
+            if (
+                isinstance(signature, Fun)
+                and signature.args
+                and "$" not in owner
+                and not owner.endswith("_Impl_")
+            ):
                 first = signature.args[0].resolve(self.code).definition
                 has_dynamic_receiver = isinstance(first, Obj) and first.name.resolve(self.code) == owner
         if self.locals and self.locals[0].name == "var0" and (has_this or has_dynamic_receiver):
@@ -1698,9 +1703,8 @@ class IRFunction:
             if isinstance(node, IRAssign) and node.target is catch_local:
                 taken = {local.name for local in self.all_locals}
                 suffix = 1
-                while (
-                    f"{catch_local.name}{suffix}" in taken
-                    or self._anonymous_name_taken(f"{catch_local.name}{suffix}", catch_local.reg_idx or 0)
+                while f"{catch_local.name}{suffix}" in taken or self._anonymous_name_taken(
+                    f"{catch_local.name}{suffix}", catch_local.reg_idx or 0
                 ):
                     suffix += 1
                 catch_local.name = f"{catch_local.name}{suffix}"

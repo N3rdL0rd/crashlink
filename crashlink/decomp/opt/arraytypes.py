@@ -292,7 +292,9 @@ def _record_array_source(
             if cls is not None:
                 key = (cls, expr.field_name)
                 previous = global_cache.get(key)
-                global_cache[key] = elem_type if previous is None else _join_class_types(previous, elem_type, code)
+                global_cache[key] = (
+                    elem_type if previous is None else _join_class_types(previous, elem_type, code)
+                )
 
 
 def _class_chain(typ: Type, code: Bytecode) -> List[Type]:

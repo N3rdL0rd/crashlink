@@ -7,7 +7,7 @@ memory as before.
 
 import itertools
 from types import SimpleNamespace
-from typing import List
+from typing import List, cast
 
 from crashlink.core import Bytecode, Function, tIndex
 from crashlink.decomp.ir import (
@@ -79,7 +79,7 @@ def test_field_arithmetic_folds_into_the_next_condition():
     function = _function(code, [IRAssign(code, temp, offset), guard])
     _final(function)
     assert function.block.statements == [guard]
-    assert guard.condition.right is offset
+    assert cast(IRBoolExpr, guard.condition).right is offset
 
 
 def test_only_the_final_pass_folds_field_arithmetic():

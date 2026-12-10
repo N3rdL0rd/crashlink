@@ -88,7 +88,11 @@ def _static_member_path(
         instance = _instance_class(code, owner)
         if "." in owner and any(
             f.name.resolve(code) == package
-            for cls in (obj, *_ancestors(code, obj), *([instance, *_ancestors(code, instance)] if instance else []))
+            for cls in (
+                obj,
+                *_ancestors(code, obj),
+                *([instance, *_ancestors(code, instance)] if instance else []),
+            )
             for f in cls.fields
         ):
             return f"{owner.rpartition('.')[2]}.{field}"

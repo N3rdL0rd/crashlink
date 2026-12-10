@@ -2062,7 +2062,11 @@ class IRDefaultArgumentRecovery(IROptimizer):
         if call.call_type == IRCall.CallType.CLOSURE and isinstance(target, IRLocal):
             # A local that holds one static function throughout (`final rnd = Lib.rnd`).
             held = writes.get(id(target), [])
-            if len(held) == 1 and isinstance(held[0].expr, IRConst) and isinstance(held[0].expr.value, Function):
+            if (
+                len(held) == 1
+                and isinstance(held[0].expr, IRConst)
+                and isinstance(held[0].expr.value, Function)
+            ):
                 return held[0].expr.value, 0
             return None, 0
         if call.call_type == IRCall.CallType.FUNC and isinstance(target, IRConst):
@@ -2212,6 +2216,7 @@ class IRDefaultArgumentRecovery(IROptimizer):
         if nulls and callee is not None:
             fun_type = callee.type.resolve(self.func.code).definition
             if isinstance(fun_type, Fun):
+
                 def is_null(arg: IRExpression) -> bool:
                     value = self._passed_value(arg, stmts, j, writes) if isinstance(arg, IRLocal) else arg
                     return isinstance(value, IRConst) and value.const_type == IRConst.ConstType.NULL
@@ -2429,9 +2434,7 @@ class IRInterfaceCacheCollapser(TraversingIROptimizer):
             found: List[Tuple[IRLocal, IRAssign]] = []
             for step in statements:
                 if not (
-                    isinstance(step, IRAssign)
-                    and isinstance(step.target, IRLocal)
-                    and step.expr == temp
+                    isinstance(step, IRAssign) and isinstance(step.target, IRLocal) and step.expr == temp
                 ):
                     return None
                 found.append((step.target, step))
@@ -2464,7 +2467,9 @@ class IRInterfaceCacheCollapser(TraversingIROptimizer):
             and store.expr == convert.target
         ):
             return None
-        head = IRAssign(self.func.code, temp, convert.expr).adopt(load, fill, convert, store, stmt, null_write)
+        head = IRAssign(self.func.code, temp, convert.expr).adopt(
+            load, fill, convert, store, stmt, null_write
+        )
         return [head, *(step for _, step in outer)]
 
     def _load_and_fill(
@@ -4219,7 +4224,10 @@ class IREnumConstructorFolder(TraversingIROptimizer):
                         between = stmts[j:k]
                         if not all(
                             isinstance(value, IRConst)
-                            or (isinstance(value, IRLocal) and not any(_mentions_local(s, value) for s in between))
+                            or (
+                                isinstance(value, IRLocal)
+                                and not any(_mentions_local(s, value) for s in between)
+                            )
                             for value in collected.values()
                         ):
                             break

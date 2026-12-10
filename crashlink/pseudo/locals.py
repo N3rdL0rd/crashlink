@@ -1550,7 +1550,9 @@ def _tag_map_allocations(root: IRStatement, code: Bytecode, findex: int, locals_
                 setattr(stmt.expr, "map_value", stored.get(stmt.target.name))
             else:
                 setattr(
-                    stmt.expr, "map_value", by_name.get(stmt.target.name, getattr(stmt.expr, "map_value", None))
+                    stmt.expr,
+                    "map_value",
+                    by_name.get(stmt.target.name, getattr(stmt.expr, "map_value", None)),
                 )
         for node in _expressions_of(stmt):
             if not (

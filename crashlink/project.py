@@ -372,7 +372,9 @@ def _qualify_shadowed_std(modules: List[Module], files: Dict[str, str]) -> None:
     there is the top-level type's."""
     # A top-level type of the project is shadowed the same way as a std one: `std.` names it.
     top_level = {
-        module.name for module in modules if not module.package and any(d.name == module.name for d in module.declarations)
+        module.name
+        for module in modules
+        if not module.package and any(d.name == module.name for d in module.declarations)
     }
     shadowing: Dict[str, set] = collections.defaultdict(set)
     for module in modules:
@@ -429,7 +431,9 @@ def _alias_shadowed_packages(modules: List[Module], files: Dict[str, str]) -> No
         if not hidden:
             continue
         pattern = re.compile(
-            r"(?<![\w.])((?:" + "|".join(map(re.escape, hidden)) + r")(?:\.[a-z_]\w*)*\.[A-Z]\w*)(\.[A-Z]\w*)?"
+            r"(?<![\w.])((?:"
+            + "|".join(map(re.escape, hidden))
+            + r")(?:\.[a-z_]\w*)*\.[A-Z]\w*)(\.[A-Z]\w*)?"
         )
         aliases: Dict[str, str] = {}
 

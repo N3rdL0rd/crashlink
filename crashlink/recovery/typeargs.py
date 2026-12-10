@@ -853,7 +853,10 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                 if isinstance(owner, Obj):
                     slot = _owner_slot(code, owner, df["field"].value)
                     if slot is not None:
-                        union(("field",) + slot, dst_node(reg) if name in ("Field", "GetThis") else reg_node(reg))
+                        union(
+                            ("field",) + slot,
+                            dst_node(reg) if name in ("Field", "GetThis") else reg_node(reg),
+                        )
             elif name is not None and name.startswith("Call"):
                 args = _call_args(op)
                 if args is None:
@@ -1285,7 +1288,10 @@ def _compute_class_generics(code: Bytecode) -> ClassGenerics:
                         root is not None
                         and isinstance(fun_type, Fun)
                         and 1 <= param < len(fun_type.args)
-                        and not any(ops[k].df.get("dst") is not None and ops[k].df["dst"].value == param for k in range(i))
+                        and not any(
+                            ops[k].df.get("dst") is not None and ops[k].df["dst"].value == param
+                            for k in range(i)
+                        )
                     ):
                         aliases.append((("arg", id(root), entry[1], param - 1), stored[0]))
                 if stored is None and returned is not None and op.op == "Ret":
@@ -1298,7 +1304,8 @@ def _compute_class_generics(code: Bytecode) -> ClassGenerics:
                         and isinstance(given_type, Fun)
                         and 1 <= given < len(given_type.args)
                         and not any(
-                            ops[k].df.get("dst") is not None and ops[k].df["dst"].value == given for k in range(i)
+                            ops[k].df.get("dst") is not None and ops[k].df["dst"].value == given
+                            for k in range(i)
                         )
                     ):
                         root_of_return = root_of(this_obj, entry[1])

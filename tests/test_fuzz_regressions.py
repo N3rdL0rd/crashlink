@@ -143,7 +143,9 @@ def exported(tmp_path_factory: pytest.TempPathFactory) -> Path:
     (root / "src" / "Probe.hx").write_text(SOURCE)
     target = root / "original.hl"
     result = subprocess.run(
-        ["haxe", "-cp", str(root / "src"), "-main", "Probe", "-hl", str(target)], capture_output=True, text=True
+        ["haxe", "-cp", str(root / "src"), "-main", "Probe", "-hl", str(target)],
+        capture_output=True,
+        text=True,
     )
     assert result.returncode == 0, result.stderr
     folder = root / "project"

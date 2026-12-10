@@ -691,7 +691,9 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
     if isinstance(expr.target, IRConst) and isinstance(expr.target.value, Function):
         # A std parameter declared as an enum abstract takes its value (a String or an Int constant)
         # only through a cast.
-        for position in _ENUM_ABSTRACT_PARAMS.get(code.full_func_name(expr.target.value).replace("$", ""), ()):
+        for position in _ENUM_ABSTRACT_PARAMS.get(
+            code.full_func_name(expr.target.value).replace("$", ""), ()
+        ):
             index = position - offset
             if 0 <= index < len(rendered) and not strip(rendered[index]).startswith(("cast ", "(cast ")):
                 rendered[index] = f"cast {rendered[index]}"
@@ -729,9 +731,10 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         # An array joined to one of another element type (the compiler cast one of them).
         receiver, joined = (_strip_casts(arg) for arg in expr.args)
         if isinstance(receiver, IRLocal) and isinstance(joined, IRLocal):
-
             declared = getattr(ir_function, "_local_types", {})
-            if declared.get(receiver.name) != declared.get(joined.name) and not strip(rendered[1 - skip]).startswith("cast "):
+            if declared.get(receiver.name) != declared.get(joined.name) and not strip(
+                rendered[1 - skip]
+            ).startswith("cast "):
                 rendered[1 - skip] = f"cast {rendered[1 - skip]}"
     # An erased `Array<Dynamic>` handed to another class: its method may take the array with an element
     # type that class recovered, which this one can't see; an untyped cast takes the parameter's own.
@@ -754,7 +757,9 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             )
         else:
             # A structure's field is erased wherever the call is.
-            from_structure = isinstance(arg, IRField) and isinstance(arg.target.get_type().definition, Virtual)
+            from_structure = isinstance(arg, IRField) and isinstance(
+                arg.target.get_type().definition, Virtual
+            )
             erased = (foreign or from_structure) and (
                 isinstance(arg, IRField) and disasm._haxe_annotation(code, arg.get_type()) == "Array<Dynamic>"
             )
@@ -1262,7 +1267,9 @@ def _render_expression(
             return _expression_to_haxe(expr.left, code, ir_function)
         elif expr.op == IRBoolExpr.CompareType.ISFALSE:
             inner = _expression_to_haxe(expr.left, code, ir_function)
-            if isinstance(expr.left, (IRArithmetic, IRBoolExpr)) or _has_top_level_logic(inner, comparisons=True):
+            if isinstance(expr.left, (IRArithmetic, IRBoolExpr)) or _has_top_level_logic(
+                inner, comparisons=True
+            ):
                 inner = f"({inner})"
             return f"!{inner}"
         elif expr.op == IRBoolExpr.CompareType.NOT:
@@ -2101,7 +2108,10 @@ def _render_expression(
         inner = _expression_to_haxe(expr.expr, code, ir_function)
         boxed = expr.expr
         if (
-            (source_name in {"I32", "F32", "F64", "Bool", "U8", "U16"} or isinstance(boxed.get_type().definition, Null))
+            (
+                source_name in {"I32", "F32", "F64", "Bool", "U8", "U16"}
+                or isinstance(boxed.get_type().definition, Null)
+            )
             and isinstance(expr.get_type().definition, (Obj, Virtual))
             and not (isinstance(boxed, IRConst) and boxed.const_type == IRConst.ConstType.NULL)
         ):
@@ -2233,7 +2243,9 @@ def _render_expression(
             # (A std function returning `Array<T>` hands back an ArrayDyn that the compiler converts
             # for its caller; the source has no cast there.)
             return f"(cast ({inner}))"
-        if target_name in _ARRAY_WRAPPERS and (source_name in _ARRAY_WRAPPERS or source_name == "hl.types.ArrayBase"):
+        if target_name in _ARRAY_WRAPPERS and (
+            source_name in _ARRAY_WRAPPERS or source_name == "hl.types.ArrayBase"
+        ):
             # ArrayObj/ArrayDyn are one Haxe `Array<T>`; the element type comes from the context,
             # and `(cast x : Array<Dynamic>)` would pin it to Dynamic.
             return inner
@@ -2448,9 +2460,12 @@ def _generate_statements(
                 and not strip(value_str).startswith("cast ")
                 and (
                     type_str.startswith("CrashlinkStructs.")
-                    or getattr(ir_function, "_local_types", {}).get(getattr(_strip_casts(stmt.expr), "name", ""), "")
+                    or getattr(ir_function, "_local_types", {})
+                    .get(getattr(_strip_casts(stmt.expr), "name", ""), "")
                     .startswith("{")
-                    and getattr(ir_function, "_local_types", {}).get(getattr(_strip_casts(stmt.expr), "name", ""))
+                    and getattr(ir_function, "_local_types", {}).get(
+                        getattr(_strip_casts(stmt.expr), "name", "")
+                    )
                     != type_str
                 )
             ):
@@ -2561,8 +2576,14 @@ def _generate_statements(
                         walked: Optional[Obj] = owner
                         while walked is not None and recovered is None:
                             recovered = elem_types.get((walked.name.resolve(code), stmt.target.field_name))
-                            super_type = walked.super.resolve(code).definition if walked.super.value >= 0 else None
-                            walked = super_type if isinstance(super_type, Obj) and super_type is not walked else None
+                            super_type = (
+                                walked.super.resolve(code).definition if walked.super.value >= 0 else None
+                            )
+                            walked = (
+                                super_type
+                                if isinstance(super_type, Obj) and super_type is not walked
+                                else None
+                            )
                         # An inherited field is typed by a class that may not have been rendered yet.
                         inherited = recovered is None and not any(
                             f.name.resolve(code) == stmt.target.field_name for f in owner.fields
@@ -2575,7 +2596,9 @@ def _generate_statements(
                     stmt.target.array_elem_type is not None
                     or getattr(ir_function, "_local_types", {}).get(stmt.target.name, "Array<Dynamic>")
                     not in ("Array<Dynamic>", "Dynamic")
-                    and getattr(ir_function, "_local_types", {}).get(stmt.target.name, "").startswith("Array<")
+                    and getattr(ir_function, "_local_types", {})
+                    .get(stmt.target.name, "")
+                    .startswith("Array<")
                 ):
                     value_str = _erased_array_into_typed(value_str, stmt.expr, code)
                 copied = stmt.expr
@@ -2586,16 +2609,19 @@ def _generate_statements(
                     # basic value (the same dynamic value, read as either): Haxe has no conversion.
                     declared = getattr(ir_function, "_local_types", {})
                     to_type, from_type = declared.get(stmt.target.name, ""), declared.get(copied.name, "")
-                    if (to_type.startswith("Array<")) != (from_type.startswith("Array<")) and (
-                        to_type.startswith("Array<") or from_type.startswith("Null<")
-                    ) and to_type not in ("Dynamic", "") and from_type not in ("Dynamic", ""):
+                    if (
+                        (to_type.startswith("Array<")) != (from_type.startswith("Array<"))
+                        and (to_type.startswith("Array<") or from_type.startswith("Null<"))
+                        and to_type not in ("Dynamic", "")
+                        and from_type not in ("Dynamic", "")
+                    ):
                         value_str = f"cast {value_str}"
             if (
                 isinstance(stmt.target, IRLocal)
-                and isinstance(copied, IRBoundClosure)
+                and isinstance(copied, (IRField, IRLocal, IRBoundClosure))
+                and copied.get_type().kind.value == Type.Kind.FUN.value
                 and "Array<Dynamic>" in getattr(ir_function, "_local_types", {}).get(stmt.target.name, "")
-                and not strip(value_str).startswith(("cast ", "(cast ", "("))
-                and "->" not in value_str
+                and re.fullmatch(r"[\w.]+", strip(value_str))
             ):
                 # A method whose array parameters have an element type of their own, held as the erased
                 # function type the bytecode records.
@@ -2731,9 +2757,9 @@ def _generate_statements(
                 rhs_str = _expression_to_haxe(stmt.expr.right, code, ir_function)
                 output_lines.append(f"{indent}{access}{target_str} {_compound_ops[stmt.expr.op]} {rhs_str};")
             elif (
-            isinstance(stmt.target, IRLocal)
-            or (isinstance(stmt.target, IRField) and strip(target_str).startswith("this."))
-        ) and strip(value_str) == strip(target_str):
+                isinstance(stmt.target, IRLocal)
+                or (isinstance(stmt.target, IRField) and strip(target_str).startswith("this."))
+            ) and strip(value_str) == strip(target_str):
                 pass  # the conversion that made it a different value is not in the source; `x = x` is an error
             else:
                 output_lines.append(f"{indent}{access}{target_str} = {value_str};")
@@ -2975,7 +3001,9 @@ def _generate_statements(
                 isinstance(source, IRLocal) and source.name in getattr(ir_function, "_dynamic_names", ())
             ):
                 # A field read off a Dynamic value (an element of an erased array) is Dynamic too.
-                array_str = f"(cast {array_str} : Array<{disasm._haxe_annotation(code, stmt.elem.get_type())}>)"
+                array_str = (
+                    f"(cast {array_str} : Array<{disasm._haxe_annotation(code, stmt.elem.get_type())}>)"
+                )
             elif not isinstance(source, IRArrayLiteral) and (
                 source.get_type().kind.value == Type.Kind.DYN.value
                 or strip(array_str).startswith(("cast ", "(cast "))
@@ -3171,7 +3199,9 @@ def _generate_statements(
                 ):
                     # The value is not typed as the enum its cases name (a register shared with
                     # another type), so Haxe cannot resolve the constructors they spell.
-                    enum_value_str = f"({enum_value_str} : {destaticify(disasm._enum_name(code, named_enum))})"
+                    enum_value_str = (
+                        f"({enum_value_str} : {destaticify(disasm._enum_name(code, named_enum))})"
+                    )
             output_lines.append(f"{indent}switch ({enum_value_str}) {{")
             if isinstance(stmt.value, IREnumIndex):
                 switch_value_expr = stmt.value.value
@@ -3656,8 +3686,16 @@ def _propagate_nested_array_types(
         changed = False
         for target, source, element in links:
             of_source = held.get(source) or literal_arrays.get(source) or local_types.get(source, "")
-            inner = re.fullmatch(r"Array<(Array<.+>)>", of_source) if element else re.fullmatch(r"(Array<.+>)", of_source)
-            if inner is not None and inner.group(1) != "Array<Dynamic>" and held.get(target) != inner.group(1):
+            inner = (
+                re.fullmatch(r"Array<(Array<.+>)>", of_source)
+                if element
+                else re.fullmatch(r"(Array<.+>)", of_source)
+            )
+            if (
+                inner is not None
+                and inner.group(1) != "Array<Dynamic>"
+                and held.get(target) != inner.group(1)
+            ):
                 held[target] = inner.group(1)
                 changed = True
         if not changed:
@@ -3902,7 +3940,8 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                 is_instance
                 and containing is not None
                 and not arg_haxe_type_name.startswith("hl.Ref")
-                and (chain_default := _chain_default(code, containing.dynamic, func_name_str, local_idx)) is not None
+                and (chain_default := _chain_default(code, containing.dynamic, func_name_str, local_idx))
+                is not None
             ):
                 param_type_decl = f": {arg_haxe_type_name} = {chain_default}"
             elif (inherited := overriding_default_arg_regs(code, func_core).get(local_idx)) is not None:
@@ -4142,7 +4181,11 @@ def _qualified_hint(expr: IRExpression, hint: str, code: Bytecode) -> Optional[s
     elif isinstance(expr, IRCall) and isinstance(expr.target, IRField):
         receiver = expr.target.target
     owner: Optional[str] = None
-    if isinstance(receiver, IRLocal) and receiver.name != "this" and not re.fullmatch(r"var\d+", receiver.name):
+    if (
+        isinstance(receiver, IRLocal)
+        and receiver.name != "this"
+        and not re.fullmatch(r"var\d+", receiver.name)
+    ):
         owner = receiver.name
     elif isinstance(receiver, IRField) and re.fullmatch(r"[a-z]\w*", receiver.field_name):
         owner = receiver.field_name
@@ -4167,7 +4210,11 @@ def _name_temporaries(text: str, ir_func: IRFunction, code: Bytecode) -> str:
         if id(node) in seen:
             continue
         seen.add(id(node))
-        if isinstance(node, IRAssign) and isinstance(node.target, IRLocal) and re.fullmatch(r"var\d+", node.target.name):
+        if (
+            isinstance(node, IRAssign)
+            and isinstance(node.target, IRLocal)
+            and re.fullmatch(r"var\d+", node.target.name)
+        ):
             written.setdefault(node.target.name, []).append(node.expr)
         pending.extend(node.get_children())
     if not written:
@@ -4400,7 +4447,9 @@ def _rewrite_constructor_call(
                     super_name = destaticify(super_type.definition.name.resolve(code))
                     if ctor_class_name == super_name:
                         rest_args = ", ".join(
-                            _cast_erased_array(a, _expression_to_haxe(a, code, ir_function), ir_function, code)
+                            _cast_erased_array(
+                                a, _expression_to_haxe(a, code, ir_function), ir_function, code
+                            )
                             for a in call.args[1:]
                         )
                         return f"super({rest_args})"
