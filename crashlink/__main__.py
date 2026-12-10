@@ -505,6 +505,63 @@ def info_main(argv: List[str]) -> None:
     print(f"Globals: {len(code.global_types)}")
 
 
+def _lookup_function(code: Bytecode, token: str, out: Any = None) -> Optional[Function | Native]:
+    """
+    Resolve a function by findex (``42`` / ``f@42``) or by name (exact, else unique substring).
+    On failure prints a reason with close matches to ``out`` (default stderr) and returns None.
+    """
+    out = out or sys.stderr
+    t = token.strip()
+    num = t[2:] if t.lower().startswith("f@") else t
+    if num.lstrip("-").isdigit():
+        findex = int(num)
+        for func in code.functions:
+            if func.findex.value == findex:
+                return func
+        for native in code.natives:
+            if native.findex.value == findex:
+                return native
+        print(
+            f"Function f@{findex} not found (valid findexes: 0-{len(code.functions) + len(code.natives) - 1}).",
+            file=out,
+        )
+        return None
+    si = code.search_index()
+    hits = si.search(t)
+    exact = [h for h in hits if code.full_func_name(h) == t]
+    if len(exact) == 1:
+        return exact[0]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        import difflib
+
+        names = {code.full_func_name(f): f for f in (*code.functions, *code.natives)}
+        tails: Dict[str, str] = {}
+        for n in names:
+            tails.setdefault(n.rsplit(".", 1)[-1], n)
+        close = [
+            tails[m] for m in difflib.get_close_matches(t.rsplit(".", 1)[-1], list(tails), n=5, cutoff=0.6)
+        ]
+        print(f"No function named {t!r}.", file=out)
+        if close:
+            print("Did you mean:", file=out)
+            for n in close:
+                print(f"  {disasm.func_header(code, names[n])}", file=out)
+        else:
+            print(
+                "Search by substring with the REPL's 'findfunc', or 'crashlink funcs FILE | grep -i NAME'.",
+                file=out,
+            )
+        return None
+    print(f"{t!r} is ambiguous, {len(hits)} matches; pass a findex:", file=out)
+    for h in hits[:10]:
+        print(f"  {disasm.func_header(code, h)}", file=out)
+    if len(hits) > 10:
+        print(f"  ... and {len(hits) - 10} more", file=out)
+    return None
+
+
 def disasm_main(argv: List[str]) -> None:
     parser = argparse.ArgumentParser(
         description="Disassemble a function from a bytecode file.",
@@ -522,20 +579,14 @@ def disasm_main(argv: List[str]) -> None:
         ),
     )
     parser.add_argument("file", help="Input .hl / .dat file")
-    parser.add_argument("findex", type=int, help="Function index to disassemble")
+    parser.add_argument("findex", help="Function index (42 or f@42) or name to disassemble")
     parser.add_argument("-N", "--no-constants", action="store_true", help="Skip constant resolution")
     args = parser.parse_args(argv)
     code = _load_code_from_cli_path(args.file, args.no_constants)
-    for func in code.functions:
-        if func.findex.value == args.findex:
-            print(disasm.func(code, func))
-            return
-    for native in code.natives:
-        if native.findex.value == args.findex:
-            print(disasm.native_header(code, native))
-            return
-    print(f"Function f@{args.findex} not found.", file=sys.stderr)
-    sys.exit(1)
+    target = _lookup_function(code, args.findex)
+    if target is None:
+        sys.exit(1)
+    print(disasm.func(code, target) if isinstance(target, Function) else disasm.native_header(code, target))
 
 
 def nasm_main(argv: List[str]) -> None:
@@ -557,7 +608,7 @@ def nasm_main(argv: List[str]) -> None:
         ),
     )
     parser.add_argument("file", help="HL/C-compiled binary (ELF or PE)")
-    parser.add_argument("findex", type=int, help="Function index to disassemble")
+    parser.add_argument("findex", help="Function index (42 or f@42) or name to disassemble")
     parser.add_argument(
         "-l", "--limit", type=int, default=None, help="Maximum number of instructions to print"
     )
@@ -917,6 +968,9 @@ def decompile_main(argv: List[str]) -> None:
                 "  crashlink decompile game.hl 42",
                 "      Decompile the function with findex 42 to pseudo-Haxe.",
                 "",
+                "  crashlink decompile game.hl Main.update",
+                "      Same, by name (exact or unique substring; ambiguous names list candidates).",
+                "",
                 "  crashlink decompile game.hl 17 --class",
                 "      Decompile the class at tIndex 17 (all of its methods).",
                 "",
@@ -929,7 +983,7 @@ def decompile_main(argv: List[str]) -> None:
         ),
     )
     parser.add_argument("file", help="Input .hl / .dat file")
-    parser.add_argument("index", type=int, help="findex for a function, or tIndex with --class")
+    parser.add_argument("index", help="findex (42 or f@42) or name for a function, or tIndex with --class")
     parser.add_argument(
         "--class",
         dest="is_class",
@@ -953,12 +1007,18 @@ def decompile_main(argv: List[str]) -> None:
         from .decomp import IRClass
 
         try:
-            typ = code.types[args.index]
+            tidx = int(args.index.lower().removeprefix("t@"))
+            typ = code.types[tidx]
+        except ValueError:
+            print(f"--class needs a numeric tIndex, got {args.index!r}.", file=sys.stderr)
+            sys.exit(1)
         except IndexError:
-            print(f"Type t@{args.index} not found.", file=sys.stderr)
+            print(
+                f"Type t@{args.index} not found (valid tIndexes: 0-{len(code.types) - 1}).", file=sys.stderr
+            )
             sys.exit(1)
         if not isinstance(typ.definition, Obj):
-            print(f"Type t@{args.index} is not a class.", file=sys.stderr)
+            print(f"Type t@{tidx} is not a class.", file=sys.stderr)
             sys.exit(1)
         ir_class = IRClass(code, typ.definition)
         print(ir_class.pseudo(max_classes=None if args.with_deps else 1))
@@ -966,13 +1026,16 @@ def decompile_main(argv: List[str]) -> None:
         from .decomp import IRFunction
         from .pseudo import pseudo as _pseudo
 
-        for func in code.functions:
-            if func.findex.value == args.index:
-                ir = IRFunction(code, func)
-                print(_pseudo(ir))
-                return
-        print(f"Function f@{args.index} not found.", file=sys.stderr)
-        sys.exit(1)
+        target = _lookup_function(code, args.index)
+        if target is None:
+            sys.exit(1)
+        if not isinstance(target, Function):
+            print(
+                f"{code.full_func_name(target)} is a native; nothing to decompile (try 'disasm').",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(_pseudo(IRFunction(code, target)))
 
 
 def hlc_main(argv: List[str]) -> None:
@@ -1470,27 +1533,20 @@ class Commands(BaseCommands):
 
     @alias("f")
     def fn(self, args: List[str]) -> None:
-        """Disassembles a function to pseudocode by findex. `fn <idx>`"""
+        """Disassembles a function to pseudocode by findex or name. `fn <idx>`"""
         if self.code.inspection_only:
             self.lift(args)
             return
         if len(args) == 0:
-            print("Usage: fn <index>")
+            print("Usage: fn <findex | name>")
             return
-        try:
-            index = int(args[0])
-        except ValueError:
-            print("Invalid index.")
-            return
-        for func in self.code.functions:
-            if func.findex.value == index:
-                print(disasm.func(self.code, func))
-                return
-        for native in self.code.natives:
-            if native.findex.value == index:
-                print(disasm.native_header(self.code, native))
-                return
-        print("Function not found.")
+        target = _lookup_function(self.code, " ".join(args), sys.stdout)
+        if target is not None:
+            print(
+                disasm.func(self.code, target)
+                if isinstance(target, Function)
+                else disasm.native_header(self.code, target)
+            )
 
     @alias("hash", "equiv")
     def sig(self, args: List[str]) -> None:
@@ -1597,24 +1653,21 @@ class Commands(BaseCommands):
 
     @alias("decompile", "dec", "pseudo", "d")
     def decomp(self, args: List[str]) -> None:
-        """Prints the pseudocode decompilation of a function. `decomp <idx>`"""
+        """Prints the pseudocode decompilation of a function by findex or name. `decomp <idx>`"""
         if self.code.inspection_only:
             self.lift(args)
             return
         if len(args) == 0:
-            print("Usage: decomp <index>")
-        try:
-            index = int(args[0])
-        except ValueError:
-            print("Invalid index.")
+            print("Usage: decomp <findex | name>")
             return
-        for func in self.code.functions:
-            if func.findex.value == index:
-                ir = decomp.IRFunction(self.code, func)
-                print("\n")
-                _emit_haxe(pseudo(ir))
-                return
-        print("Function not found.")
+        target = _lookup_function(self.code, " ".join(args), sys.stdout)
+        if target is None:
+            return
+        if not isinstance(target, Function):
+            print("That is a native; nothing to decompile (try 'fn').")
+            return
+        print("\n")
+        _emit_haxe(pseudo(decomp.IRFunction(self.code, target)))
 
     @alias("na")
     def nasm(self, args: List[str]) -> None:
@@ -2945,12 +2998,13 @@ class Commands(BaseCommands):
         if len(args) == 0:
             print("Usage: fnn <name>")
             return
-        name = " ".join(args[0:])
-        for func in self.code.functions:
-            if self.code.full_func_name(func) == name:
-                print(disasm.func_header(self.code, func))
-                return
-        print("Function not found.")
+        target = _lookup_function(self.code, " ".join(args), sys.stdout)
+        if target is not None:
+            print(
+                disasm.func_header(self.code, target)
+                if isinstance(target, Function)
+                else disasm.native_header(self.code, target)
+            )
 
     def apidocs(self, args: List[str]) -> None:
         """Generate API documentation for all classes in the bytecode based on what can be inferred. Outputs to the given path. `apidocs <path>`"""
