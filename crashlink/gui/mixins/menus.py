@@ -43,6 +43,7 @@ _IN_VIEW_KEYS = [
     ("Tab", "Cycle split / disassembly / decompiled view"),
     ("Middle-click", "Close a tab, or a dock by its title bar or tab"),
     ("Up / Down", "REPL command history (when the REPL input is focused)"),
+    ("Enter / Down (function search)", "Open the top result / move into the result list"),
     ("Click (CFG)", "Jump to the clicked block"),
     ("0 / 1 (CFG)", "Fit the whole graph / zoom to 100%"),
     ("Enter / X (tables)", "Cross-references for the selected string or global"),
@@ -154,6 +155,10 @@ class MenusMixin(_Base):
         find_action.setShortcut(QKeySequence("Ctrl+F"))
         find_action.triggered.connect(self._open_find)
         sm.addAction(find_action)
+        sm.addAction("Find Next", QKeySequence("F3"), lambda: self._find_bar.find_next())
+        sm.addAction("Find Previous", QKeySequence("Shift+F3"), lambda: self._find_bar.find_prev())
+        sm.addSeparator()
+        sm.addAction("Search Functions...", QKeySequence("Ctrl+Shift+F"), self._focus_function_search)
         sm.addSeparator()
 
         wm = self.menu("Window")
@@ -180,6 +185,12 @@ class MenusMixin(_Base):
         action.triggered.connect(slot)
         self._central_stack.addAction(action)
         return action
+
+    def _focus_function_search(self) -> None:
+        """Reveal the navigator and put the caret in its search box."""
+        self._nav_dock.show()
+        self._nav_dock.raise_()
+        self._func_list.focus_search()
 
     def _toggle_cfg_dock(self) -> None:
         self._cfg_dock.setVisible(not self._cfg_dock.isVisible())

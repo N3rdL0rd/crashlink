@@ -66,7 +66,7 @@ class FileIoMixin(_Base):
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Open HashLink bytecode or HL/C-compiled binary",
-            "",
+            os.path.dirname(self._recent_files[0]) if self._recent_files else "",
             "HashLink files (*.hl *.dat);;Executables (*.exe *.elf);;All files (*)",
         )
         if path and self._confirm_discard_changes():
@@ -275,7 +275,10 @@ class FileIoMixin(_Base):
             self._log_panel.warn("Open a bytecode file first.")
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load analysis database", "", "crashlink database (*.cldb)"
+            self,
+            "Load analysis database",
+            os.path.dirname(self._source_path),
+            "crashlink database (*.cldb)",
         )
         if path and self._confirm_discard_changes():
             self._load_database_from(path)

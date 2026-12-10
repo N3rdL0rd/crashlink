@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, cast
 
 import crashlink.disasm as disasm
-from PySide6.QtCore import QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QEvent, QObject, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QKeyEvent, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -181,6 +181,39 @@ class FunctionList(QWidget):
         self._collapse_btn.clicked.connect(self._collapse_all)
         self._btn_by_class.clicked.connect(lambda: self._set_mode(_PAGE_CLASS))
         self._btn_by_file.clicked.connect(lambda: self._set_mode(_PAGE_FILE))
+        self._search.returnPressed.connect(self._open_first_result)
+        self._search.installEventFilter(self)
+
+    def focus_search(self) -> None:
+        """Put the caret in the search box with its text selected, ready to type over."""
+        self._search.setFocus()
+        self._search.selectAll()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self._search and event.type() == QEvent.Type.KeyPress:
+            key = cast(QKeyEvent, event).key()
+            if key == Qt.Key.Key_Down and self._stack.currentIndex() == _PAGE_LIST and self._list.count():
+                self._search_timer.stop()
+                self._do_search()
+                self._list.setFocus()
+                if self._list.currentRow() < 0:
+                    self._list.setCurrentRow(0)
+                return True
+            if key == Qt.Key.Key_Escape and self._search.text():
+                self._search.clear()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _open_first_result(self) -> None:
+        """Enter in the search box opens the top hit."""
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+            self._do_search()
+        for row in range(self._list.count()):
+            findex = self._list.item(row).data(Qt.ItemDataRole.UserRole)
+            if findex is not None:
+                self.function_selected.emit(findex)
+                return
 
     # ── Public API ────────────────────────────────────────────
 
@@ -408,10 +441,11 @@ class FunctionList(QWidget):
         self._list.setUpdatesEnabled(False)
         self._list.clear()
         count = 0
+        fq = q[2:] if q.startswith("f@") else q  # `f@123` / `123` also finds by findex
         for findex, name, name_lower, is_std in self._data.entries:
             if is_std and not self._show_std:
                 continue
-            if q in name_lower:
+            if q in name_lower or (fq.isdigit() and fq == str(findex)):
                 item = QListWidgetItem(name)
                 item.setData(Qt.ItemDataRole.UserRole, findex)
                 item.setToolTip(f"f@{findex}  {name}")

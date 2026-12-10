@@ -67,5 +67,8 @@ def main() -> None:
         path = sys.argv[1]
         if os.path.isfile(path):
             win._load_file(path)
+        else:
+            win._log_panel.error(f"Can't open {path}: no such file")
+            win.statusBar().showMessage(f"Can't open {path}: no such file", 8000)
 
     sys.exit(app.exec())
