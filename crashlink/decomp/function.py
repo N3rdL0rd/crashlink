@@ -3035,11 +3035,9 @@ class IRFunction:
             # loop's own exit node, which post-dominates the header and
             # therefore represents leaving the loop normally.
             if (
-                not target.branches
-                and target.ops
-                and target.ops[-1].op == "Ret"
-                and target != loop_ctx.exit_node
+                target != loop_ctx.exit_node
                 and loop_ctx.header not in self.cfg.post_dominators.get(target, set())
+                and self._only_returns(target, loop_ctx.nodes)
             ):
                 return None
             # Branches that leave the loop may contain side effects before the
@@ -3064,6 +3062,26 @@ class IRFunction:
             branch_block.statements.append(IRBreak(self.code))
             return branch_block
         return None
+
+    @staticmethod
+    def _only_returns(start: CFNode, loop_nodes: Set[CFNode]) -> bool:
+        """Whether every path from `start` ends in a return or throw without re-entering `loop_nodes`:
+        a branch out of a loop that is only a return, however many blocks it takes."""
+        pending = [start]
+        seen: Set[CFNode] = set()
+        while pending:
+            node = pending.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            if node in loop_nodes:
+                return False
+            if not node.branches:
+                if not (node.ops and node.ops[-1].op in ("Ret", "Throw", "Rethrow")):
+                    return False
+                continue
+            pending.extend(target for target, _ in node.branches)
+        return True
 
     def _lift_block(
         self,
@@ -3127,7 +3145,17 @@ class IRFunction:
         cfg = self.cfg
         if node is None or (node == stop_at and not is_loop_entry) or node in visited:
             return IRBlock(self.code)
-        if loop_ctx and node not in loop_ctx.nodes and node.branches:
+        if (
+            loop_ctx
+            and node not in loop_ctx.nodes
+            and node.branches
+            # A region that only returns is code of the loop, not what follows it.
+            and not (
+                node != loop_ctx.exit_node
+                and loop_ctx.header not in cfg.post_dominators.get(node, set())
+                and self._only_returns(node, loop_ctx.nodes)
+            )
+        ):
             block = IRBlock(self.code)
             block.statements.append(IRBreak(self.code))
             return block
@@ -3530,7 +3558,15 @@ class IRFunction:
                         # only is because code follows, and may be restructured away.
                         block.statements.append(IRContinue(self.code, synthetic=not self._trap_depth))
                     return block
-                if loop_ctx and successor_node not in loop_ctx.nodes:
+                if (
+                    loop_ctx
+                    and successor_node not in loop_ctx.nodes
+                    and not (
+                        successor_node != loop_ctx.exit_node
+                        and loop_ctx.header not in cfg.post_dominators.get(successor_node, set())
+                        and self._only_returns(successor_node, loop_ctx.nodes)
+                    )
+                ):
                     block.statements.append(IRBreak(self.code))
                 else:
                     next_block_ir = self._lift_block(successor_node, visited, stop_at, loop_ctx=loop_ctx)
