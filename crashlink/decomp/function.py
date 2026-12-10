@@ -301,6 +301,8 @@ def _source_local_name(code: Bytecode, name: str) -> str:
                 if "." in full:
                     roots.add(full.lstrip("$").split(".", 1)[0])
         setattr(code, "_package_roots", roots)
+    if name == "_":
+        return "_arg"  # `_` is the placeholder of `bind`, never a variable it could pass
     return f"{name}_" if name in roots else name
 
 
