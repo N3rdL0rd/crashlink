@@ -274,9 +274,42 @@ def outside_literals(text: str, fix: Callable[[str], str]) -> str:
     last = 0
     for literal in _STRING_LITERAL.finditer(text):
         out.append(fix(text[last : literal.start()]))
-        out.append(literal.group(0))
+        out.append(_fix_interpolations(literal.group(0), fix))
         last = literal.end()
     out.append(fix(text[last:]))
+    return "".join(out)
+
+
+def _fix_interpolations(literal: str, fix: Callable[[str], str]) -> str:
+    """Apply `fix` to the `${code}` inside a single-quoted literal: that is code, not text."""
+    if not literal.startswith("'") or "${" not in literal:
+        return literal
+    out = []
+    i = 0
+    while i < len(literal):
+        start = literal.find("${", i)
+        if start < 0:
+            break
+        depth, j, quote = 1, start + 2, ""
+        while j < len(literal) and depth:
+            ch = literal[j]
+            if quote:
+                if ch == "\\":
+                    j += 1
+                elif ch == quote:
+                    quote = ""
+            elif ch in "\"'":
+                quote = ch
+            else:
+                depth += {"{": 1, "}": -1}.get(ch, 0)
+            j += 1
+        if depth:
+            break  # the literal was cut short by a quote inside the code: leave it be
+        out.append(literal[i : start + 2])
+        out.append(outside_literals(literal[start + 2 : j - 1], fix))
+        out.append("}")
+        i = j
+    out.append(literal[i:])
     return "".join(out)
 
 

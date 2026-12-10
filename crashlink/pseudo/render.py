@@ -369,7 +369,14 @@ def _float_beside_ternary(
     if left_expr is None or right_expr is None:
         return left, right
     floats = (Type.Kind.F64.value, Type.Kind.F32.value)
-    left_kind, right_kind = left_expr.get_type().kind.value, right_expr.get_type().kind.value
+
+    def kind(expr: IRExpression) -> int:
+        # An Int widened to Float by the compiler is written as the Int itself.
+        if isinstance(expr, IRCast) and expr.get_type().kind.value in floats:
+            return expr.expr.get_type().kind.value
+        return expr.get_type().kind.value
+
+    left_kind, right_kind = kind(left_expr), kind(right_expr)
     if left_kind == Type.Kind.I32.value and right_kind in floats and " ? " in right:
         return f"({left} : Float)", right
     if right_kind == Type.Kind.I32.value and left_kind in floats and " ? " in left:
@@ -3904,7 +3911,12 @@ def _render_string_concat(expr: IRCall, code: Bytecode, ir_function: Optional[IR
     # an empty-string concat the original chain never had.
     starts_with_literal = parts[0][0] == "lit"
     # A string literal with an escape inside `${...}` is not lexed the way it is outside one.
-    braced_escape = any("\\" in strip(payload[1]) for kind, payload in parts if kind == "val")
+    # (Nor is a brace inside a string of the code there.)
+    braced_escape = any(
+        "\\" in strip(payload[1]) or re.search(r"[\"'][^\"']*[{}]", strip(payload[1]))
+        for kind, payload in parts
+        if kind == "val"
+    )
     if interp_count >= 2 and starts_with_literal and not braced_escape:
         return _render_interpolated(parts)
 
