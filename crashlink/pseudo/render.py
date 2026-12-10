@@ -618,6 +618,7 @@ _ENUM_ABSTRACT_PARAMS: Dict[str, Tuple[int, ...]] = {
     "hl.Format.decodeJPG": (6,),
     "hl.Format.decodePNG": (6,),
     "sys.ssl.Digest.make": (1,),
+    "hl.UI.dialog": (2,),
 }
 
 
@@ -701,6 +702,18 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             )
         ):
             rendered[1 - skip] = f"cast {rendered[1 - skip]}"
+    if (
+        isinstance(expr.target, IRConst)
+        and isinstance(expr.target.value, Function)
+        and code.full_func_name(expr.target.value) == "hl.types.ArrayObj.push"
+        and len(expr.args) == 2
+        and skip <= 1
+        and isinstance(_strip_casts(expr.args[0]), IRField)
+        and isinstance(_strip_casts(expr.args[1]), IRObjectLiteral)
+        and not strip(rendered[1 - skip]).startswith("cast ")
+    ):
+        # A literal pushed into an array field whose structure has more fields than the literal gives.
+        rendered[1 - skip] = f"cast {rendered[1 - skip]}"
     if (
         isinstance(expr.target, IRConst)
         and isinstance(expr.target.value, Function)
