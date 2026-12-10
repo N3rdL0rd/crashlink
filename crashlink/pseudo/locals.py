@@ -1417,6 +1417,9 @@ def _map_values_stored(
             if isinstance(read, (IRField, IRArrayAccess)):
                 # A map read out of a field is typed by that field, not by what is stored into it here.
                 read_from.add(stmt.target.name)
+            elif isinstance(read, IRLocal) and read.name != stmt.target.name:
+                # A plain copy of a map is the same map: the two share what is stored through either.
+                copies.append((stmt.target.name, read.name))
         if (
             isinstance(stmt, IRAssign)
             and isinstance(stmt.target, IRLocal)
