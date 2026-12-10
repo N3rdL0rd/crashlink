@@ -1390,6 +1390,14 @@ class IRFunction:
                     self.locals[r].name = f"{name}{suffix}"
                     suffix += 1
 
+        if not has_this and not has_dynamic_receiver:
+            # A `dynamic` method's default body is a static of its own class (no `$`) whose first
+            # parameter is the receiver, named or not.
+            signature = self.func.type.resolve(self.code).definition
+            owner = self.code.full_func_name(self.func).rsplit(".", 1)[0]
+            if isinstance(signature, Fun) and signature.args and "$" not in owner and not owner.endswith("_Impl_"):
+                first = signature.args[0].resolve(self.code).definition
+                has_dynamic_receiver = isinstance(first, Obj) and first.name.resolve(self.code) == owner
         if self.locals and self.locals[0].name == "var0" and (has_this or has_dynamic_receiver):
             self.locals[0].name = "this"
         dbg_print("Named locals:", self.locals)
