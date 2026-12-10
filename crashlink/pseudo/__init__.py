@@ -138,6 +138,7 @@ from .hierarchy import (
     _own_type_variables as _own_type_variables,
     _erased_parameters as _erased_parameters,
     _overrides_super as _overrides_super,
+    _in_override_chain as _in_override_chain,
 )
 from .strings import (
     _indent_str as _indent_str,
@@ -184,6 +185,7 @@ from .locals import (
     _assigned_before_in_block as _assigned_before_in_block,
     _find_assignment_recursive as _find_assignment_recursive,
     _collect_locals as _collect_locals,
+    _separate_unrelated_same_names as _separate_unrelated_same_names,
     _map_values_stored as _map_values_stored,
     _tag_map_allocations as _tag_map_allocations,
 )

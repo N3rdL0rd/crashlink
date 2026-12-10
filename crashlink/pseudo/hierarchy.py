@@ -220,6 +220,29 @@ def _ancestor_declares(code: Bytecode, obj: Optional[Obj], method_name: str) -> 
     return any(method_name in _declared_methods(code, parent) for parent in _ancestors(code, obj))
 
 
+def _in_override_chain(code: Bytecode, dynamic: Optional[Obj], method_name: str) -> bool:
+    """True if `method_name` of `dynamic` overrides a super class's method or is overridden below it.
+    Haxe matches the parameter types of such methods exactly, so a type only one of them recovered
+    (an array element type read from its body) cannot be declared."""
+    if dynamic is None:
+        return False
+    if _ancestor_declares(code, dynamic, method_name):
+        return True
+    cached: Optional[Set[Tuple[int, str]]] = getattr(code, "_overridden_methods", None)
+    if cached is None:
+        cached = set()
+        for typ in code.types:
+            definition = typ.definition
+            if not isinstance(definition, Obj) or definition.is_static:
+                continue
+            for name in _declared_methods(code, definition):
+                for parent in _ancestors(code, definition):
+                    if name in _declared_methods(code, parent):
+                        cached.add((id(parent), name))
+        setattr(code, "_overridden_methods", cached)
+    return (id(dynamic), method_name) in cached
+
+
 def _declared_methods(code: Bytecode, obj: Obj) -> Set[str]:
     names = {proto.name.resolve(code) for proto in obj.protos}
     if not obj.is_static:

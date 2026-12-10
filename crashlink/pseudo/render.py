@@ -184,6 +184,7 @@ from .hierarchy import (
     _type_variable_name,
     _own_type_variables,
     _erased_parameters,
+    _in_override_chain,
 )
 from .strings import (
     _indent_str,
@@ -215,6 +216,7 @@ from .locals import (
     _find_defining_assignment,
     _memoized_local_reads,
     _collect_locals,
+    _separate_unrelated_same_names,
     _map_values_stored,
     _tag_map_allocations,
 )
@@ -359,6 +361,30 @@ def _null_test(
     return f"{_null_operand(expr, code, ir_function)} {op} null"
 
 
+def _has_top_level_logic(text: str) -> bool:
+    """Whether `text` joins operands with `&&` or `||` outside any brackets or string."""
+    depth = 0
+    quote = ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 1
+            elif ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and text[i : i + 2] in ("&&", "||"):
+            return True
+        i += 1
+    return False
+
+
 def _paren_comparison_operand(
     expr: Optional[IRExpression], code: Bytecode, ir_function: Optional[IRFunction]
 ) -> str:
@@ -367,6 +393,9 @@ def _paren_comparison_operand(
     parses as `((a<b)==c)<d`, not `(a<b)==(c<d)`."""
     rendered = _expression_to_haxe(expr, code, ir_function)
     if _is_lambda_text(rendered) or re.match(r"\s*cast\s", strip(rendered)):
+        return f"({rendered})"
+    if _has_top_level_logic(rendered):
+        # `a == b || c` would compare `a == b`, not `a == (b || c)`.
         return f"({rendered})"
     if isinstance(expr, IRBoolExpr) and expr.op in (
         IRBoolExpr.CompareType.LT,
@@ -431,6 +460,34 @@ def _calls_into_another_class(expr: IRCall, code: Bytecode, ir_function: Optiona
     else:
         return False
     return owner != here
+
+
+def _reads_through_dynamic(expr: IRField, ir_function: Optional[IRFunction]) -> bool:
+    """Whether the field read `expr` is made off a Dynamic local: the compiler types the result Dynamic."""
+    if ir_function is None:
+        return False
+    root: IRExpression = expr
+    while isinstance(root, IRField):
+        root = root.target
+    while isinstance(root, IRCast):
+        root = root.expr
+    if not isinstance(root, IRLocal):
+        return False
+    return root.name in getattr(ir_function, "_dynamic_names", ()) or root.name in getattr(
+        ir_function, "_declared_dynamic", ()
+    )
+
+
+def _writes_to(name: str, root: IRStatement) -> List[IRAssign]:
+    """Every assignment to the local `name` below `root`."""
+    found: List[IRAssign] = []
+    pending: List[IRStatement] = [root]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, IRAssign) and isinstance(node.target, IRLocal) and node.target.name == name:
+            found.append(node)
+        pending.extend(node.get_children())
+    return found
 
 
 def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], skip: int = 0) -> List[str]:
@@ -529,12 +586,23 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             continue
         rendered[i] = _spell_dynamic_cast(arg, rendered[i], code)
     for i, arg in enumerate(call_args):
+        if (
+            isinstance(arg, IRLocal)
+            and arg.array_elem_type is not None
+            and arg.name in getattr(ir_function, "_erased_params", ())
+            and not strip(rendered[i]).startswith("cast ")
+        ):
+            rendered[i] = f"cast {rendered[i]}"
         if not isinstance(arg.get_type().definition, Ref):
             continue
         # A reference made for this call only stands for the value it holds.
         made = arg
         if isinstance(arg, IRLocal) and ir_function is not None:
             defining = _find_defining_assignment(arg.name, ir_function.block)
+            if defining is None:
+                # Made inside a loop or branch: the only write to it in the function.
+                writes = _writes_to(arg.name, ir_function.block)
+                defining = writes[0] if len(writes) == 1 else None
             if isinstance(defining, IRAssign) and isinstance(defining.expr, IRRefNew):
                 made = defining.expr
         guarded = (
@@ -2501,7 +2569,10 @@ def _generate_statements(
                 and isinstance(source.array, IRField)
                 and disasm._haxe_annotation(code, source.array.get_type()) == "Array<Dynamic>"
             )
-            if not isinstance(source, IRArrayLiteral) and (
+            if isinstance(source, IRField) and _reads_through_dynamic(source, ir_function):
+                # A field read off a Dynamic value (an element of an erased array) is Dynamic too.
+                array_str = f"(cast {array_str} : Array<{disasm._haxe_annotation(code, stmt.elem.get_type())}>)"
+            elif not isinstance(source, IRArrayLiteral) and (
                 source.get_type().kind.value == Type.Kind.DYN.value
                 or strip(array_str).startswith(("cast ", "(cast "))
                 or from_erased_field
@@ -2509,13 +2580,25 @@ def _generate_statements(
                 # An array out of an erased container (a `Map<Int, Array<T>>` value) or handed over by
                 # `ArrayBase.alloc*`: Haxe won't iterate Dynamic, but a Dynamic value checks as any type.
                 elem_type = disasm._haxe_annotation(code, stmt.elem.get_type())
-                array_str = f"(cast {array_str} : Array<{elem_type}>)" if from_erased_field else f"({array_str} : Array<{elem_type}>)"
+                # (A `Null<Dynamic>` map value does not unify with the array type; a cast does.)
+                already_cast = strip(array_str).startswith(("cast ", "(cast "))
+                array_str = (
+                    f"({array_str} : Array<{elem_type}>)"
+                    if already_cast
+                    else f"(cast {array_str} : Array<{elem_type}>)"
+                )
             if isinstance(source, IRArrayLiteral) and not stmt.rerolled:
                 # Haxe unrolls `for (x in [1, 2, 3])` itself; a loop that survived in the
                 # bytecode iterated a temp (an inlined `[1, 2, 3].map(f)`), so bind one.
                 output_lines.append(f"{indent}var {elem_str}_src = {array_str};")
                 array_str = f"{elem_str}_src"
             output_lines.append(f"{indent}for ({elem_str} in {array_str}) {{")
+            if disasm._haxe_annotation(code, stmt.elem.get_type()) == "Dynamic" and ir_function is not None:
+                dynamic_names = getattr(ir_function, "_dynamic_names", None)
+                if dynamic_names is None:
+                    dynamic_names = set()
+                    setattr(ir_function, "_dynamic_names", dynamic_names)
+                dynamic_names.add(elem_str)
             body_subs = render_subs.copy()
             output_lines.extend(
                 _gen(
@@ -3318,9 +3401,22 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                             loc.name = param_name
                 # If the param's IRLocal has a recovered array element type,
                 # render Array<T> instead of the erased Array<Dynamic>.
+                chained = (
+                    is_instance
+                    and containing is not None
+                    and _in_override_chain(code, containing.dynamic, func_name_str)
+                )
+                if chained and arg_haxe_type_name == "Array<Dynamic>":
+                    # Declared as the base declares it; the arrays it is passed on as are cast.
+                    erased_params = getattr(ir_func, "_erased_params", None)
+                    if erased_params is None:
+                        erased_params = set()
+                        setattr(ir_func, "_erased_params", erased_params)
+                    erased_params.add(param_name)
                 if (
                     arg_haxe_type_name == "Array<Dynamic>"
                     and ir_func.locals[local_idx].array_elem_type is not None
+                    and not chained
                 ):
                     elem_type = ir_func.locals[local_idx].array_elem_type
                     assert elem_type is not None  # narrowed by the guard above
@@ -3414,6 +3510,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     # inline at that assignment site (`var x = expr;`); those without must be
     # pre-declared at the top of the function to avoid Haxe block-scoping errors
     # (the variable would otherwise be undefined at the point of first *use*).
+    _separate_unrelated_same_names(ir_func.block)
     local_types = _collect_locals(ir_func.block)
     # A name the function gives several types is declared Dynamic.
     setattr(ir_func, "_declared_dynamic", {name for name, kind in local_types.items() if kind == "Dynamic"})

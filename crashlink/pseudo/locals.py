@@ -57,6 +57,7 @@ from ..decomp import (
 from ..decomp.ir import IREnumPattern
 from .enums import _is_expression_switch, _detect_enum_value_from_cases, _unbound_reads, _pattern_captures
 from .hierarchy import _ancestors
+from .naming import _is_std_private_type
 
 
 def _collect_assigned_names(stmts: List[IRStatement]) -> set[str]:
@@ -1197,6 +1198,69 @@ def _find_assignment_recursive(local_name: str, stmt: IRStatement) -> Optional[I
     return None
 
 
+def _declared_local_type(stmt: IRLocal) -> str:
+    if stmt.native_elem_type is not None:
+        elem_haxe_type = disasm._haxe_annotation(stmt.code, stmt.native_elem_type)
+        return f"hl.NativeArray<{elem_haxe_type}>"
+    if stmt.native_map_class is not None:
+        return stmt.native_map_class
+    if stmt.array_elem_type is not None:
+        elem_haxe_type = disasm._haxe_annotation(stmt.code, stmt.array_elem_type)
+        return f"Array<{elem_haxe_type}>"
+    type_name = disasm._haxe_annotation(stmt.code, stmt.get_type())
+    if stmt.is_unsigned and type_name == "Int":
+        type_name = "UInt"
+    if _is_std_private_type(stmt.get_type(), stmt.code):
+        # A type the std keeps private to another type's module (`List`'s node) cannot be named.
+        return "Dynamic"
+    return type_name
+
+
+def _type_family(type_name: str) -> str:
+    """What kind of thing a declared type is, ignoring how it is refined: `Null<Int>` and `Int` are
+    both numbers, `Array<A>` and `Array<B>` are both arrays."""
+    inner = type_name
+    while inner.startswith("Null<") and inner.endswith(">"):
+        inner = inner[5:-1]
+    if inner in ("Int", "UInt", "Float", "Single"):
+        return "number"
+    return inner.split("<", 1)[0]
+
+
+def _separate_unrelated_same_names(root: IRStatement) -> None:
+    """Give locals that share a name but not a kind of type (a source `v` that is a structure in one
+    loop and an array in the next) names of their own, instead of one `Dynamic` that nothing types."""
+    by_name: Dict[str, Dict[str, List[IRLocal]]] = {}
+    bound: Set[str] = set()
+    seen: Set[int] = set()
+    pending: List[IRStatement] = [root]
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IRTryCatch):
+            # A catch binding is its own declaration, whatever else shares its name.
+            bound.update(b.name for b in [node.catch_local, *(local for local, _ in node.extra_catches)] if b)
+        if isinstance(node, IRLocal):
+            family = _type_family(_declared_local_type(node))
+            if family != "Dynamic":
+                by_name.setdefault(node.name, {}).setdefault(family, []).append(node)
+        pending.extend(node.get_children())
+    taken = set(by_name)
+    for name, families in by_name.items():
+        if len(families) < 2 or name in bound:
+            continue
+        for number, group in enumerate(list(families.values())[1:], 1):
+            fresh = f"{name}{number}"
+            while fresh in taken:
+                number += 1000
+                fresh = f"{name}{number}"
+            taken.add(fresh)
+            for local in {id(member): member for member in group}.values():
+                local.name = fresh
+
+
 def _collect_locals(root: IRStatement) -> Dict[str, str]:
     """
     Collect all local variables referenced in an IR tree, mapping name to a
@@ -1215,20 +1279,6 @@ def _collect_locals(root: IRStatement) -> Dict[str, str]:
                 pattern_locals.add(slot.name)
             elif isinstance(slot, IREnumPattern):
                 collect_pattern(slot)
-
-    def declared_type(stmt: IRLocal) -> str:
-        if stmt.native_elem_type is not None:
-            elem_haxe_type = disasm._haxe_annotation(stmt.code, stmt.native_elem_type)
-            return f"hl.NativeArray<{elem_haxe_type}>"
-        if stmt.native_map_class is not None:
-            return stmt.native_map_class
-        if stmt.array_elem_type is not None:
-            elem_haxe_type = disasm._haxe_annotation(stmt.code, stmt.array_elem_type)
-            return f"Array<{elem_haxe_type}>"
-        type_name = disasm._haxe_annotation(stmt.code, stmt.get_type())
-        if stmt.is_unsigned and type_name == "Int":
-            type_name = "UInt"
-        return type_name
 
     def visit(stmt: IRStatement) -> None:
         if id(stmt) in seen:
@@ -1261,7 +1311,7 @@ def _collect_locals(root: IRStatement) -> Dict[str, str]:
         if isinstance(stmt, IRLocal):
             if stmt.name in pattern_locals or id(stmt) in catch_bindings:
                 return
-            type_name = declared_type(stmt)
+            type_name = _declared_local_type(stmt)
             if stmt.name in locals and locals[stmt.name] != type_name:
                 locals[stmt.name] = "Dynamic"
             else:
@@ -1275,7 +1325,7 @@ def _collect_locals(root: IRStatement) -> Dict[str, str]:
     for name in pattern_locals:
         written = _find_assignment_recursive(name, root)
         if name not in locals and written is not None and isinstance(written.target, IRLocal):
-            locals[name] = declared_type(written.target)
+            locals[name] = _declared_local_type(written.target)
 
     # Upgrade raw hl.Bytes temporaries that feed ArrayBase.alloc* calls to
     # hl.BytesAccess<T>. This lets the decompiled byte-manipulation pattern
