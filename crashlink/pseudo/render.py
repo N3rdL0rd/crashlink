@@ -208,6 +208,7 @@ from .locals import (
     _contains_loop_continue,
     _unused_static_aliases,
     _all_statements,
+    _contains_local_name,
     _local_def,
     _param_def,
     _plan_declarations,
@@ -2366,7 +2367,7 @@ def _generate_statements(
     prev_render_subs = getattr(ir_function, "_render_subs", None)
     ir_function._render_subs = render_subs
 
-    for stmt in statements:
+    for stmt_index, stmt in enumerate(statements):
         if (
             isinstance(stmt, IRAssign)
             and isinstance(stmt.target, IRLocal)
@@ -2930,7 +2931,20 @@ def _generate_statements(
                 # bytecode iterated a temp (an inlined `[1, 2, 3].map(f)`), so bind one.
                 output_lines.append(f"{indent}var {elem_str}_src = {array_str};")
                 array_str = f"{elem_str}_src"
+            kept_elem = ""
+            if any(_contains_local_name(elem_str, later) for later in statements[stmt_index + 1 :]):
+                # The loop variable is read once the loop is over, which Haxe's scope does not allow:
+                # keep the last element in a variable of the enclosing scope.
+                kept_elem = elem_str
+                elem_str = f"{kept_elem}_it"
+                output_lines.append(
+                    f"{indent}var {kept_elem}: "
+                    f"{getattr(ir_function, '_local_types', {}).get(kept_elem) or disasm._haxe_annotation(code, stmt.elem.get_type())};"
+                )
+                declared_vars_in_scope.add(kept_elem)
             output_lines.append(f"{indent}for ({elem_str} in {array_str}) {{")
+            if kept_elem:
+                output_lines.append(f"{indent}    {kept_elem} = {elem_str};")
             if ir_function is not None and (
                 disasm._haxe_annotation(code, stmt.elem.get_type()) == "Dynamic"
                 # What an `Array<Dynamic>` declares its elements to be, whatever the bytecode knows of them.
@@ -2953,6 +2967,8 @@ def _generate_statements(
                     dynamic_names = set()
                     setattr(ir_function, "_dynamic_names", dynamic_names)
                 dynamic_names.add(elem_str)
+                if kept_elem:
+                    dynamic_names.add(kept_elem)
             body_subs = render_subs.copy()
             output_lines.extend(
                 _gen(
