@@ -1884,7 +1884,36 @@ class IRDefaultArgumentRecovery(IROptimizer):
     def optimize(self) -> None:
         self._strip_prologue()
         if hasattr(self.func, "block"):
+            self._drop_reference_copies()
             self._pass_values()
+
+    def _drop_reference_copies(self) -> None:
+        """A parameter register reused to pass the value on by reference leaves `param = ref` copies
+        where flows join; the parameter is a plain value now, and the reference is dead."""
+        regs = set(default_arg_regs(self.func.code, self.func.func))
+        if not regs:
+            return
+        pending: List[IRBlock] = [self.func.block]
+        seen: Set[int] = set()
+        while pending:
+            block = pending.pop()
+            if id(block) in seen:
+                continue
+            seen.add(id(block))
+            block.statements = [
+                stmt
+                for stmt in block.statements
+                if not (
+                    isinstance(stmt, IRAssign)
+                    and isinstance(stmt.target, IRLocal)
+                    and stmt.target.reg_idx in regs
+                    and isinstance(stmt.expr, IRLocal)
+                    and stmt.expr is not stmt.target
+                    and isinstance(stmt.expr.get_type().definition, Ref)
+                )
+            ]
+            for stmt in block.statements:
+                pending.extend(child for child in stmt.get_children() if isinstance(child, IRBlock))
 
     def _strip_prologue(self) -> None:
         regs = set(default_arg_regs(self.func.code, self.func.func))
