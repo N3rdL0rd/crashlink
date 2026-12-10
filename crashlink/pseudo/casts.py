@@ -245,13 +245,17 @@ def _erased_array_into_typed(value_str: str, value: IRExpression, code: Bytecode
     if erased_cast is not None:
         # `(cast x : Array<Dynamic>)` ascribes the erased type; the declaration's own type is the target.
         return f"cast {erased_cast.group(1)}"
+    outer = value
     while isinstance(value, IRCast):
         value = value.expr
     if strip(value_str).startswith("cast ") or not isinstance(value, (IRCall, IREnumField, IRLocal, IRField)):
         return value_str
     if isinstance(value, IRLocal) and value.array_elem_type is not None and not value.is_enum_binding:
         return value_str
-    if disasm._haxe_annotation(code, value.get_type()) != "Array<Dynamic>":
+    if disasm._haxe_annotation(code, outer.get_type()) != "Array<Dynamic>":
+        return value_str
+    if outer is not value and not (isinstance(value, IRCall) and _is_map_read(value, code)):
+        # A cast of something else already says what it is.
         return value_str
     if isinstance(value, IRCall) and _called_return_is_typed(value, code) and not _is_map_read(value, code):
         return value_str

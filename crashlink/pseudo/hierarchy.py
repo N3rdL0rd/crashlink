@@ -85,11 +85,27 @@ def _static_member_path(
         # Inside the class its own name needs no package: one (`shader`) a member of the class is
         # named like would be read as that member instead.
         package = owner.partition(".")[0]
+        instance = _instance_class(code, owner)
         if "." in owner and any(
-            f.name.resolve(code) == package for cls in (obj, *_ancestors(code, obj)) for f in cls.fields
+            f.name.resolve(code) == package
+            for cls in (obj, *_ancestors(code, obj), *([instance, *_ancestors(code, instance)] if instance else []))
+            for f in cls.fields
         ):
             return f"{owner.rpartition('.')[2]}.{field}"
     return f"{owner}.{field}"
+
+
+def _instance_class(code: Bytecode, name: str) -> Optional[Obj]:
+    """The instance half of the class called `name` (the bytecode keeps its statics apart)."""
+    cached: Optional[Dict[str, Obj]] = code.__dict__.get("_instance_classes")
+    if cached is None:
+        cached = {}
+        for typ in code.types:
+            definition = typ.definition
+            if isinstance(definition, Obj) and not definition.is_static and definition.name.value != 0:
+                cached.setdefault(definition.name.resolve(code), definition)
+        code.__dict__["_instance_classes"] = cached
+    return cached.get(name)
 
 
 def _abstract_ref(abstract: abstracts.Abstract, code: Bytecode, ir_function: Optional[IRFunction]) -> str:
