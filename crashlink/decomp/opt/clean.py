@@ -3913,11 +3913,16 @@ class IRConstructorFolder(TraversingIROptimizer):
         allocates `v` in the arm that goes on and calls the constructor once the arms have joined."""
         statements = block.statements
         for index, stmt in enumerate(statements):
-            if not isinstance(stmt, IRConditional):
+            if isinstance(stmt, IRConditional):
+                arms: List[Optional[IRBlock]] = [stmt.true_block, stmt.false_block]
+                tested: IRStatement = stmt.condition
+            elif isinstance(stmt, IRSwitch):
+                arms = [*stmt.cases.values(), stmt.default]
+                tested = stmt.value
+            else:
                 continue
-            arms = [stmt.true_block, stmt.false_block]
             live = [arm for arm in arms if arm is not None and not self._ends_the_flow(arm)]
-            if len(live) != 1 or len([arm for arm in arms if arm is None or self._ends_the_flow(arm)]) != 1:
+            if len(live) != 1 or len([arm for arm in arms if arm is None or self._ends_the_flow(arm)]) < 1:
                 continue
             arm = live[0]
             for k, inner in enumerate(arm.statements):
@@ -3931,7 +3936,7 @@ class IRConstructorFolder(TraversingIROptimizer):
                 local = inner.target
                 if any(_mentions_local(later, local) for later in arm.statements[k + 1 :]):
                     continue
-                if _mentions_local(stmt.condition, local):
+                if _mentions_local(tested, local):
                     continue
                 for j in range(index + 1, len(statements)):
                     ctor_args = self._match_constructor_call(statements[j], local)
