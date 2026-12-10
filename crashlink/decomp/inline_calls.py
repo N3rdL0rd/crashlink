@@ -896,7 +896,10 @@ class IRInlineCallRecovery(TraversingIROptimizer):
 
     def _rewrite_children(self, node: IRStatement) -> None:
         for name, value in vars(node).items():
-            if isinstance(value, IRExpression) and not isinstance(value, IRLocal):
+            if name == "target" and isinstance(node, IRAssign) and isinstance(value, (IRField, IRArrayAccess)):
+                # A store's destination stays a place; only what it is read from can become a call.
+                self._rewrite_children(value)
+            elif isinstance(value, IRExpression) and not isinstance(value, IRLocal):
                 setattr(node, name, self._rewrite(value))
             elif isinstance(value, list) and value and isinstance(value[0], IRExpression):
                 setattr(node, name, [self._rewrite(v) if isinstance(v, IRExpression) else v for v in value])
