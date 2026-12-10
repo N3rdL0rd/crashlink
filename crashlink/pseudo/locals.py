@@ -1222,8 +1222,11 @@ def _type_family(type_name: str) -> str:
     inner = type_name
     while inner.startswith("Null<") and inner.endswith(">"):
         inner = inner[5:-1]
-    if inner in ("Int", "UInt", "Float", "Single"):
-        return "number"
+    # A debug name is one source variable, whose type is fixed: an Int and a Float of one name are two.
+    if inner in ("Int", "UInt"):
+        return "integer"
+    if inner in ("Float", "Single"):
+        return "float"
     return inner.split("<", 1)[0]
 
 
