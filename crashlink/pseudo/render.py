@@ -2376,6 +2376,13 @@ def _generate_statements(
             value_str = _expression_to_haxe(stmt.expr, code, ir_function)
             if _is_xml_node_type(stmt.expr, code):
                 value_str = f"cast {value_str}"  # an enum abstract over Int, read into an Int
+            if (
+                type_str.startswith("CrashlinkStructs.")
+                and isinstance(_strip_casts(stmt.expr), IRLocal)
+                and not strip(value_str).startswith("cast ")
+            ):
+                # A recursive structure's typedef is not the structure written out.
+                value_str = f"cast {value_str}"
             if type_str.startswith("hl.BytesAccess") and not strip(value_str).startswith("cast "):
                 value_str = f"cast {value_str}"
             if type_str.startswith("Array<") and type_str != "Array<Dynamic>":
@@ -3086,7 +3093,11 @@ def _generate_statements(
                 for s in stmt.default.statements:
                     if isinstance(s, IRAssign) and isinstance(s.target, IRLocal):
                         declared_vars_in_scope.add(s.target.name)
-            elif _switch_enum(stmt)[0] is not None and not _switch_is_exhaustive(stmt):
+            elif _switch_enum(stmt)[0] is not None and (
+                not _switch_is_exhaustive(stmt)
+                # The compiler's own enums grow constructors the image predates (`Unop.OpSpread`).
+                or disasm.type_name(code, _switch_enum(stmt)[1].get_type()).startswith("haxe.macro.")
+            ):
                 # The source had a `case _:` with nothing in it; Haxe rejects the switch without it.
                 output_lines.append(f"{indent}    default:")
             output_lines.append(f"{indent}}}")
