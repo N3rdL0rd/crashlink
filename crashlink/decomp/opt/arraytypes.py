@@ -554,8 +554,8 @@ def _propagate_calls_in_stmt(
                 callee = findex_to_irfunc.get(val.findex.value)
                 _share_type_variable_elements(expr, val, code, global_cache)
         elif expr.call_type == IRCall.CallType.METHOD and isinstance(expr.target, IRField):
+            # The receiver is the field's target, not the first argument.
             callee = name_to_irfunc.get(expr.target.field_name)
-            skip_args = 1  # args[0] is the receiver
         if callee is None:
             continue
         is_instance = _is_instance_method(callee)

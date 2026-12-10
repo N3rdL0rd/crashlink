@@ -342,3 +342,9 @@ def test_constructor_call_after_a_conditional_that_leaves_one_arm(tmp_path: Path
     # From Dead Cells' DecisionHelper.createNode: the allocation is in the arm that goes on, its constructor call
     # follows the join, because the argument is a conditional.
     _behaves_like_the_original(tmp_path, "FuzzNewAcrossConditional")
+
+
+def test_arrays_passed_to_an_overridden_method_keep_their_own_types(tmp_path: Path) -> None:
+    # From Dead Cells' MapBuilder: a call through the vtable passes its arguments without the receiver, which
+    # lined an Array<Bool> up with the Array<Room> parameter before it.
+    _behaves_like_the_original(tmp_path, "FuzzVirtualCallArrays")
