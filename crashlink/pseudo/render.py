@@ -384,6 +384,16 @@ def _float_beside_ternary(
     return left, right
 
 
+def _is_xml_node_type(expr: Optional[IRExpression], code: Bytecode) -> bool:
+    """`xml.nodeType`: its `XmlType` is an enum abstract over the Int the bytecode holds."""
+    return (
+        isinstance(expr, IRField)
+        and expr.field_name == "nodeType"
+        and not expr.dynamic
+        and disasm.type_name(code, expr.target.get_type()) in ("Xml", "haxe.xml.Xml")
+    )
+
+
 def _cast_erased_array(
     arg: IRExpression,
     rendered: str,
@@ -649,6 +659,37 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             index = position - offset
             if 0 <= index < len(rendered) and not strip(rendered[index]).startswith(("cast ", "(cast ")):
                 rendered[index] = f"cast {rendered[index]}"
+    if (
+        isinstance(expr.target, IRConst)
+        and isinstance(expr.target.value, Function)
+        and not _is_std_function(expr.target.value, code)
+    ):
+        # A structure handed to a Dynamic parameter, which the callee's source declares with a structure
+        # of its own: the two are different types.
+        for i, arg in enumerate(call_args):
+            if (
+                i < len(params)
+                and isinstance(params[i], Dyn)
+                and isinstance(_strip_casts(arg), IRLocal)
+                and isinstance(_strip_casts(arg).get_type().definition, Virtual)
+                and not strip(rendered[i]).startswith(("cast ", "(cast "))
+            ):
+                rendered[i] = f"cast {rendered[i]}"
+    if (
+        isinstance(expr.target, IRConst)
+        and isinstance(expr.target.value, Function)
+        and code.full_func_name(expr.target.value) == "hl.types.ArrayObj.push"
+        and len(expr.args) == 2
+        and skip <= 1
+        and isinstance(_strip_casts(expr.args[0]), IRLocal)
+        and isinstance(_strip_casts(expr.args[1]).get_type().definition, Obj)
+    ):
+        # An object pushed into an array of structures: the class's methods carry recovered types
+        # the structure's own signatures do not.
+        pushed_into = _strip_casts(expr.args[0])
+        declared_array = getattr(ir_function, "_local_types", {}).get(getattr(pushed_into, "name", ""), "")
+        if declared_array.startswith("Array<{") and not strip(rendered[1 - skip]).startswith("cast "):
+            rendered[1 - skip] = f"cast {rendered[1 - skip]}"
     if (
         isinstance(expr.target, IRConst)
         and isinstance(expr.target.value, Function)
@@ -1276,9 +1317,6 @@ def _render_expression(
             target_str = _receiver_text(expr.target, code, ir_function)
         target_type = expr.target.get_type()
         type_name = disasm.type_name(code, target_type)
-        if type_name == "haxe.xml.Xml" and expr.field_name == "nodeType" and not expr.dynamic:
-            # An enum abstract over Int, which only a cast turns into the Int the bytecode holds.
-            return f"(cast {target_str}.nodeType : Int)"
         if isinstance(expr.target, IRCast) and isinstance(target_type.definition, Virtual):
             # A class or Dynamic value viewed as an interface to read one of its fields: the value itself has no such field.
             # A class converted to one of its interfaces caches the conversion, which only naming the interface repeats.
@@ -1824,6 +1862,8 @@ def _render_expression(
                 elif arg_strs:
                     call = f"{_wrap_receiver(arg_strs[0])}.{method}({', '.join(arg_strs[1:])})"
                 if call is not None:
+                    if f"{owner}.{method}" == "hl.UI.loop":
+                        return f"(cast {call} : Int)"  # an enum abstract over Int
                     return call if is_public else f"(@:privateAccess {call})"
             args_str = ", ".join(arg_strs)
         else:
@@ -2334,6 +2374,8 @@ def _generate_statements(
             # when a later expression can be substituted: field/address reads
             # deliberately retain the local and substitutions can expire.
             value_str = _expression_to_haxe(stmt.expr, code, ir_function)
+            if _is_xml_node_type(stmt.expr, code):
+                value_str = f"cast {value_str}"  # an enum abstract over Int, read into an Int
             if type_str.startswith("hl.BytesAccess") and not strip(value_str).startswith("cast "):
                 value_str = f"cast {value_str}"
             if type_str.startswith("Array<") and type_str != "Array<Dynamic>":
@@ -2967,7 +3009,10 @@ def _generate_statements(
                     scrutinee: Optional[IRExpression] = stmt.value.value
                 else:
                     scrutinee = _detect_enum_value_from_cases(stmt) or stmt.value
-                declared_dynamic = getattr(ir_function, "_declared_dynamic", ())
+                declared_dynamic = {
+                    *getattr(ir_function, "_declared_dynamic", ()),
+                    *getattr(ir_function, "_dynamic_names", ()),
+                }
                 if scrutinee is not None and (
                     not isinstance(scrutinee.get_type().definition, Enum)
                     or isinstance(scrutinee, IRLocal)
