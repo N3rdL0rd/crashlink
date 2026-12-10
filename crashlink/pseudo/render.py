@@ -519,6 +519,16 @@ def _reads_through_dynamic(expr: IRExpression, ir_function: Optional[IRFunction]
         root = root.target if isinstance(root, IRField) else root
     while isinstance(root, IRCast):
         root = root.expr
+    if isinstance(root, IRArrayAccess):
+        # An element of an erased array is a Dynamic value, and so is one of a structure's array
+        # fields (the structure type keeps its arrays as `Array<Dynamic>`).
+        try:
+            array = root.array
+            if isinstance(array, IRField) and isinstance(array.target.get_type().definition, Virtual):
+                return True
+            return root.get_type().kind.value == Type.Kind.DYN.value
+        except Exception:
+            return False
     if not isinstance(root, IRLocal):
         return False
     return (
@@ -1041,7 +1051,14 @@ def _render_expression(
         if expr.get_type().kind.value == Type.Kind.I32.value and symbol in ("-", "*"):
             # Haxe types arithmetic on a Dynamic operand as Float; the bytecode read it as an Int.
             left, right = (
-                f"({text} : Int)" if _is_dynamic_int_read(operand) else text
+                f"({text} : Int)"
+                if _is_dynamic_int_read(operand)
+                or (
+                    isinstance(operand, IRField)
+                    and operand.get_type().kind.value == Type.Kind.I32.value
+                    and _reads_through_dynamic(operand, ir_function)
+                )
+                else text
                 for operand, text in ((expr.left, left), (expr.right, right))
             )
         if expr.get_type().kind.value == Type.Kind.I64.value:
@@ -1878,6 +1895,14 @@ def _render_expression(
             return f"({_expression_to_haxe(widened.expr, code, ir_function)} : Float)"
         inner = _expression_to_haxe(expr.expr, code, ir_function)
         boxed = expr.expr
+        if (
+            source_name in {"I32", "F32", "F64", "Bool", "U8", "U16"}
+            and isinstance(expr.get_type().definition, (Obj, Virtual))
+            and not isinstance(boxed, IRConst)
+        ):
+            # A basic value read as a structure (the unreachable arm of a generic body the compiler
+            # specialised): no static type conversion exists, so the cast is the unchecked one.
+            return f"cast {inner}" if re.fullmatch(r"[\w.]+", strip(inner)) else f"cast ({inner})"
         if (
             expr.unsafe
             and isinstance(boxed, IRCall)
@@ -4057,7 +4082,8 @@ def _rewrite_constructor_call(
                     super_name = destaticify(super_type.definition.name.resolve(code))
                     if ctor_class_name == super_name:
                         rest_args = ", ".join(
-                            _expression_to_haxe(a, code, ir_function) for a in call.args[1:]
+                            _cast_erased_array(a, _expression_to_haxe(a, code, ir_function), ir_function, code)
+                            for a in call.args[1:]
                         )
                         return f"super({rest_args})"
         return ""
@@ -4166,6 +4192,9 @@ def _render_abstract_call_raw(
     member = accessor[0].name if accessor is not None else method
     receiver = _abstract_receiver(expr.args[0], args[0], member, abstract, code, ir_function)
     if accessor is None:
+        if abstract.module == "haxe.Int64" and method == "toString" and len(args) == 1:
+            # The abstract's own `toString` is private; `toStr` is its public spelling.
+            return f"haxe.Int64.toStr({args[0]})"
         return f"{receiver}{method}({', '.join(args[1:])})"
     if accessor[1]:
         return f"{receiver}{member} = {args[1]}"

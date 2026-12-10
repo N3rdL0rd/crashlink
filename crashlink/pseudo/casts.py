@@ -358,8 +358,10 @@ def _literal_array_types(root: IRStatement, code: Bytecode) -> Dict[str, str]:
                 and len(node.args) == 2
             ):
                 receiver, pushed = _strip_casts(node.args[0]), _strip_casts(node.args[1])
-                if isinstance(receiver, IRLocal):
-                    annotation = _literal_type_annotation(pushed, code) if isinstance(pushed, IRArrayLiteral) else None
+                # Only a pushed array literal names a type of its own; any other value is
+                # converted to the element type the allocation recorded.
+                if isinstance(receiver, IRLocal) and isinstance(pushed, IRArrayLiteral):
+                    annotation = _literal_type_annotation(pushed, code)
                     found.setdefault(receiver.name, set()).add(f"Array<{annotation}>" if annotation else "")
         for child in stmt.get_children():
             visit(child)
