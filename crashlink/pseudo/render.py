@@ -392,6 +392,12 @@ def _cast_erased_array(arg: IRExpression, rendered: str, ir_function: Optional[I
             (isinstance(arg, IRLocal) and arg.name in getattr(ir_function, "_erased_params", ()))
             # A variable the closure captured is declared where it was made, maybe erased.
             or isinstance(arg, (IREnumField, IRArrayAccess))
+            # A value of an erased container (a map's `get`), typed by the compiler's own cast.
+            or (
+                isinstance(arg, IRCast)
+                and isinstance(arg.expr, IRCall)
+                and arg.expr.get_type().kind.value == Type.Kind.DYN.value
+            )
         )
         and disasm.type_name(code, arg.get_type()) == "hl.types.ArrayObj"
         and not strip(rendered).startswith("cast ")
@@ -1439,13 +1445,23 @@ def _render_expression(
             params: List[Any] = []
             if isinstance(enum_def, Enum):
                 params = next(
-                    (c.params for c in enum_def.constructs if c.name.resolve(code) == expr.construct_name), []
+                    (
+                        c.params
+                        for c in enum_def.constructs
+                        # A synthesized enum (a closure's context) has one nameless constructor.
+                        if c.name.resolve(code) == expr.construct_name or len(enum_def.constructs) == 1
+                    ),
+                    [],
                 )
+            synthesized = isinstance(enum_def, Enum) and all(
+                c.name.resolve(code) != expr.construct_name for c in enum_def.constructs
+            )
             rendered_args = []
             for i, a in enumerate(expr.args):
                 arg = _expression_to_haxe(a, code, ir_function)
                 if (
                     i < len(params)
+                    and not synthesized
                     and params[i].resolve(code).kind.value == Type.Kind.DYN.value
                     and a.get_type().kind.value != Type.Kind.DYN.value
                     and arg != "null"
@@ -1454,6 +1470,15 @@ def _render_expression(
                     # argument's own type (`Option<Int>`) for the value, which the erased `Option<Dynamic>`
                     # signatures it is passed to and returned from do not accept.
                     arg = f"({arg} : Dynamic)"
+                elif (
+                    i < len(params)
+                    and params[i].resolve(code).kind.value == Type.Kind.FUN.value
+                    and "Array<" in disasm._haxe_annotation(code, params[i].resolve(code))
+                    and arg != "null"
+                ):
+                    # A function over arrays, stored in an enum whose own signature has them erased:
+                    # the method's recovered `Array<T>` parameters do not unify with `Array<Dynamic>`.
+                    arg = f"cast {arg}" if re.fullmatch(r"[\w.]+", strip(arg)) else f"cast ({arg})"
                 else:
                     arg = _cast_erased_array(a, arg, ir_function, code)
                 rendered_args.append(arg)
