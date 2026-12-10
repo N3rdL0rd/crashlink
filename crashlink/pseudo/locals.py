@@ -1316,7 +1316,14 @@ def _collect_locals(root: IRStatement) -> Dict[str, str]:
                 return
             type_name = _declared_local_type(stmt)
             if stmt.name in locals and locals[stmt.name] != type_name:
-                locals[stmt.name] = "Dynamic"
+                known = locals[stmt.name]
+                bare_known = known[5:-1] if known.startswith("Null<") else known
+                bare_new = type_name[5:-1] if type_name.startswith("Null<") else type_name
+                if bare_known == bare_new:
+                    # One name that is a `Null<T>` here and a `T` there is the nullable one.
+                    locals[stmt.name] = known if known.startswith("Null<") else type_name
+                else:
+                    locals[stmt.name] = "Dynamic"
             else:
                 locals[stmt.name] = type_name
         for child in stmt.get_children():
