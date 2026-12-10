@@ -508,6 +508,9 @@ def refine_array(annotation: str, element: Optional[str]) -> str:
 # ============================================================================
 
 # Class name -> index of the value type among its (erased) type arguments.
+# Ops that write a register with the value of another one: they bring no map of their own.
+_COPYING_OPS = {"Mov", "ToDyn", "ToVirtual", "UnsafeCast", "SafeCast", "ToSFloat", "ToUFloat", "ToInt"}
+
 MAP_VALUE_ARGUMENT = {
     "haxe.ds.IntMap": 0,
     "haxe.ds.StringMap": 0,
@@ -638,6 +641,7 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
         if name is not None:
             evidence.setdefault(node, set()).add(name)
 
+    generations: List[Tuple[int, Dict[int, int]]] = []
     for func in code.functions:
         findex = func.findex.value
         regs = [r.value for r in func.regs]
@@ -653,48 +657,61 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
         # temp reused for `this.a`, then `this.b`) is a different map each time: its slots must not
         # be joined through it. Each write to such a register starts a new node.
         loaded: Dict[int, Set[Tuple[Any, ...]]] = {}
-        for op in func.ops:
-            if op.op in ("Field", "GetThis") and is_map(op.df["dst"].value):
-                loaded.setdefault(op.df["dst"].value, set()).add(
-                    (op.df["obj"].value if op.op == "Field" else 0, op.df["field"].value)
+        for at, op in enumerate(func.ops):
+            made = op.df.get("dst")
+            if made is None or not is_map(made.value):
+                continue
+            if op.op in ("Field", "GetThis"):
+                loaded.setdefault(made.value, set()).add(
+                    ("slot", op.df["obj"].value if op.op == "Field" else 0, op.df["field"].value)
                 )
-        reused = {reg for reg, slots in loaded.items() if len(slots) > 1}
+            elif op.op not in _COPYING_OPS:
+                loaded.setdefault(made.value, set()).add(("op", at))
+        reused = {reg for reg, origins in loaded.items() if len(origins) > 1}
         generation: Dict[int, int] = dict.fromkeys(reused, 0)
+        generations.append((findex, generation))
 
         def reg_node(reg: int) -> Node:
             return ("r", findex, reg, generation[reg]) if reg in reused else ("r", findex, reg)
 
+        def dst_node(reg: int) -> Node:
+            # The register as the op being read writes it: its next generation.
+            return ("r", findex, reg, generation[reg] + 1) if reg in reused else ("r", findex, reg)
+
         signature = func.type.resolve(code).definition
         ret_type = signature.ret.value if isinstance(signature, Fun) else -1
+        bump: Optional[int] = None
         for index, op in enumerate(func.ops):
             name, df = op.op, op.df
+            if bump is not None:
+                generation[bump] += 1
             written = df.get("dst")
-            if written is not None and written.value in reused:
-                generation[written.value] += 1
+            bump = written.value if written is not None and written.value in reused else None
             if name == "Mov":
                 if is_map(df["dst"].value) and is_map(df["src"].value):
-                    union(reg_node(df["dst"].value), reg_node(df["src"].value))
+                    union(dst_node(df["dst"].value), reg_node(df["src"].value))
             elif name == "ToDyn":
                 # A map boxed to Dynamic to be passed to a generic function is the same map.
                 if is_map(df["src"].value):
-                    union(reg_node(df["dst"].value), reg_node(df["src"].value))
+                    union(dst_node(df["dst"].value), reg_node(df["src"].value))
             elif name == "Ret":
                 if ret_type in holders:
                     union(("ret", findex), reg_node(df["ret"].value))
             elif name == "ToVirtual":
                 if regs[df["dst"].value] in imap_types and regs[df["src"].value] in map_types:
-                    union(reg_node(df["dst"].value), reg_node(df["src"].value))
+                    union(dst_node(df["dst"].value), reg_node(df["src"].value))
             elif name in ("GetArray", "SetArray"):
                 # An array of maps is as much a map as its element: they share the value type. A
                 # read comes out of the backing array as a Dynamic that is cast to the map.
                 if name == "SetArray":
-                    element = df["src"].value
+                    element, element_node = df["src"].value, reg_node(df["src"].value)
                 elif index + 1 < len(func.ops) and func.ops[index + 1].op == "UnsafeCast":
                     element = func.ops[index + 1].df["dst"].value
+                    element_node = reg_node(element)
                 else:
-                    element = df["dst"].value
+                    element, element_node = df["dst"].value, dst_node(df["dst"].value)
                 if regs[element] in map_types:
-                    union(reg_node(df["array"].value), reg_node(element))
+                    union(reg_node(df["array"].value), element_node)
             elif name == "Field" and (regs[df["obj"].value] in node_types or _is_list(regs[df["obj"].value])):
                 # A list's nodes share its element type, which a read of a node's item is cast to.
                 owner = code.types[regs[df["obj"].value]].definition
@@ -708,10 +725,10 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                     ):
                         note(reg_node(df["obj"].value), regs[follow.df["dst"].value])
                 elif regs[df["dst"].value] in node_types:
-                    union(reg_node(df["obj"].value), reg_node(df["dst"].value))
+                    union(reg_node(df["obj"].value), dst_node(df["dst"].value))
             elif name in ("Field", "GetThis", "SetField", "SetThis"):
                 if name == "Field" and regs[df["obj"].value] in array_types:
-                    union(reg_node(df["obj"].value), reg_node(df["dst"].value))
+                    union(reg_node(df["obj"].value), dst_node(df["dst"].value))
                     continue
                 if name == "Field":
                     obj_reg, reg = df["obj"].value, df["dst"].value
@@ -726,11 +743,11 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                 owner = code.types[regs[obj_reg]].definition
                 if name == "Field" and not isinstance(owner, Obj):
                     # Read off a structure: its declared field type cannot be refined.
-                    poisoned.append(reg_node(reg))
+                    poisoned.append(dst_node(reg))
                 if isinstance(owner, Obj):
                     slot = _owner_slot(code, owner, df["field"].value)
                     if slot is not None:
-                        union(("field",) + slot, reg_node(reg))
+                        union(("field",) + slot, dst_node(reg) if name in ("Field", "GetThis") else reg_node(reg))
             elif name is not None and name.startswith("Call"):
                 args = _call_args(op)
                 if args is None:
@@ -761,47 +778,47 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
                     continue
                 # The std's own map code serves every map: it joins none of them.
                 if code.full_func_name(target).startswith("hl.types.Array") and regs[args[0]] in array_types:
-                    for reg in [*args[1:], df["dst"].value if "dst" in df else args[0]]:
+                    for reg in args[1:]:
                         if regs[reg] in map_types:
                             union(reg_node(args[0]), reg_node(reg))
+                    if "dst" in df and regs[df["dst"].value] in map_types:
+                        union(reg_node(args[0]), dst_node(df["dst"].value))
                 elif not code.full_func_name(target).startswith("haxe.ds."):
                     for position, reg in enumerate(args):
                         if is_map(reg):
                             union(reg_node(reg), ("r", callee, position))
                     if "dst" in df and is_map(df["dst"].value):
-                        union(reg_node(df["dst"].value), ("ret", callee))
+                        union(dst_node(df["dst"].value), ("ret", callee))
                     # Arguments (and the result) of one type variable `T` are one type at this call.
-                    by_variable: Dict[int, List[int]] = {}
+                    by_variable: Dict[int, List[Node]] = {}
                     for position, variable in type_variables(code, target).items():
                         if position < len(args):
-                            by_variable.setdefault(variable, []).append(args[position])
+                            by_variable.setdefault(variable, []).append(reg_node(args[position]))
                     returned = return_variable(code, target)
                     if returned is not None and "dst" in df:
-                        by_variable.setdefault(returned, []).append(df["dst"].value)
+                        by_variable.setdefault(returned, []).append(dst_node(df["dst"].value))
                     for group in by_variable.values():
                         for other in group[1:]:
-                            union(reg_node(group[0]), reg_node(other))
+                            union(group[0], other)
                 if args and regs[args[0]] in map_types:
                     method = code.partial_func_name(target)
                     node = reg_node(args[0])
                     if method == "set" and len(args) == 3:
                         value = args[2]
-                        # A value that is already a reference (an array, an object) is handed over as
-                        # it is; only a basic one is boxed first.
-                        if _boxed_by_to_dyn(func, index, value) or (
-                            not is_map(value)
-                            and code.types[regs[value]].kind.value in (Type.Kind.OBJ.value, Type.Kind.VIRTUAL.value)
-                        ):
+                        # An array is handed over as it is; only a basic value is boxed first. (Other
+                        # references are too, but a Dynamic store beside them says nothing, so they
+                        # would pin down a type the map does not have.)
+                        if _boxed_by_to_dyn(func, index, value) or regs[value] in array_types:
                             note(node, regs[value])
                     elif method == "copy" and "dst" in df and regs[df["dst"].value] in map_types:
-                        union(node, reg_node(df["dst"].value))
+                        union(node, dst_node(df["dst"].value))
                     elif method == "get" and "dst" in df and index + 1 < len(func.ops):
                         follow = func.ops[index + 1]
                         if follow.op == "UnsafeCast" and follow.df["src"].value == df["dst"].value:
                             cast_reg = follow.df["dst"].value
                             if regs[cast_reg] in map_types:
                                 # A map of maps: the inner map's own value type refines this one's.
-                                nested.append((node, regs[cast_reg], reg_node(cast_reg)))
+                                nested.append((node, regs[cast_reg], dst_node(cast_reg)))
                             else:
                                 note(node, regs[cast_reg])
 
@@ -840,6 +857,15 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
         names = solved.get(find(node))
         if names is not None and len(names) == 1 and find(node) not in unrefinable:
             result[node] = next(iter(names))
+    # A register that was split by what it held answers for the whole register where all its parts agree.
+    for findex, generation in generations:
+        for reg, last in generation.items():
+            parts = [("r", findex, reg, g) for g in range(last + 1)]
+            agreed = {result[part] for part in parts if part in result}
+            # A part that is joined to others but recovered nothing is a map of unknown type.
+            unknown = any(part in parent and part not in result for part in parts)
+            if len(agreed) == 1 and not unknown:
+                result[("r", findex, reg)] = next(iter(agreed))
     return result
 
 
