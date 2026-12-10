@@ -2384,9 +2384,16 @@ def _generate_statements(
             if _is_xml_node_type(stmt.expr, code):
                 value_str = f"cast {value_str}"  # an enum abstract over Int, read into an Int
             if (
-                type_str.startswith("CrashlinkStructs.")
+                type_str.startswith(("CrashlinkStructs.", "{"))
                 and isinstance(_strip_casts(stmt.expr), IRLocal)
                 and not strip(value_str).startswith("cast ")
+                and (
+                    type_str.startswith("CrashlinkStructs.")
+                    or getattr(ir_function, "_local_types", {}).get(getattr(_strip_casts(stmt.expr), "name", ""), "")
+                    .startswith("{")
+                    and getattr(ir_function, "_local_types", {}).get(getattr(_strip_casts(stmt.expr), "name", ""))
+                    != type_str
+                )
             ):
                 # A recursive structure's typedef is not the structure written out.
                 value_str = f"cast {value_str}"
@@ -2525,12 +2532,11 @@ def _generate_statements(
             if unwrapped_target.startswith("(@:privateAccess ") and unwrapped_target.endswith(")"):
                 access = "@:privateAccess "
                 target_str = unwrapped_target[len("(@:privateAccess ") : -1]
-            elif (
-                isinstance(stmt.target, IRField)
-                and stmt.target.field_name == "length"
-                and disasm.type_name(code, stmt.target.target.get_type()) == "String"
-            ):
-                # A String's `length` is read-only outside the class.
+            elif isinstance(stmt.target, IRField) and (
+                stmt.target.field_name,
+                disasm.type_name(code, stmt.target.target.get_type()),
+            ) in (("length", "String"), ("host", "sys.net.Host"), ("ip", "sys.net.Host")):
+                # Read-only outside the class (`(default, null)`).
                 access = "@:privateAccess "
 
             # Compare locals by name since splitting can create different instances.

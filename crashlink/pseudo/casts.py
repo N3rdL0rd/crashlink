@@ -23,6 +23,7 @@ from ..decomp import (
     IREnumField,
     IRField,
     IRArrayAccess,
+    IRNullCoalesce,
 )
 from ..decomp.opt.arraytypes import function_return_elem_type
 from .hierarchy import _in_override_chain
@@ -249,6 +250,9 @@ def _erased_array_into_typed(value_str: str, value: IRExpression, code: Bytecode
     outer = value
     while isinstance(value, IRCast):
         value = value.expr
+    if isinstance(value, IRNullCoalesce) and disasm._haxe_annotation(code, outer.get_type()) == "Array<Dynamic>":
+        # `a ?? b` over erased arrays: cast the whole value.
+        return value_str if strip(value_str).startswith("cast ") else f"cast {value_str}"
     if strip(value_str).startswith("cast ") or not isinstance(
         value, (IRCall, IREnumField, IRLocal, IRField, IRArrayAccess)
     ):
