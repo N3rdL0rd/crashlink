@@ -79,8 +79,16 @@ def _static_member_path(
     """`Owner.field`, or the bare field inside the owner when it is named like the class:
     `pkg.C.C` reads as the class itself, never the static `C`."""
     owner = _static_owner_path(code, obj, name, ir_function)
-    if owner.rpartition(".")[2] == field and _containing_class_name(ir_function, code) == owner:
-        return field
+    if _containing_class_name(ir_function, code) == owner:
+        if owner.rpartition(".")[2] == field:
+            return field
+        # Inside the class its own name needs no package: one (`shader`) a member of the class is
+        # named like would be read as that member instead.
+        package = owner.partition(".")[0]
+        if "." in owner and any(
+            f.name.resolve(code) == package for cls in (obj, *_ancestors(code, obj)) for f in cls.fields
+        ):
+            return f"{owner.rpartition('.')[2]}.{field}"
     return f"{owner}.{field}"
 
 

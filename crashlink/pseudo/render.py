@@ -361,8 +361,9 @@ def _null_test(
     return f"{_null_operand(expr, code, ir_function)} {op} null"
 
 
-def _has_top_level_logic(text: str) -> bool:
-    """Whether `text` joins operands with `&&` or `||` outside any brackets or string."""
+def _has_top_level_logic(text: str, comparisons: bool = False) -> bool:
+    """Whether `text` joins operands with `&&` or `||` (or, with `comparisons`, a comparison) outside
+    any brackets or string."""
     depth = 0
     quote = ""
     i = 0
@@ -379,7 +380,10 @@ def _has_top_level_logic(text: str) -> bool:
             depth += 1
         elif ch in ")]}":
             depth -= 1
-        elif depth == 0 and text[i : i + 2] in ("&&", "||"):
+        elif depth == 0 and (
+            text[i : i + 2] in ("&&", "||")
+            or (comparisons and ch == " " and re.match(r" (?:==|!=|<=|>=|<|>) ", text[i : i + 4]))
+        ):
             return True
         i += 1
     return False
@@ -394,8 +398,8 @@ def _paren_comparison_operand(
     rendered = _expression_to_haxe(expr, code, ir_function)
     if _is_lambda_text(rendered) or re.match(r"\s*cast\s", strip(rendered)):
         return f"({rendered})"
-    if _has_top_level_logic(rendered):
-        # `a == b || c` would compare `a == b`, not `a == (b || c)`.
+    if _has_top_level_logic(rendered, comparisons=True):
+        # `a == b || c` would compare `a == b`, not `a == (b || c)`; comparisons are left-associative.
         return f"({rendered})"
     if isinstance(expr, IRBoolExpr) and expr.op in (
         IRBoolExpr.CompareType.LT,
@@ -476,6 +480,33 @@ def _reads_through_dynamic(expr: IRField, ir_function: Optional[IRFunction]) -> 
     return root.name in getattr(ir_function, "_dynamic_names", ()) or root.name in getattr(
         ir_function, "_declared_dynamic", ()
     )
+
+
+def _chain_default(code: Bytecode, dynamic: Optional[Obj], name: str, local_idx: int) -> Optional[str]:
+    """The default a method's first declaring class gives parameter `local_idx`, for an override that
+    opens without one: Haxe wants the optional parameters of the two to agree."""
+    if dynamic is None:
+        return None
+    root = typeargs.method_root(code, dynamic, name)
+    if root is None or root is dynamic:
+        return None
+    cache: Dict[Tuple[int, int], Optional[str]] = code.__dict__.setdefault("_chain_defaults", {})
+    proto = next((p for p in root.protos if p.name.resolve(code) == name), None)
+    if proto is None:
+        return None
+    key = (proto.findex.value, local_idx)
+    if key not in cache:
+        cache[key] = None
+        base = proto.findex.resolve(code)
+        if isinstance(base, Function):
+            try:
+                root_ir = IRFunction(code, base)
+                found = root_ir.default_args.get(local_idx)
+                if found is not None:
+                    cache[key] = _expression_to_haxe(found[1], code, root_ir)
+            except Exception:
+                cache[key] = None
+    return cache[key]
 
 
 def _writes_to(name: str, root: IRStatement) -> List[IRAssign]:
@@ -588,8 +619,8 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
     for i, arg in enumerate(call_args):
         if (
             isinstance(arg, IRLocal)
-            and arg.array_elem_type is not None
             and arg.name in getattr(ir_function, "_erased_params", ())
+            and disasm.type_name(code, arg.get_type()) == "hl.types.ArrayObj"
             and not strip(rendered[i]).startswith("cast ")
         ):
             rendered[i] = f"cast {rendered[i]}"
@@ -1724,6 +1755,14 @@ def _render_expression(
                 for i, a in enumerate(expr.constructor_args):
                     if isinstance(ctor_sig.args[i + 1].resolve(code).definition, Dyn):
                         ctor_args[i] = _ascribe_literal_for_dynamic(a, ctor_args[i], code)
+            for i, a in enumerate(expr.constructor_args):
+                if (
+                    isinstance(a, IRLocal)
+                    and a.name in getattr(ir_function, "_erased_params", ())
+                    and disasm.type_name(code, a.get_type()) == "hl.types.ArrayObj"
+                    and not strip(ctor_args[i]).startswith("cast ")
+                ):
+                    ctor_args[i] = f"cast {ctor_args[i]}"
             args_str = ", ".join(ctor_args)
             rendered = f"new {typeargs.refine_map(disasm.STD_WRAPPED.get(type_name) or disasm.type_to_haxe(type_name), getattr(expr, 'map_value', None))}{disasm.generic_arguments(code, expr.get_type())}({args_str})"
             owner = expr.get_type().definition
@@ -2593,7 +2632,15 @@ def _generate_statements(
                 output_lines.append(f"{indent}var {elem_str}_src = {array_str};")
                 array_str = f"{elem_str}_src"
             output_lines.append(f"{indent}for ({elem_str} in {array_str}) {{")
-            if disasm._haxe_annotation(code, stmt.elem.get_type()) == "Dynamic" and ir_function is not None:
+            if ir_function is not None and (
+                disasm._haxe_annotation(code, stmt.elem.get_type()) == "Dynamic"
+                # What an `Array<Dynamic>` declares its elements to be, whatever the bytecode knows of them.
+                or (
+                    isinstance(source, IRField)
+                    and disasm._haxe_annotation(code, source.get_type()) == "Array<Dynamic>"
+                    and not isinstance(source.target, IRConst)
+                )
+            ):
                 dynamic_names = getattr(ir_function, "_dynamic_names", None)
                 if dynamic_names is None:
                     dynamic_names = set()
@@ -3406,13 +3453,6 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                     and containing is not None
                     and _in_override_chain(code, containing.dynamic, func_name_str)
                 )
-                if chained and arg_haxe_type_name == "Array<Dynamic>":
-                    # Declared as the base declares it; the arrays it is passed on as are cast.
-                    erased_params = getattr(ir_func, "_erased_params", None)
-                    if erased_params is None:
-                        erased_params = set()
-                        setattr(ir_func, "_erased_params", erased_params)
-                    erased_params.add(param_name)
                 if (
                     arg_haxe_type_name == "Array<Dynamic>"
                     and ir_func.locals[local_idx].array_elem_type is not None
@@ -3422,6 +3462,14 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                     assert elem_type is not None  # narrowed by the guard above
                     elem_haxe = disasm._haxe_annotation(code, elem_type)
                     arg_haxe_type_name = f"Array<{elem_haxe}>"
+                if arg_haxe_type_name == "Array<Dynamic>":
+                    # Declared erased (it may be the base's declaration); an array passed on to a typed
+                    # parameter is cast.
+                    erased_params = getattr(ir_func, "_erased_params", None)
+                    if erased_params is None:
+                        erased_params = set()
+                        setattr(ir_func, "_erased_params", erased_params)
+                    erased_params.add(param_name)
             elif func_core.has_debug and func_core.assigns:
                 # Fallback to raw debug assigns if locals aren't available.
                 arg_assigns = [a for a in func_core.assigns if a[1].value <= 0]
@@ -3443,6 +3491,13 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                 value, const = default
                 value_type = disasm._haxe_annotation(code, value.get_type())
                 param_type_decl = f": {value_type} = {_expression_to_haxe(const, code, ir_func)}"
+            elif (
+                is_instance
+                and containing is not None
+                and not arg_haxe_type_name.startswith("hl.Ref")
+                and (chain_default := _chain_default(code, containing.dynamic, func_name_str, local_idx)) is not None
+            ):
+                param_type_decl = f": {arg_haxe_type_name} = {chain_default}"
             elif (inherited := overriding_default_arg_regs(code, func_core).get(local_idx)) is not None:
                 impl, load = inherited
                 value_type = disasm._haxe_annotation(code, impl.regs[load.df["dst"].value].resolve(code))
@@ -3631,7 +3686,107 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
 
     output_lines.append("}")
 
-    return disasm.source_paths("\n".join(output_lines)), op_to_line
+    return disasm.source_paths(_name_temporaries("\n".join(output_lines), ir_func, code)), op_to_line
+
+
+_HAXE_KEYWORDS = frozenset(
+    "abstract break case cast catch class continue default do dynamic else enum extends extern false final for "
+    "function if implements import in inline interface macro new null operator overload override package "
+    "private public return static super switch this throw true try typedef untyped using var while".split()
+)
+_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+
+
+def _temporary_name_hint(expr: IRExpression, code: Bytecode) -> Optional[str]:
+    """A source-like name for a compiler temporary holding `expr`: the field it reads, the getter or
+    function it calls, the class it builds."""
+    while isinstance(expr, IRCast):
+        expr = expr.expr
+    name: Optional[str] = None
+    if isinstance(expr, IRField):
+        name = expr.field_name
+    elif isinstance(expr, IRCall):
+        target = expr.target
+        if isinstance(target, IRConst) and isinstance(target.value, Function):
+            name = code.partial_func_name(target.value)
+        elif isinstance(target, IRField):
+            name = target.field_name
+    elif isinstance(expr, IRNew):
+        name = disasm.type_name(code, expr.get_type()).rpartition(".")[2]
+        name = name[:1].lower() + name[1:] if name else None
+    if not name or name.startswith("_") or name in ("<none>", "new", "toString"):
+        return None
+    if name.startswith("get_") or name.startswith("set_"):
+        name = name[4:]
+    elif len(name) > 3 and name.startswith("get") and name[3].isupper():
+        name = name[3].lower() + name[4:]
+    if not re.fullmatch(r"[a-z]\w*", name) or name in _HAXE_KEYWORDS:
+        return None
+    return name
+
+
+def _qualified_hint(expr: IRExpression, hint: str, code: Bytecode) -> Optional[str]:
+    """`hint` prefixed by what it is read off (`itemKind` for `item.kind`, `dataItem` for `Data.item`)."""
+    while isinstance(expr, IRCast):
+        expr = expr.expr
+    receiver: Optional[IRExpression] = None
+    if isinstance(expr, IRField):
+        receiver = expr.target
+    elif isinstance(expr, IRCall) and isinstance(expr.target, IRField):
+        receiver = expr.target.target
+    owner: Optional[str] = None
+    if isinstance(receiver, IRLocal) and receiver.name != "this" and not re.fullmatch(r"var\d+", receiver.name):
+        owner = receiver.name
+    elif isinstance(receiver, IRField) and re.fullmatch(r"[a-z]\w*", receiver.field_name):
+        owner = receiver.field_name
+    elif isinstance(receiver, IRConst) and isinstance(receiver.value, Type):
+        simple = disasm.type_name(code, receiver.value).lstrip("$").rpartition(".")[2]
+        owner = simple[:1].lower() + simple[1:] if simple else None
+    if owner is None or owner.startswith("_"):
+        return None
+    candidate = owner + hint[:1].upper() + hint[1:]
+    return candidate if candidate not in _HAXE_KEYWORDS else None
+
+
+def _name_temporaries(text: str, ir_func: IRFunction, code: Bytecode) -> str:
+    """Rename the function's compiler temporaries (`var17`) after what they hold, where that is
+    clear: a temporary written once, from a field read, a call or a construction. A name is only
+    taken when nothing in the function already uses it."""
+    written: Dict[str, List[IRExpression]] = {}
+    pending: List[IRStatement] = [ir_func.block]
+    seen: Set[int] = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IRAssign) and isinstance(node.target, IRLocal) and re.fullmatch(r"var\d+", node.target.name):
+            written.setdefault(node.target.name, []).append(node.expr)
+        pending.extend(node.get_children())
+    if not written:
+        return text
+    taken = set(_IDENTIFIER.findall(text)) | _HAXE_KEYWORDS
+    taken |= getattr(code, "_package_roots", None) or set()
+    renames: Dict[str, str] = {}
+    for old in sorted(written, key=lambda n: int(n[3:])):
+        values = written[old]
+        if len(values) != 1 or old not in taken:
+            continue
+        hint = _temporary_name_hint(values[0], code)
+        if hint is None:
+            continue
+        name, number = hint, 1
+        qualified = _qualified_hint(values[0], hint, code)
+        if name in taken and qualified is not None:
+            name = qualified
+        while name in taken:
+            number += 1
+            name = f"{qualified or hint}{number}"
+        taken.add(name)
+        renames[old] = name
+    if not renames:
+        return text
+    return re.sub(r"\bvar\d+\b", lambda m: renames.get(m.group(0), m.group(0)), text)
 
 
 def _render_string_concat(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction]) -> Optional[str]:
