@@ -381,7 +381,9 @@ def _qualify_shadowed_std(modules: List[Module], files: Dict[str, str]) -> None:
                 if declaration.name in STD_TYPES or declaration.name in top_level:
                     shadowing[module.package].add(declaration.name)
     for module in modules:
-        names = shadowing.get(module.package)
+        # A type is looked up in the package and then in each package above it.
+        parts = module.package.split(".") if module.package else []
+        names = set().union(*(shadowing.get(".".join(parts[: n + 1]), set()) for n in range(len(parts))))
         if not names:
             continue
         pattern = re.compile(

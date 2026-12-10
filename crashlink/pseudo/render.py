@@ -466,13 +466,18 @@ def _calls_into_another_class(expr: IRCall, code: Bytecode, ir_function: Optiona
     return owner != here
 
 
-def _reads_through_dynamic(expr: IRField, ir_function: Optional[IRFunction]) -> bool:
-    """Whether the field read `expr` is made off a Dynamic local: the compiler types the result Dynamic."""
+def _reads_through_dynamic(expr: IRExpression, ir_function: Optional[IRFunction]) -> bool:
+    """Whether the field read (or method call) `expr` is made off a Dynamic local: the compiler types
+    the result Dynamic."""
     if ir_function is None:
         return False
     root: IRExpression = expr
-    while isinstance(root, IRField):
-        root = root.target
+    while isinstance(root, (IRField, IRCall)):
+        if isinstance(root, IRCall):
+            if not isinstance(root.target, IRField):
+                return False
+            root = root.target
+        root = root.target if isinstance(root, IRField) else root
     while isinstance(root, IRCast):
         root = root.expr
     if not isinstance(root, IRLocal):
@@ -1009,7 +1014,7 @@ def _render_expression(
 
     elif isinstance(expr, IRNot):
         inner = _expression_to_haxe(expr.expr, code, ir_function)
-        if isinstance(expr.expr, (IRArithmetic, IRBoolExpr)):
+        if isinstance(expr.expr, (IRArithmetic, IRBoolExpr)) or _has_top_level_logic(inner, comparisons=True):
             inner = f"({inner})"
         return f"!{inner}"
 
@@ -1067,7 +1072,10 @@ def _render_expression(
         elif expr.op == IRBoolExpr.CompareType.ISTRUE:
             return _expression_to_haxe(expr.left, code, ir_function)
         elif expr.op == IRBoolExpr.CompareType.ISFALSE:
-            return f"!{_expression_to_haxe(expr.left, code, ir_function)}"
+            inner = _expression_to_haxe(expr.left, code, ir_function)
+            if isinstance(expr.left, (IRArithmetic, IRBoolExpr)) or _has_top_level_logic(inner, comparisons=True):
+                inner = f"({inner})"
+            return f"!{inner}"
         elif expr.op == IRBoolExpr.CompareType.NOT:
             return f"!({_expression_to_haxe(expr.left, code, ir_function)})"
         elif expr.op == IRBoolExpr.CompareType.TRUE:
@@ -2608,7 +2616,9 @@ def _generate_statements(
                 and isinstance(source.array, IRField)
                 and disasm._haxe_annotation(code, source.array.get_type()) == "Array<Dynamic>"
             )
-            if isinstance(source, IRField) and _reads_through_dynamic(source, ir_function):
+            if (isinstance(source, (IRField, IRCall)) and _reads_through_dynamic(source, ir_function)) or (
+                isinstance(source, IRLocal) and source.name in getattr(ir_function, "_dynamic_names", ())
+            ):
                 # A field read off a Dynamic value (an element of an erased array) is Dynamic too.
                 array_str = f"(cast {array_str} : Array<{disasm._haxe_annotation(code, stmt.elem.get_type())}>)"
             elif not isinstance(source, IRArrayLiteral) and (
@@ -2620,7 +2630,7 @@ def _generate_statements(
                 # `ArrayBase.alloc*`: Haxe won't iterate Dynamic, but a Dynamic value checks as any type.
                 elem_type = disasm._haxe_annotation(code, stmt.elem.get_type())
                 # (A `Null<Dynamic>` map value does not unify with the array type; a cast does.)
-                already_cast = strip(array_str).startswith(("cast ", "(cast "))
+                already_cast = strip(array_str).startswith("cast ")
                 array_str = (
                     f"({array_str} : Array<{elem_type}>)"
                     if already_cast

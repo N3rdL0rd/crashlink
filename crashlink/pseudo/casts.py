@@ -24,6 +24,7 @@ from ..decomp import (
     IRField,
 )
 from ..decomp.opt.arraytypes import function_return_elem_type
+from .hierarchy import _in_override_chain
 
 
 def _is_int_kind(typ: "Type") -> bool:
@@ -116,11 +117,32 @@ def _is_dynamic_int_read(operand: Optional[IRExpression]) -> bool:
     )
 
 
+def _typed_return_elem(code: Bytecode, func: Function) -> Optional[Type]:
+    """The element type `func`'s returns recover, unless it is a method of an override chain: Haxe
+    matches the return types of the methods exactly, so only the erased type is declared there."""
+    elem = function_return_elem_type(code, func)
+    if elem is None:
+        return None
+    owners: Optional[Dict[int, Obj]] = code.__dict__.get("_method_owners")
+    if owners is None:
+        owners = {}
+        for typ in code.types:
+            definition = typ.definition
+            if isinstance(definition, Obj) and not definition.is_static:
+                for proto in definition.protos:
+                    owners.setdefault(proto.findex.value, definition)
+        code.__dict__["_method_owners"] = owners
+    owner = owners.get(func.findex.value)
+    if owner is not None and _in_override_chain(code, owner, code.partial_func_name(func)):
+        return None
+    return elem
+
+
 def _return_annotation(code: Bytecode, func: Function, ret_type: Type) -> str:
     """The declared return type of `func`: an erased array gets the element type its returns recover."""
     annotation = disasm._haxe_annotation(code, ret_type)
     if annotation == "Array<Dynamic>":
-        elem = function_return_elem_type(code, func)
+        elem = _typed_return_elem(code, func)
         if elem is not None:
             return f"Array<{disasm._haxe_annotation(code, elem)}>"
     return annotation
@@ -212,7 +234,7 @@ def _called_return_is_typed(call: IRCall, code: Bytecode) -> bool:
         call.call_type == IRCall.CallType.FUNC
         and isinstance(call.target, IRConst)
         and isinstance(call.target.value, Function)
-        and function_return_elem_type(code, call.target.value) is not None
+        and _typed_return_elem(code, call.target.value) is not None
     )
 
 
@@ -223,15 +245,26 @@ def _erased_array_into_typed(value_str: str, value: IRExpression, code: Bytecode
     if erased_cast is not None:
         # `(cast x : Array<Dynamic>)` ascribes the erased type; the declaration's own type is the target.
         return f"cast {erased_cast.group(1)}"
+    while isinstance(value, IRCast):
+        value = value.expr
     if strip(value_str).startswith("cast ") or not isinstance(value, (IRCall, IREnumField, IRLocal, IRField)):
         return value_str
     if isinstance(value, IRLocal) and value.array_elem_type is not None and not value.is_enum_binding:
         return value_str
     if disasm._haxe_annotation(code, value.get_type()) != "Array<Dynamic>":
         return value_str
-    if isinstance(value, IRCall) and _called_return_is_typed(value, code):
+    if isinstance(value, IRCall) and _called_return_is_typed(value, code) and not _is_map_read(value, code):
         return value_str
     return f"cast {value_str}"
+
+
+def _is_map_read(call: IRCall, code: Bytecode) -> bool:
+    """A `map.get(k)` (or other read of a std map/list): the container holds its values erased."""
+    target = call.target
+    if not (isinstance(target, IRConst) and isinstance(target.value, Function)):
+        return False
+    name = code.full_func_name(target.value)
+    return name.startswith("haxe.ds.") and name.rpartition(".")[2] in ("get", "pop", "first", "last")
 
 
 def _literal_type_annotation(expr: IRArrayLiteral, code: Bytecode) -> Optional[str]:
