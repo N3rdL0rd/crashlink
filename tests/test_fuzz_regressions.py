@@ -336,3 +336,9 @@ def test_map_fields_read_through_one_register_keep_their_own_value_types(tmp_pat
     # A class holding an Int-valued and an Array-valued map: the compiler reads both fields through
     # one register, which must not make them the same map.
     _behaves_like_the_original(tmp_path, "FuzzMapFieldsShareTemp")
+
+
+def test_constructor_call_after_a_conditional_that_leaves_one_arm(tmp_path: Path) -> None:
+    # From Dead Cells' DecisionHelper.createNode: the allocation is in the arm that goes on, its constructor call
+    # follows the join, because the argument is a conditional.
+    _behaves_like_the_original(tmp_path, "FuzzNewAcrossConditional")

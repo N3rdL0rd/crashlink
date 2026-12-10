@@ -3908,7 +3908,51 @@ class IRConstructorFolder(TraversingIROptimizer):
 
     TARGET_OPCODES = {"New"}
 
+    def _fold_across_conditional(self, block: IRBlock) -> bool:
+        """`if (c) { v = new X; .. } else { return }  X.__constructor__(v, args)`: the compiler
+        allocates `v` in the arm that goes on and calls the constructor once the arms have joined."""
+        statements = block.statements
+        for index, stmt in enumerate(statements):
+            if not isinstance(stmt, IRConditional):
+                continue
+            arms = [stmt.true_block, stmt.false_block]
+            live = [arm for arm in arms if arm is not None and not self._ends_the_flow(arm)]
+            if len(live) != 1 or len([arm for arm in arms if arm is None or self._ends_the_flow(arm)]) != 1:
+                continue
+            arm = live[0]
+            for k, inner in enumerate(arm.statements):
+                if not (
+                    isinstance(inner, IRAssign)
+                    and isinstance(inner.target, IRLocal)
+                    and isinstance(inner.expr, IRNew)
+                    and not inner.expr.constructor_args
+                ):
+                    continue
+                local = inner.target
+                if any(_mentions_local(later, local) for later in arm.statements[k + 1 :]):
+                    continue
+                if _mentions_local(stmt.condition, local):
+                    continue
+                for j in range(index + 1, len(statements)):
+                    ctor_args = self._match_constructor_call(statements[j], local)
+                    if ctor_args is not None:
+                        inner.expr.constructor_args = ctor_args
+                        inner.adopt(statements[j])
+                        del arm.statements[k]
+                        statements[j] = inner
+                        return True
+                    if _mentions_local(statements[j], local):
+                        break
+                break
+        return False
+
+    @staticmethod
+    def _ends_the_flow(block: IRBlock) -> bool:
+        return bool(block.statements) and isinstance(block.statements[-1], (IRReturn, IRThrow))
+
     def visit_block(self, block: IRBlock) -> None:
+        while self._fold_across_conditional(block):
+            pass
         made_change = True
         while made_change:
             made_change = False
