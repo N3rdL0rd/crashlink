@@ -330,6 +330,9 @@ def _closure_inline_body(helper_ir: IRFunction) -> Optional[Tuple[List[str], str
         return None
     if names and disasm._is_pos_infos(helper_ir.code, signature.args[-1].resolve(helper_ir.code).definition):
         names[-1] = "?" + names[-1]  # the compiler fills a position parameter in at each call
+    first = statements[0]
+    if isinstance(first, IRAssign) and isinstance(first.target, IRLocal) and first.target.name not in names:
+        return None  # a store into a local of its own needs the `var` a block gives it
     helper_ir._rendered_as_lambda = True
     for index, (value, const) in helper_ir.default_args.items():
         if index < len(names):
