@@ -120,6 +120,7 @@ from .naming import (
     _native_binding_name,
 )
 from .casts import (
+    _is_map_read,
     _is_int_kind,
     _TYPEKIND_NAMES,
     _NON_NULLABLE_KINDS,
@@ -185,6 +186,7 @@ from .hierarchy import (
     _type_variable_name,
     _own_type_variables,
     _erased_parameters,
+    _declared_by_interface,
     _in_override_chain,
 )
 from .strings import (
@@ -412,7 +414,7 @@ def _cast_erased_array(
             or isinstance(arg, (IREnumField, IRArrayAccess))
             # A constructor's array parameter is typed in the enum, which the array may not match.
             or (any_local and isinstance(arg, IRLocal) and arg.array_elem_type is None)
-            or (any_local and isinstance(arg, IRField))
+            or (any_local and isinstance(arg, (IRField, IRCall)))
             # A value of an erased container (a map's `get`), typed by the compiler's own cast.
             or (
                 isinstance(arg, IRCast)
@@ -733,18 +735,27 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
                 rendered[1 - skip] = f"cast {rendered[1 - skip]}"
     # An erased `Array<Dynamic>` handed to another class: its method may take the array with an element
     # type that class recovered, which this one can't see; an untyped cast takes the parameter's own.
-    if _calls_into_another_class(expr, code, ir_function):
-        declared = getattr(ir_function, "_local_types", {})
-        for i, arg in enumerate(call_args):
-            if not (i < len(params) and isinstance(params[i], Obj) and "Array" in disasm.type_name(code, signature.args[offset + i].resolve(code))):
-                continue
-            erased = (
-                declared.get(arg.name) == "Array<Dynamic>"
-                if isinstance(arg, IRLocal)
-                else isinstance(arg, IRField) and disasm._haxe_annotation(code, arg.get_type()) == "Array<Dynamic>"
+    foreign = _calls_into_another_class(expr, code, ir_function)
+    declared = getattr(ir_function, "_local_types", {})
+    for i, arg in enumerate(call_args):
+        if not (
+            i < len(params)
+            and isinstance(params[i], Obj)
+            and re.search(r"Array|List", disasm.type_name(code, signature.args[offset + i].resolve(code)))
+        ):
+            continue
+        if isinstance(arg, IRLocal):
+            # A value bound by an enum pattern has no declaration of its own: erased as well.
+            erased = foreign and declared.get(arg.name) in ("Array<Dynamic>", "haxe.ds.List<Dynamic>")
+            erased = erased or (arg.is_enum_binding and declared.get(arg.name) in (None, "Array<Dynamic>"))
+        else:
+            # A structure's field is erased wherever the call is.
+            from_structure = isinstance(arg, IRField) and isinstance(arg.target.get_type().definition, Virtual)
+            erased = (foreign or from_structure) and (
+                isinstance(arg, IRField) and disasm._haxe_annotation(code, arg.get_type()) == "Array<Dynamic>"
             )
-            if erased and not strip(rendered[i]).startswith(("cast ", "(cast ")):
-                rendered[i] = f"cast {rendered[i]}"
+        if erased and not strip(rendered[i]).startswith(("cast ", "(cast ")):
+            rendered[i] = f"cast {rendered[i]}"
     if isinstance(expr.target, IRConst) and isinstance(expr.target.value, Function):
         # Arguments of one type variable `T` must unify: of two different classes the call names
         # none, so Haxe takes the first as `T` and rejects the other. The first one stands as Dynamic.
@@ -2020,7 +2031,9 @@ def _render_expression(
                     if isinstance(ctor_sig.args[i + 1].resolve(code).definition, Dyn):
                         ctor_args[i] = _ascribe_literal_for_dynamic(a, ctor_args[i], code)
             for i, a in enumerate(expr.constructor_args):
-                ctor_args[i] = _cast_erased_array(a, ctor_args[i], ir_function, code)
+                ctor_args[i] = _cast_erased_array(
+                    a, ctor_args[i], ir_function, code, any_local=isinstance(a, IRCall)
+                )
             args_str = ", ".join(ctor_args)
             rendered = f"new {typeargs.refine_map(disasm.STD_WRAPPED.get(type_name) or disasm.type_to_haxe(type_name), getattr(expr, 'map_value', None))}{disasm.generic_arguments(code, expr.get_type())}({args_str})"
             owner = expr.get_type().definition
@@ -2538,9 +2551,14 @@ def _generate_statements(
                     # An erased array stored into a field whose array type was recovered.
                     owner = stmt.target.target.get_type().definition
                     if isinstance(owner, Obj):
-                        recovered = getattr(code, "_global_field_elem_types", {}).get(
-                            (owner.name.resolve(code), stmt.target.field_name)
-                        )
+                        recovered = None
+                        elem_types = getattr(code, "_global_field_elem_types", {})
+                        # The field may belong to a superclass, where its element type was recovered.
+                        walked: Optional[Obj] = owner
+                        while walked is not None and recovered is None:
+                            recovered = elem_types.get((walked.name.resolve(code), stmt.target.field_name))
+                            super_type = walked.super.resolve(code).definition if walked.super.value >= 0 else None
+                            walked = super_type if isinstance(super_type, Obj) and super_type is not walked else None
                         if recovered is not None and disasm._haxe_annotation(code, recovered) != "Dynamic":
                             value_str = f"cast {value_str}"
                 if isinstance(stmt.target, IRLocal) and (
@@ -2562,6 +2580,16 @@ def _generate_statements(
                         to_type.startswith("Array<") or from_type.startswith("Null<")
                     ) and to_type not in ("Dynamic", "") and from_type not in ("Dynamic", ""):
                         value_str = f"cast {value_str}"
+            if isinstance(stmt.target, IRLocal) and isinstance(copied, IRCall) and _is_map_read(copied, code):
+                # A map's own `get` hands back its value type, which the local may declare differently
+                # (a map of maps whose inner type was recovered at the use).
+                declared_target = getattr(ir_function, "_local_types", {}).get(stmt.target.name, "")
+                if (
+                    re.match(r"haxe\.ds\.\w+Map<", declared_target)
+                    and not declared_target.endswith("Dynamic>")
+                    and not strip(value_str).startswith(("cast ", "(cast "))
+                ):
+                    value_str = f"cast {value_str}"
             if isinstance(stmt.target, IRArrayAccess) and isinstance(stmt.target.array, IRLocal):
                 # A native array's element type is a structure; one with other fields only unifies
                 # through a cast (`hl.NativeArray<T>` is written with exactly `T`).
@@ -3764,10 +3792,16 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                     variable if arg_core_type.kind.value == Type.Kind.DYN.value else f"Array<{variable}>"
                 )
             elif i not in erased and i not in narrowed:
-                arg_haxe_type_name = typeargs.refine_map(
-                    arg_haxe_type_name,
-                    typeargs.value_type(code, ("r", func_core.findex.value, start_arg + i)),
-                )
+                if not (
+                    is_instance
+                    and containing is not None
+                    and containing.dynamic is not None
+                    and _declared_by_interface(code, containing.dynamic, func_name_str)
+                ):
+                    arg_haxe_type_name = typeargs.refine_map(
+                        arg_haxe_type_name,
+                        typeargs.value_type(code, ("r", func_core.findex.value, start_arg + i)),
+                    )
                 arg_haxe_type_name = interfaces.refine(
                     arg_haxe_type_name, code, ("r", func_core.findex.value, start_arg + i)
                 )
@@ -3798,7 +3832,13 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                 chained = (
                     is_instance
                     and containing is not None
-                    and _in_override_chain(code, containing.dynamic, func_name_str)
+                    and (
+                        _in_override_chain(code, containing.dynamic, func_name_str)
+                        or (
+                            containing.dynamic is not None
+                            and _declared_by_interface(code, containing.dynamic, func_name_str)
+                        )
+                    )
                 )
                 if (
                     arg_haxe_type_name == "Array<Dynamic>"

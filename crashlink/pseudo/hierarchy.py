@@ -215,6 +215,17 @@ def _find_receiver_local(class_name: str, ir_function: IRFunction, code: Bytecod
     return candidates[0] if candidates else None
 
 
+def _declared_by_interface(code: Bytecode, obj: Obj, method_name: str) -> bool:
+    """Whether an interface the class (or one of its superclasses) implements declares `method_name`.
+    An interface has no body to recover a parameter's type from, so the implementation spells it the
+    way the interface does."""
+    for current in _chain(code, obj):
+        for interface in typeinit.implemented(code, current):
+            if any(f.name.resolve(code) == method_name for f in interface.virtual.fields):
+                return True
+    return False
+
+
 def _ancestors(code: Bytecode, obj: Optional[Obj]) -> Iterator[Obj]:
     """`obj`'s super class, then its super's, and so on."""
     seen: Set[int] = set()
