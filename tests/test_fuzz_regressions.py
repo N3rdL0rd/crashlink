@@ -368,3 +368,9 @@ def test_store_into_an_array_field_of_another_object_grows_the_array(tmp_path: P
     # From Dead Cells' SpriteLib.sliceCustom: `g.frames[frame] = fd` was written through the backing native
     # array, past its end, once the grow guard in front of it was dropped.
     _behaves_like_the_original(tmp_path, "FuzzFieldArrayStore")
+
+
+def test_array_of_boxed_basic_values_is_not_declared_as_a_packed_array(tmp_path: Path) -> None:
+    # From Dead Cells' AttackData: `tags` holds boxed Bools (an ArrayObj), declared `Array<Bool>` it became
+    # a packed array and the stores through the object array corrupted it.
+    _behaves_like_the_original(tmp_path, "FuzzBoxedBasicArray")

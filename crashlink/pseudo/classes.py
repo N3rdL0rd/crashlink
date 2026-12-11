@@ -380,7 +380,7 @@ def _enum_pseudo(enum_def: "Enum", code: Bytecode, name: Optional[str] = None, p
             # An erased `Array<T>` parameter, typed by the arrays the image builds the constructor with.
             elem = disasm.erased_array_slots(code).get(("enum", id(enum_def), index, i))
             ptype_name = (
-                f"Array<{disasm._haxe_annotation(code, elem)}>"
+                f"Array<{disasm.boxed_element_annotation(code, elem)}>"
                 if elem is not None
                 else disasm._haxe_annotation(code, ptype)
             )
@@ -717,7 +717,7 @@ def _class_body(
             if field_type_haxe == "Array<Dynamic>":
                 elem_types = getattr(ir_class, "field_elem_types", {})
                 if field_name in elem_types:
-                    elem_haxe = disasm._haxe_annotation(code, elem_types[field_name])
+                    elem_haxe = disasm.boxed_element_annotation(code, elem_types[field_name])
                     field_type_haxe = f"Array<{elem_haxe}>"
             init = getattr(ir_class, "static_field_inits", {}).get(field_name)
             if init == STATIC_INIT_UNRECOVERABLE:
@@ -758,7 +758,7 @@ def _class_body(
             if field_type_haxe == "Array<Dynamic>":
                 elem_types = getattr(ir_class, "field_elem_types", {})
                 if field_name in elem_types:
-                    elem_haxe = disasm._haxe_annotation(code, elem_types[field_name])
+                    elem_haxe = disasm.boxed_element_annotation(code, elem_types[field_name])
                     field_type_haxe = f"Array<{elem_haxe}>"
             slot = generic.slot_in(ir_class.dynamic, ("field", id(ir_class.dynamic), field_name))
             if slot is not None:

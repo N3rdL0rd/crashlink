@@ -950,6 +950,13 @@ def recursive_typedefs(code: Bytecode) -> str:
     return "\n".join(lines)
 
 
+def boxed_element_annotation(code: Bytecode, typ: Type) -> str:
+    """The element type of an `Array<T>` that is an `ArrayObj`: a basic value stored there is boxed, which
+    `Null<T>` says (an `Array<Int>` would be the packed `ArrayBytes_Int` instead)."""
+    annotation = _haxe_annotation(code, typ)
+    return f"Null<{annotation}>" if annotation in ("Int", "Float", "Bool", "Single") else annotation
+
+
 def _haxe_annotation(code: Bytecode, typ: Type, *, native: bool = False, body: Optional[int] = None) -> str:
     """Render retained signatures, falling back to the existing erased type map.
 
@@ -964,7 +971,14 @@ def _haxe_annotation(code: Bytecode, typ: Type, *, native: bool = False, body: O
     def slot(key: ArraySlot, typ: Type) -> str:
         # An erased `Array<T>` with a recovered `T`: `Array<Dynamic>` would be an ArrayDyn.
         elem = slots.get(key) if _is_arrayobj(code, typ) else None
-        return f"Array<{render(elem)}>" if elem is not None else render(typ)
+        if elem is None:
+            return render(typ)
+        rendered = render(elem)
+        return (
+            f"Array<Null<{rendered}>>"
+            if rendered in ("Int", "Float", "Bool", "Single")
+            else f"Array<{rendered}>"
+        )
 
     recursive = recursive_structures(code)
     opened: List[Optional[int]] = [body]

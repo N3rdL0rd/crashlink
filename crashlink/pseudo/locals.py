@@ -1205,7 +1205,7 @@ def _declared_local_type(stmt: IRLocal) -> str:
     if stmt.native_map_class is not None:
         return stmt.native_map_class
     if stmt.array_elem_type is not None:
-        elem_haxe_type = disasm._haxe_annotation(stmt.code, stmt.array_elem_type)
+        elem_haxe_type = disasm.boxed_element_annotation(stmt.code, stmt.array_elem_type)
         return f"Array<{elem_haxe_type}>"
     type_name = disasm._haxe_annotation(stmt.code, stmt.get_type())
     if stmt.is_unsigned and type_name == "Int":

@@ -4157,7 +4157,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                 ):
                     elem_type = ir_func.locals[local_idx].array_elem_type
                     assert elem_type is not None  # narrowed by the guard above
-                    elem_haxe = disasm._haxe_annotation(code, elem_type)
+                    elem_haxe = disasm.boxed_element_annotation(code, elem_type)
                     arg_haxe_type_name = f"Array<{elem_haxe}>"
                 if arg_haxe_type_name == "Array<Dynamic>":
                     # Declared erased (it may be the base's declaration); an array passed on to a typed

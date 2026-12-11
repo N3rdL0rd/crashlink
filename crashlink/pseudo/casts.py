@@ -146,7 +146,7 @@ def _return_annotation(code: Bytecode, func: Function, ret_type: Type) -> str:
     if annotation == "Array<Dynamic>":
         elem = _typed_return_elem(code, func)
         if elem is not None:
-            return f"Array<{disasm._haxe_annotation(code, elem)}>"
+            return f"Array<{disasm.boxed_element_annotation(code, elem)}>"
     return annotation
 
 
