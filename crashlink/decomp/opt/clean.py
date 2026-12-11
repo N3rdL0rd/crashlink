@@ -1301,29 +1301,50 @@ class IRArrayGrowGuardEliminator(TraversingIROptimizer):
         block.statements = new_statements
 
     def _fold_backing_array(self, statements: List[IRStatement]) -> List[IRStatement]:
-        """`t = arr.array; t[i] = v` (what is left of a bracket write once its guard is gone) is
-        `arr[i] = v`: written through the backing array it would skip the growing the guard did."""
-        folded: List[IRStatement] = []
+        """`t = arr.array; ...; t[i] = v` (what is left of a bracket write once its guard is gone) is
+        `arr[i] = v`: written through the backing array it would skip the growing the guard did. The
+        statements between only compute the value, so the read of `arr.array` can move down to the store."""
+        folded = list(statements)
         index = 0
-        while index < len(statements):
-            stmt = statements[index]
-            following = statements[index + 1] if index + 1 < len(statements) else None
+        while index < len(folded):
+            stmt = folded[index]
             if (
                 isinstance(stmt, IRAssign)
                 and isinstance(stmt.target, IRLocal)
                 and isinstance(stmt.expr, IRField)
                 and stmt.expr.field_name == "array"
-                and isinstance(following, IRAssign)
-                and isinstance(following.target, IRArrayAccess)
-                and following.target.array == stmt.target
-                and _count_mentions(self.func.block, stmt.target) == 2
+                and stmt.target.reg_idx is not None
+                and stmt.target.reg_idx not in self.func._user_reg_indices
             ):
-                following.target.array = stmt.expr
-                following.adopt(stmt)
-                folded.append(following)
-                index += 2
-                continue
-            folded.append(stmt)
+                # The temp is the backing array of one write: nothing after it may read it, and the
+                # statements between only compute the value.
+                at = next(
+                    (
+                        k
+                        for k in range(index + 1, len(folded))
+                        if isinstance(folded[k], IRAssign)
+                        and isinstance(cast(IRAssign, folded[k]).target, IRArrayAccess)
+                        and cast(IRArrayAccess, cast(IRAssign, folded[k]).target).array == stmt.target
+                    ),
+                    None,
+                )
+                store = cast(IRAssign, folded[at]) if at is not None else None
+                if (
+                    store is not None
+                    and isinstance(store.target, IRArrayAccess)
+                    and all(
+                        _count_mentions(folded[k], stmt.target) == 0
+                        for k in range(index + 1, at or 0)
+                        if k != at
+                    )
+                    and all(_count_mentions(later, stmt.target) == 0 for later in folded[(at or 0) + 1 :])
+                    and _count_mentions(store.expr, stmt.target) == 0
+                    and _count_mentions(store.target.index, stmt.target) == 0
+                ):
+                    store.target.array = stmt.expr
+                    store.adopt(stmt)
+                    del folded[index]
+                    continue
             index += 1
         return folded
 
