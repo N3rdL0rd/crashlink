@@ -720,9 +720,15 @@ def _class_body(
                 if (
                     init is not None
                     and strip(init).startswith("(__anon_")
-                    and field_type_haxe.startswith("Array<")
+                    and (
+                        field_type_haxe.startswith("Array<")
+                        or (
+                            re.match(r"haxe\.ds\.\w+Map<", field_type_haxe)
+                            and not field_type_haxe.endswith("Dynamic>")
+                        )
+                    )
                 ):
-                    # The initializer's helper returns the erased array.
+                    # The initializer's helper returns the erased array or map.
                     init = f"cast {init}"
                 init_str = f" = {init}" if init is not None else ""
                 comment = ""

@@ -1409,6 +1409,26 @@ def _render_expression(
             # otherwise type the access statically, so keep the Dynamic cast. A read the compiler
             # typed itself (a method closure of a structure) is not one the cast belongs to.
             return f"({target_str} : Dynamic).{expr.field_name}"
+        element_of = (
+            expr.target.array
+            if isinstance(expr.target, IRArrayAccess)
+            else expr.target.target.target
+            if isinstance(expr.target, IRCall)
+            and isinstance(expr.target.target, IRField)
+            and expr.target.target.field_name in ("getDyn", "get")
+            else None
+        )
+        if (
+            isinstance(element_of, IRLocal)
+            and element_of.name in getattr(ir_function, "_generic_array_params", ())
+            and not target_str.startswith("(")
+        ) or (
+            target_type.kind.value == Type.Kind.DYN.value
+            and (isinstance(expr.target, IRArrayAccess) or re.fullmatch(r"\w+\[[^\[\]]+\]", target_str))
+            and not target_str.startswith("(")
+        ):
+            # An element of an array of a type variable is read as Dynamic: Haxe knows no field on `T`.
+            return f"({target_str} : Dynamic).{expr.field_name}"
         if type_name == "String" and expr.field_name == "bytes":
             return f"(@:privateAccess {target_str}.bytes)"
         # Public Array<T> hides the fields of its concrete HL representation.
@@ -2475,6 +2495,34 @@ def _generate_statements(
                 value_str = f"cast {value_str}"
             if type_str.startswith("Array<") and type_str != "Array<Dynamic>":
                 value_str = _erased_array_into_typed(value_str, stmt.expr, code)
+            declared_from = _strip_casts(stmt.expr)
+            if (
+                isinstance(declared_from, (IRField, IRLocal, IRBoundClosure))
+                and declared_from.get_type().kind.value == Type.Kind.FUN.value
+                and "Array<Dynamic>" in type_str
+                and re.fullmatch(r"[\w.]+", strip(value_str))
+            ):
+                # A method whose array parameters have an element type of their own, held as the erased
+                # function type the bytecode records.
+                value_str = f"cast {value_str}"
+            if (
+                isinstance(declared_from, IRCall)
+                and re.match(r"haxe\.ds\.\w+Map<", type_str)
+                and not type_str.endswith("Dynamic>")
+                and (
+                    _is_map_read(declared_from, code)
+                    # A user method returning a map: its own declaration is erased the same way.
+                    or (
+                        isinstance(declared_from.target, IRConst)
+                        and isinstance(declared_from.target.value, Function)
+                        and not _is_std_function(declared_from.target.value, code)
+                    )
+                )
+                and not strip(value_str).startswith(("cast ", "(cast "))
+            ):
+                # A map's own `get` hands back its value type, which the local declares differently
+                # (a map of maps whose inner type was recovered at the use).
+                value_str = f"cast {value_str}"
             if (
                 type_str == "Dynamic"
                 and (
@@ -2560,6 +2608,13 @@ def _generate_statements(
                         and not strip(value_str).startswith("cast ")
                     ):
                         value_str = f"cast {value_str}"  # two structure types are not each other
+                    elif (
+                        isinstance(_strip_casts(stmt.expr).get_type().definition, Virtual)
+                        and target_type not in ("", "Dynamic")
+                        and not target_type.startswith(("{", "CrashlinkStructs."))
+                        and not strip(value_str).startswith(("cast ", "(cast "))
+                    ):
+                        value_str = f"cast {value_str}"  # a structure is no class or interface
                 if (
                     isinstance(stmt.target, IRField)
                     and isinstance(stmt.expr, IRLocal)
@@ -2592,6 +2647,25 @@ def _generate_statements(
                             recovered is not None and disasm._haxe_annotation(code, recovered) != "Dynamic"
                         ):
                             value_str = f"cast {value_str}"
+                if (
+                    isinstance(stmt.target, IRField)
+                    and isinstance(stmt.expr, IRLocal)
+                    and stmt.expr.name in getattr(ir_function, "_erased_map_params", ())
+                    and not strip(value_str).startswith("cast ")
+                ):
+                    # A parameter an interface declares with an erased map, stored into a field that
+                    # recovered the map's value type.
+                    value_str = f"cast {value_str}"
+                if (
+                    isinstance(stmt.target, IRField)
+                    and isinstance(stmt.expr, IRField)
+                    and isinstance(stmt.expr.target.get_type().definition, Virtual)
+                    and disasm.type_name(code, stmt.expr.get_type()) == "hl.types.ArrayObj"
+                    and not strip(value_str).startswith("cast ")
+                ):
+                    value_str = (
+                        f"cast {value_str}"  # a structure's array field is erased; the class field's is not
+                    )
                 if isinstance(stmt.target, IRLocal) and (
                     stmt.target.array_elem_type is not None
                     or getattr(ir_function, "_local_types", {}).get(stmt.target.name, "Array<Dynamic>")
@@ -2992,10 +3066,16 @@ def _generate_statements(
             while isinstance(source, IRCast):  # a Dynamic-to-array cast prints as its operand
                 source = source.expr
             # An element of a field whose declaration says `Array<Dynamic>` is Dynamic as well.
-            from_erased_field = (
-                isinstance(source, IRArrayAccess)
-                and isinstance(source.array, IRField)
-                and disasm._haxe_annotation(code, source.array.get_type()) == "Array<Dynamic>"
+            from_erased_field = isinstance(source, IRArrayAccess) and (
+                (
+                    isinstance(source.array, IRField)
+                    and disasm._haxe_annotation(code, source.array.get_type()) == "Array<Dynamic>"
+                )
+                # An element of an erased local array (an array of arrays) is Dynamic as well.
+                or (
+                    isinstance(source.array, IRLocal)
+                    and getattr(ir_function, "_local_types", {}).get(source.array.name) == "Array<Dynamic>"
+                )
             )
             if (isinstance(source, (IRField, IRCall)) and _reads_through_dynamic(source, ir_function)) or (
                 isinstance(source, IRLocal) and source.name in getattr(ir_function, "_dynamic_names", ())
@@ -3835,6 +3915,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         )
         for i, arg_type_idx in enumerate(core_fun_type_def.args[start_arg:]):
             arg_core_type = arg_type_idx.resolve(code)
+            interface_erased = False
             arg_haxe_type_name = (
                 narrowed[i]
                 if i in narrowed
@@ -3860,6 +3941,8 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                         arg_haxe_type_name,
                         typeargs.value_type(code, ("r", func_core.findex.value, start_arg + i)),
                     )
+                else:
+                    interface_erased = True
                 arg_haxe_type_name = interfaces.refine(
                     arg_haxe_type_name, code, ("r", func_core.findex.value, start_arg + i)
                 )
@@ -3930,6 +4013,18 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             ):
                 # The compiler fills a `haxe.PosInfos` parameter in at each call, so it is optional.
                 param_name = "?" + param_name
+            if interface_erased and (arg_haxe_type_name or "").startswith("haxe.ds."):
+                erased_maps = getattr(ir_func, "_erased_map_params", None)
+                if erased_maps is None:
+                    erased_maps = set()
+                    setattr(ir_func, "_erased_map_params", erased_maps)
+                erased_maps.add(param_name)
+            if re.fullmatch(r"Array<T\d*>", arg_haxe_type_name or ""):
+                generic_arrays = getattr(ir_func, "_generic_array_params", None)
+                if generic_arrays is None:
+                    generic_arrays = set()
+                    setattr(ir_func, "_generic_array_params", generic_arrays)
+                generic_arrays.add(param_name)
             param_type_decl = f": {arg_haxe_type_name}" if arg_haxe_type_name else ""
             default = ir_func.default_args.get(local_idx)
             if default is not None:
