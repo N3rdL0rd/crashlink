@@ -972,7 +972,7 @@ def _compute_values(code: Bytecode) -> Dict[Node, str]:
             parts = [("r", findex, reg, g) for g in sorted(web_ids)]
             agreed = {result[part] for part in parts if part in result}
             # A part that is joined to others but recovered nothing is a map of unknown type.
-            unknown = any(part in parent and part not in result for part in parts)
+            unknown = any(part not in result for part in parts)
             if len(agreed) == 1 and not unknown:
                 result[("r", findex, reg)] = next(iter(agreed))
     return result
