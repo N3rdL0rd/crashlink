@@ -363,7 +363,30 @@ def _null_test(
     on an `Int`), and Haxe rejects the comparison on a static target: it's a constant."""
     if isinstance(expr, (IRLocal, IRConst)) and expr.get_type().kind.value in _NON_NULLABLE_KINDS:
         return "false" if op == "==" else "true"
-    return f"{_null_operand(expr, code, ir_function)} {op} null"
+    operand = _null_operand(expr, code, ir_function)
+    inner_basic = (
+        expr.expr if isinstance(expr, IRCast) and expr.get_type().kind.value == Type.Kind.NULL.value else None
+    )
+    if inner_basic is not None and inner_basic.get_type().kind.value in _NON_NULLABLE_KINDS:
+        # A basic value boxed to `Null<T>` and tested for null: the box is what the test is about.
+        basic = disasm._haxe_annotation(code, inner_basic.get_type())
+        if not strip(operand).startswith("(") and basic in ("Int", "Float", "Bool", "Single"):
+            operand = f"({operand} : Null<{basic}>)"
+    elif isinstance(expr, (IRArrayAccess, IRField)) and expr.get_type().kind.value in _NON_NULLABLE_KINDS:
+        # A basic value read out of a container, tested for null: the container hands it back boxed.
+        basic = disasm._haxe_annotation(code, expr.get_type())
+        if not strip(operand).startswith("(") and basic in ("Int", "Float", "Bool", "Single"):
+            operand = f"({operand} : Null<{basic}>)"
+    element = _strip_casts(expr) if expr is not None else None
+    if (
+        isinstance(element, (IRArrayAccess, IRCall))
+        and element.get_type().kind.value == Type.Kind.DYN.value
+        and re.fullmatch(r"[\w.]+\[.*\]", strip(operand))
+    ):
+        # An element read as Dynamic, tested for null: of a typed array of a basic type Haxe would
+        # reject the comparison.
+        operand = f"({operand} : Dynamic)"
+    return f"{operand} {op} null"
 
 
 def _float_beside_ternary(
@@ -2084,7 +2107,7 @@ def _render_expression(
                 ctor is not None
                 and expr.constructor_args
                 and isinstance(ctor_sig, Fun)
-                and len(ctor_sig.args) == len(expr.constructor_args) + 1
+                and len(ctor_sig.args) >= len(expr.constructor_args) + 1
             ):
                 # Optional basic parameters arrive as references, as for any call.
                 index = fIndex()
@@ -2095,6 +2118,8 @@ def _render_expression(
                     IRConst(code, IRConst.ConstType.FUN, idx=index),
                     [IRConst(code, IRConst.ConstType.NULL), *expr.constructor_args],
                 )
+                # Trailing optional arguments the program left out are not in the list: the parameters still line up.
+                setattr(ctor_call, "omitted_trailing", len(ctor_sig.args) - 1 - len(expr.constructor_args))
                 with_refs = _call_args(ctor_call, code, ir_function, skip=1)
                 if len(with_refs) == len(ctor_args):
                     ctor_args = [r if r != p else c for r, c, p in zip(with_refs, ctor_args, plain_args)]
@@ -3255,6 +3280,19 @@ def _generate_statements(
                     ):
                         # An element of an erased array is typed by the array's own structure, which the
                         # declared structure may differ from.
+                        val_str = f"cast {val_str}"
+                    signature = ir_function.func.type.resolve(code).definition
+                    if (
+                        isinstance(stmt.value, IRArrayAccess)
+                        and isinstance(stmt.value.array, IRLocal)
+                        and getattr(ir_function, "_local_types", {})
+                        .get(stmt.value.array.name, "")
+                        .startswith("Array<{")
+                        and isinstance(signature, Fun)
+                        and isinstance(signature.ret.resolve(code).definition, Virtual)
+                        and not strip(val_str).startswith(("cast ", "(cast "))
+                    ):
+                        # An element of an array of one structure returned as another: the two are not each other.
                         val_str = f"cast {val_str}"
                     output_lines.append(f"{indent}return {val_str};")
             else:
