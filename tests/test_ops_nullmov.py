@@ -131,3 +131,32 @@ static function main() { new Main().test(); }
     files, expected, actual, original, recompiled = roundtrip(tmp_path, source)
     assert actual == expected
     assert _ops(original, "Main.test") == _ops(recompiled, "Main.test")
+
+
+def test_older_haxe_versions_get_the_conditional_for_null_coalescing(tmp_path: Path) -> None:
+    source = """
+class Main {
+var s1: Null<Int> = null;
+var s2: Null<Int> = null;
+public function new() {}
+function test() {
+var r: Int = s1 ?? s2 ?? 1;
+Sys.println(r);
+}
+static function main() { new Main().test(); }
+}
+"""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Main.hx").write_text(source)
+    target = tmp_path / "original.hl"
+    result = subprocess.run(
+        ["haxe", "-cp", str(tmp_path / "src"), "-main", "Main", "-hl", str(target)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    code = Bytecode.from_path(str(target))
+    modern = project.export(code)["src/Main.hx"]
+    older = project.export(code, haxe_version=(4, 0))["src/Main.hx"]
+    assert "??" in modern
+    assert "??" not in older and "!= null ?" in older

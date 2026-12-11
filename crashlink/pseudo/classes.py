@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 from typing import Optional, List, Set, Dict, Tuple
+from . import render
 from .doc import strip
 from ..core import Bytecode, Obj, Function, Fun, Native, Enum, Packed, destaticify, Virtual
 from .. import disasm
@@ -134,6 +135,12 @@ def _closure_block_body(helper_ir: IRFunction) -> Optional[Tuple[List[str], str]
         return None
     base = len(lines[open_at]) - len(lines[open_at].lstrip()) + 4
     body = [line[base:] if line.startswith(" " * base) else line.lstrip() for line in lines[open_at + 1 : -1]]
+    if render.HAXE_VERSION < (4, 3) and strip(header.group(2) or "Void").strip() in ("", "Void"):
+        # Older compilers give an arrow function the type of its last expression, which a Void
+        # callback rejects (`Float should be Void`): an explicit `return;` ends it as Void.
+        last = next((line.strip() for line in reversed(body) if line.strip()), "")
+        if not last.startswith(("return", "throw")):
+            body.append("return;")
     indented = "\n".join(("    " + line) if line else line for line in body)
     return declared, "{\n" + indented + "\n}"
 

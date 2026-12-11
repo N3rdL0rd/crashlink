@@ -677,19 +677,29 @@ def export(
     code: Bytecode,
     stubs: bool = False,
     progress: Optional[Callable[[int, int], None]] = None,
+    haxe_version: Tuple[int, int] = (4, 3),
 ) -> Dict[str, str]:
-    """The project's files, by path relative to its root: `build.hxml` and `src/...`."""
+    """The project's files, by path relative to its root: `build.hxml` and `src/...`.
+
+    `haxe_version` is the compiler the project has to build with: older ones lack `??` (4.3) and
+    `Std.isOfType` (4.2), which are then written the way those versions take."""
     from . import pseudo
+    from .pseudo import render
 
     plan = layout(code)
     externs = pseudo.ProjectExterns()
     texts: Dict[int, str] = {}
     modules = sorted(plan.modules.values(), key=lambda m: m.dotted)
-    for done, module in enumerate(modules):
-        for declaration in module.declarations:
-            texts[id(declaration)] = _render(code, declaration, stubs, externs)
-        if progress is not None:
-            progress(done + 1, len(modules))
+    previous = render.HAXE_VERSION
+    render.HAXE_VERSION = haxe_version
+    try:
+        for done, module in enumerate(modules):
+            for declaration in module.declarations:
+                texts[id(declaration)] = _render(code, declaration, stubs, externs)
+            if progress is not None:
+                progress(done + 1, len(modules))
+    finally:
+        render.HAXE_VERSION = previous
     return _assemble(code, plan, texts, externs)
 
 

@@ -227,6 +227,10 @@ from .locals import (
 )
 
 
+HAXE_VERSION: Tuple[int, int] = (4, 3)
+"""The Haxe version the rendered source has to compile with: `a ?? b` needs 4.3, `Std.isOfType` 4.2."""
+
+
 def _render_typekind_comparison(
     left_expr: IRExpression,
     right_expr: IRExpression,
@@ -1404,7 +1408,13 @@ def _render_expression(
         if strip(value) == "null":
             # `null` is never a basic value, so the default is the whole expression.
             return default
-        return f"({value} ?? {default})"
+        if HAXE_VERSION >= (4, 3):
+            return f"({value} ?? {default})"
+        # `??` needs Haxe 4.3; a conditional reads the same on every 4.x. A value that is more than a
+        # variable or a field path is evaluated once, as the argument of a lambda.
+        if re.fullmatch(r"[\w.]+", strip(value)):
+            return f"({value} != null ? {value} : {default})"
+        return f"((coalesced) -> coalesced != null ? coalesced : {default})({value})"
 
     elif isinstance(expr, IRField):
         # Render the field base without render-time substitutions: substituting
@@ -1768,7 +1778,8 @@ def _render_expression(
                 and len(expr.args) == 2
             ):
                 cls = _expression_to_haxe(expr.args[0], code, ir_function)
-                return f"Std.isOfType({_expression_to_haxe(expr.args[1], code, ir_function)}, {cls})"
+                is_name = "isOfType" if HAXE_VERSION >= (4, 2) else "is"
+                return f"Std.{is_name}({_expression_to_haxe(expr.args[1], code, ir_function)}, {cls})"
 
         # An abstract's members are statics of its `_Impl_` class, which source can't
         # name: go back to the abstract's own syntax.

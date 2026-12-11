@@ -776,11 +776,17 @@ def project_main(argv: List[str]) -> None:
     parser.add_argument("file", help="Input .hl / .dat file")
     parser.add_argument("output", help="Folder to write the project into")
     parser.add_argument("--stubs", action="store_true", help="Stub every function body")
-    parser.add_argument("-N", "--no-constants", action="store_true", help="Skip constant resolution")
     parser.add_argument(
-        "-f", "--force", action="store_true", help="Write into the output folder even if it isn't empty"
+        "--haxe-version",
+        default="4.3",
+        metavar="MAJOR.MINOR",
+        help="The Haxe version the project has to compile with; older ones lack `??` (4.3) and Std.isOfType (4.2)",
     )
     args = parser.parse_args(argv)
+    try:
+        major, minor = (int(part) for part in args.haxe_version.split(".")[:2])
+    except ValueError:
+        parser.error("--haxe-version expects MAJOR.MINOR, e.g. 4.0")
     problem = _project_folder_problem(args.output)
     if problem and (os.path.isfile(args.output) or not args.force):
         print(
@@ -803,7 +809,7 @@ def project_main(argv: List[str]) -> None:
                 bar.update(done - bar.n)
         except ImportError:
             pass
-    files = project.export(code, stubs=args.stubs, progress=progress)
+    files = project.export(code, stubs=args.stubs, progress=progress, haxe_version=(major, minor))
     if bar is not None:
         bar.close()
     project.write(args.output, files)
