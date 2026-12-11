@@ -1564,6 +1564,7 @@ class IRArrayAccess(IRExpression):
                 "hl.types.ArrayBytes_Float": "F64",
                 "hl.types.ArrayBytes_Bool": "Bool",
                 "hl.types.ArrayBytes_hl_F32": "F32",
+                "hl.types.ArrayBytes_Single": "F32",
             }.get(name)
             if element is not None:
                 return _get_type_in_code(self.code, element)

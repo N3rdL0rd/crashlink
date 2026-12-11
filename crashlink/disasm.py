@@ -367,6 +367,7 @@ def type_to_haxe(type: str) -> str:
             "Float": "Float",
             "Bool": "Bool",
             "hl_F32": "Single",
+            "Single": "Single",
             "hl_UI16": "hl.UI16",
         }
         return f"Array<{element_map.get(suffix, 'Dynamic')}>"
