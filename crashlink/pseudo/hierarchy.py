@@ -450,6 +450,14 @@ def _narrowed_parameters(code: Bytecode, interface: typeinit.Interface, name: st
     index -> Haxe type. Only a leaf interface qualifies, one neither extending nor extended, so
     that its implementors are exactly the classes registered against it. A body that only throws
     (the stub Haxe generates for an abstract base) takes no part in the agreement."""
+    cache: Dict[Tuple[int, str], Dict[int, str]] = code.__dict__.setdefault("_narrowed_parameter_cache", {})
+    key = (id(interface), name)
+    if key not in cache:
+        cache[key] = _compute_narrowed_parameters(code, interface, name)
+    return cache[key]
+
+
+def _compute_narrowed_parameters(code: Bytecode, interface: typeinit.Interface, name: str) -> Dict[int, str]:
     member = next((f for f in interface.virtual.fields if f.name.resolve(code) == name), None)
     if member is None or interface.parents:
         return {}
@@ -479,13 +487,17 @@ def _narrowed_parameters(code: Bytecode, interface: typeinit.Interface, name: st
 
 def _subclasses(code: Bytecode, obj: Obj) -> List[Obj]:
     """Every class that extends `obj`, directly or through a chain of super classes."""
-    return [
-        definition
-        for t in code.types
-        if isinstance(definition := t.definition, Obj)
-        and definition is not obj
-        and any(ancestor is obj for ancestor in _chain(code, definition))
-    ]
+    children: Optional[Dict[int, List[Obj]]] = getattr(code, "_subclass_index", None)
+    if children is None:
+        # Every class listed under each of its ancestors, once for the whole image.
+        children = {}
+        for t in code.types:
+            definition = t.definition
+            if isinstance(definition, Obj):
+                for ancestor in _ancestors(code, definition):
+                    children.setdefault(id(ancestor), []).append(definition)
+        setattr(code, "_subclass_index", children)
+    return [definition for definition in children.get(id(obj), ()) if definition is not obj]
 
 
 def _narrowed_method_parameters(code: Bytecode, dynamic: Optional[Obj], method_name: str) -> Dict[int, str]:
