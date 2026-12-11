@@ -5,7 +5,7 @@ The rendering core: expression and statement rendering (one mutually recursive u
 from __future__ import annotations
 
 import re
-from typing import Optional, List, Set, Dict, Tuple, cast, Any
+from typing import Optional, List, Set, Dict, Tuple, cast, Any, Iterator
 from .annotate import annotate_expression, annotate_type
 from .doc import OPEN, CLOSE, mark, marking, strip
 from .symbols import SymbolRef
@@ -3795,6 +3795,67 @@ def _propagate_nested_array_types(
             local_types[source] = f"Array<{inner_type}>"
 
 
+def _rename_locals_shadowing_parameters(ir_func: IRFunction) -> None:
+    """A loop variable that carries a parameter's debug name (`for (p in ...)` beside the parameter `p`)
+    is its own variable; declared at the top of the function it would hide the parameter for the
+    whole body, so it gets a name of its own."""
+    signature = ir_func.func.type.resolve(ir_func.code).definition
+    if not isinstance(signature, Fun):
+        return
+    count = len(signature.args)
+    params = {
+        local.name
+        for local in ir_func.all_locals
+        if local.reg_idx is not None and local.reg_idx < count and local.name != "this"
+    }
+    loop_registers: Dict[str, Set[int]] = {}
+    seen: Set[int] = set()
+    pending: List[IRStatement] = [ir_func.block]
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        pending.extend(node.get_children())
+        if isinstance(node, (IRForEachLoop, IRIntRangeLoop)):
+            elem = node.elem
+            if elem.reg_idx is not None and elem.reg_idx >= count and elem.name in params:
+                loop_registers.setdefault(elem.name, set()).add(elem.reg_idx)
+    if not loop_registers:
+        return
+    taken = {local.name for local in ir_func.all_locals}
+    for name, registers in loop_registers.items():
+        for reg in sorted(registers):
+            number = 2
+            while f"{name}{number}" in taken:
+                number += 1
+            new_name = f"{name}{number}"
+            taken.add(new_name)
+            for local in ir_func.all_locals:
+                if local.reg_idx == reg and local.name == name:
+                    local.name = new_name
+            for node in _walk_locals(ir_func.block):
+                if node.reg_idx == reg and node.name == name:
+                    node.name = new_name
+
+
+def _walk_locals(root: IRStatement) -> Iterator[IRLocal]:
+    """Every IRLocal object in the tree, including a loop's element and a catch's binding."""
+    seen: Set[int] = set()
+    pending: List[IRStatement] = [root]
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        pending.extend(node.get_children())
+        for value in vars(node).values():
+            if isinstance(value, IRLocal):
+                yield value
+            elif isinstance(value, list):
+                yield from (v for v in value if isinstance(v, IRLocal))
+
+
 def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int, int]]:
     """Like _generate_function_pseudo, but also returns an opcode→line map (body-relative)."""
     code: Bytecode = ir_func.code
@@ -4107,6 +4168,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     # pre-declared at the top of the function to avoid Haxe block-scoping errors
     # (the variable would otherwise be undefined at the point of first *use*).
     _separate_unrelated_same_names(ir_func.block)
+    _rename_locals_shadowing_parameters(ir_func)
     local_types = _collect_locals(ir_func.block)
     # A name the function gives several types is declared Dynamic.
     setattr(ir_func, "_declared_dynamic", {name for name, kind in local_types.items() if kind == "Dynamic"})
