@@ -991,7 +991,7 @@ def _haxe_annotation(code: Bytecode, typ: Type, *, native: bool = False, body: O
                     for i, arg in enumerate(definition.args):
                         arg_def = arg.resolve(code).definition
                         if isinstance(arg_def, Ref):
-                            args[i] = "?" + render(arg_def.type.resolve(code))
+                            args[i] = f"?Null<{render(arg_def.type.resolve(code))}>"
                 if key in callbacks:
                     args[1] = "?" + args[1]
                 elif args and not native and id(definition.args[-1].resolve(code).definition) in positions:
