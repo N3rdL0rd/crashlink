@@ -1143,6 +1143,13 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                     i += 1
                     continue
 
+                # `x = x - 1; if (0 >= x) ...` updates a variable that outlives the test (the next trip
+                # round a loop reads it again): folding the update into the condition drops it.
+                if _ScopedLocalLifetime(self.func.block).reads(expr_to_inline, assigned_local):
+                    new_statements.append(current_stmt)
+                    i += 1
+                    continue
+
                 if i + 1 < len(block.statements):
                     next_stmt = block.statements[i + 1]
 

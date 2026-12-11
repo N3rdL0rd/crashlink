@@ -374,3 +374,46 @@ def test_array_of_boxed_basic_values_is_not_declared_as_a_packed_array(tmp_path:
     # From Dead Cells' AttackData: `tags` holds boxed Bools (an ArrayObj), declared `Array<Bool>` it became
     # a packed array and the stores through the object array corrupted it.
     _behaves_like_the_original(tmp_path, "FuzzBoxedBasicArray")
+
+
+def test_countdown_loop_condition_keeps_its_decrement(tmp_path: Path) -> None:
+    # From Dead Cells' hxbit unserializers (compiled without debug names): `while (--n > 0)` over a counter
+    # nothing else reads lost its `n--`, so the loop read entries past the end of the map.
+    if not shutil.which("haxe"):
+        pytest.skip("requires Haxe")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Main.hx").write_text(
+        """
+class Main {
+	static function count():Int return 5;
+	static function main() {
+		var len = count();
+		var n = len;
+		var out = [];
+		if (len == 0) {
+			out.push(-1);
+		} else {
+			while (--n > 0) {
+				out.push(7);
+			}
+		}
+		Sys.println(out.join(","));
+	}
+}
+"""
+    )
+    target = tmp_path / "original.hl"
+    result = subprocess.run(
+        ["haxe", "-cp", str(tmp_path / "src"), "-main", "Main", "-hl", str(target)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    code = Bytecode.from_path(str(target))
+    for func in code.functions:
+        func.has_debug = False
+        func.debuginfo = None
+        func.assigns = None
+        func.nassigns = None
+    text = project.export(code)["src/Main.hx"]
+    assert "- 1 <= 0" not in text and "--;" in text
