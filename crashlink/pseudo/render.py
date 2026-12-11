@@ -656,6 +656,10 @@ _ENUM_ABSTRACT_PARAMS: Dict[str, Tuple[int, ...]] = {
 }
 
 
+def _is_null_const(expr: IRExpression) -> bool:
+    return isinstance(expr, IRConst) and expr.const_type == IRConst.ConstType.NULL
+
+
 def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], skip: int = 0) -> List[str]:
     """Rendered arguments of a call. HL passes an optional basic argument as an
     `hl.Ref` (null when omitted); Haxe source leaves an omitted trailing one out, and
@@ -839,6 +843,16 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             rendered[i] = _expression_to_haxe(made.target, code, ir_function)
         elif not isinstance(params[i], Ref):
             rendered[i] = f"{rendered[i]}.get()"
+    # A run of trailing nulls that holds an omitted optional basic argument is all omitted: the others
+    # in it are optional too, since source can't skip an argument to give a later one.
+    run_start = len(rendered)
+    while run_start > 0 and run_start <= len(params) and _is_null_const(call_args[run_start - 1]):
+        run_start -= 1
+    first_ref = next(
+        (k for k in range(run_start, len(rendered)) if k < len(params) and isinstance(params[k], Ref)), None
+    )
+    if first_ref is not None:
+        del rendered[first_ref:]
     while rendered:
         last = call_args[len(rendered) - 1]
         if not (
@@ -848,6 +862,17 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         ):
             break
         rendered.pop()
+
+    # An omitted optional basic argument that later arguments follow: the callee's own default stands in
+    # for it, since `null` is not accepted for a basic type.
+    if isinstance(expr.target, IRConst) and isinstance(expr.target.value, Function):
+        callee_defaults = overriding_default_arg_regs(code, expr.target.value)
+        for k in range(len(rendered)):
+            if not (_is_null_const(call_args[k]) and k < len(params) and isinstance(params[k], Ref)):
+                continue
+            entry = callee_defaults.get(skip + k)
+            if entry is not None and optional_basic_name(code, params[k]):
+                rendered[k] = _expression_to_haxe(default_arg_value(code, entry[1]), code, ir_function)
 
     # An omitted optional argument before required ones is left out too, which Haxe resolves
     # by type; `null` is not accepted for a basic type. Only when no later argument could be
