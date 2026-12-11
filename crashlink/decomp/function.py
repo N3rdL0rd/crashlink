@@ -3652,7 +3652,7 @@ def _collect_static_field_inits(code: Bytecode) -> Dict[int, Dict[str, str]]:
         return cache
     result: Dict[int, Dict[str, str]] = {}
     field_refs: Dict[int, Dict[str, Set[str]]] = {}
-    arith_syms = {"Add": "+", "Sub": "-", "Mul": "*", "Div": "/"}
+    arith_syms = {"Add": "+", "Sub": "-", "Mul": "*", "Div": "/", "SDiv": "/"}
     # preset string-literal globals (from the bytecode constants table) resolve to a value
     # even though they're loaded via GetGlobal rather than the String opcode
     const_strings: Dict[int, str] = {}
@@ -3674,6 +3674,11 @@ def _collect_static_field_inits(code: Bytecode) -> Dict[int, Dict[str, str]]:
         reg_value: Dict[int, str] = {}
         reg_refs: Dict[int, Set[str]] = {}
         reg_global: Dict[int, int] = {}
+        # A register holding the value read from a static field: (class, field, read number), copies share it.
+        static_read: Dict[int, Tuple[int, str, int]] = {}
+        # A static-read register stepped by `Incr`/`Decr`, waiting for the store of the new value back.
+        pending_step: Dict[int, Tuple[Tuple[int, str, int], int]] = {}
+        reads_made = 0
         pending_new: Dict[int, str] = {}
         empty_array_regs: Set[int] = set()
         # anonymous-struct literals under construction: reg -> {field: (value, refs)} in write order
@@ -3688,8 +3693,16 @@ def _collect_static_field_inits(code: Bytecode) -> Dict[int, Dict[str, str]]:
         bytes_builds: Dict[int, Tuple[int, Dict[int, Tuple[str, str, Set[str]]]]] = {}
         for op in entry.ops:
             dst: Any = op.df.get("dst")
+            stepped_read = None
             if dst is not None:
+                stepped_read = static_read.pop(dst.value, None)
+                pending_step.pop(dst.value, None)
                 bytes_builds.pop(dst.value, None)
+                if not (op.op == "Call1" and op.df["arg0"].value == dst.value):
+                    # A register the compiler recycled must not still count as the empty/partial array
+                    # an earlier literal left in it (the wrapper call consumes it, then rewrites it).
+                    empty_array_regs.discard(dst.value)
+                    array_builds.pop(dst.value, None)
                 pending_new.pop(dst.value, None)
                 virtual_builds.pop(dst.value, None)
                 ref_of.pop(dst.value, None)
@@ -3704,6 +3717,8 @@ def _collect_static_field_inits(code: Bytecode) -> Dict[int, Dict[str, str]]:
                 pending_new.clear()
                 virtual_builds.clear()
                 ref_of.clear()
+                static_read.clear()
+                pending_step.clear()
                 continue
             if op.op in ("Int", "Float"):
                 try:
@@ -3740,10 +3755,17 @@ def _collect_static_field_inits(code: Bytecode) -> Dict[int, Dict[str, str]]:
                     reg_value[dst.value] = str(value)
                 except (KeyError, ValueError):
                     reg_value.pop(dst.value, None)
+                    if stepped_read is not None and op.op != "Shl":
+                        pending_step[dst.value] = (stepped_read, 1 if op.op == "Incr" else -1)
                 reg_refs.pop(dst.value, None)
             elif op.op in arith_syms:
                 a, b = op.df["a"].value, op.df["b"].value
-                if a in reg_value and b in reg_value:
+                # `SDiv` of two Ints is integer division, which `/` is not: only a Float quotient is `a / b`.
+                int_division = op.op == "SDiv" and entry.regs[dst.value].resolve(code).kind.value not in (
+                    Type.Kind.F64.value,
+                    Type.Kind.F32.value,
+                )
+                if a in reg_value and b in reg_value and not int_division:
                     reg_value[dst.value] = f"({reg_value[a]} {arith_syms[op.op]} {reg_value[b]})"
                     reg_refs[dst.value] = reg_refs.get(a, set()) | reg_refs.get(b, set())
                 else:
@@ -3780,6 +3802,8 @@ def _collect_static_field_inits(code: Bytecode) -> Dict[int, Dict[str, str]]:
                         reg_refs.pop(dst.value, None)
                     if src in virtual_builds:
                         virtual_builds[dst.value] = virtual_builds[src]
+                    if src in static_read and src != dst.value:
+                        static_read[dst.value] = static_read[src]
                 else:
                     reg_value.pop(dst.value, None)
                     reg_refs.pop(dst.value, None)
@@ -4092,9 +4116,20 @@ def _collect_static_field_inits(code: Bytecode) -> Dict[int, Dict[str, str]]:
                             elems[idx] = (reg_value[src_reg], reg_refs.get(src_reg, set()))
             elif op.op == "GetGlobal":
                 gi = op.df["global"].value
+                enum_const = _cached_enum_global_map(code).get(gi)
                 if gi in const_strings:
                     reg_value[dst.value] = const_strings[gi]
                     reg_refs.pop(dst.value, None)
+                elif enum_const is not None:
+                    # A parameterless enum constructor, spelled with its enum.
+                    enum_def = enum_const[1].resolve(code).definition
+                    if isinstance(enum_def, Enum):
+                        enum_name = destaticify(disasm._enum_name(code, enum_def))
+                        reg_value[dst.value] = f"{enum_name}.{enum_const[0]}"
+                        reg_refs[dst.value] = {enum_name}
+                    else:
+                        reg_value.pop(dst.value, None)
+                        reg_refs.pop(dst.value, None)
                 else:
                     reg_value.pop(dst.value, None)
                     reg_refs.pop(dst.value, None)
@@ -4120,19 +4155,17 @@ def _collect_static_field_inits(code: Bytecode) -> Dict[int, Dict[str, str]]:
                             fname = field_core.name.resolve(code)
                             field_dict = result.get(id(defn), {})
                             if fname in field_dict:
-                                known = field_dict[fname]
-                                if known != STATIC_INIT_UNRECOVERABLE:
-                                    # reference the field itself rather than inlining its init
-                                    # expression: inlining would re-run any side effects (e.g. a
-                                    # call) that already ran once when that field was initialized
-                                    owner_name = destaticify(defn.name.resolve(code))
-                                    reg_value[dst.value] = f"{owner_name}.{fname}"
-                                    reg_refs[dst.value] = {owner_name} | field_refs.get(id(defn), {}).get(
-                                        fname, set()
-                                    )
-                                else:
-                                    reg_value.pop(dst.value, None)
-                                    reg_refs.pop(dst.value, None)
+                                # reference the field itself rather than inlining its init
+                                # expression: inlining would re-run any side effects (e.g. a
+                                # call) that already ran once when that field was initialized;
+                                # a field whose own init could not be recovered is still a valid read
+                                owner_name = destaticify(defn.name.resolve(code))
+                                reg_value[dst.value] = f"{owner_name}.{fname}"
+                                reads_made += 1
+                                static_read[dst.value] = (id(defn), fname, reads_made)
+                                reg_refs[dst.value] = {owner_name} | field_refs.get(id(defn), {}).get(
+                                    fname, set()
+                                )
                             else:
                                 # field not yet assigned in scan order (forward reference, same
                                 # or later class): reads the type's zero/default value at runtime
@@ -4174,6 +4207,16 @@ def _collect_static_field_inits(code: Bytecode) -> Dict[int, Dict[str, str]]:
                         if isinstance(defn, Obj):
                             field_core = op.df["field"].resolve_obj(code, defn)
                             fname = field_core.name.resolve(code)
+                            step = pending_step.pop(src_reg, None)
+                            if step is not None and step[0][:2] == (id(defn), fname):
+                                # `x = f++`: the registers that copied the old value stand for the
+                                # post-step expression, the store back is that step itself.
+                                suffix = "++" if step[1] > 0 else "--"
+                                owner_name = destaticify(defn.name.resolve(code))
+                                for other, token in static_read.items():
+                                    if token == step[0]:
+                                        reg_value[other] = f"{owner_name}.{fname}{suffix}"
+                                continue
                             value = reg_value.get(src_reg, STATIC_INIT_UNRECOVERABLE)
                             result.setdefault(id(defn), {})[fname] = value
                             field_refs.setdefault(id(defn), {})[fname] = reg_refs.get(src_reg, set())

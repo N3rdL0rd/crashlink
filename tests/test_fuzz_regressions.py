@@ -356,3 +356,9 @@ def test_loop_bound_call_runs_once(tmp_path: Path) -> None:
     # From Dead Cells' hxd.fmt.pak.Reader.readFile: `for (i in 0...input.readInt32())` evaluates its bound once,
     # the temp holding it was folded into the loop condition, which read the stream again on every iteration.
     _behaves_like_the_original(tmp_path, "FuzzLoopBoundCall")
+
+
+def test_static_initializers_that_step_counters_and_reuse_registers(tmp_path: Path) -> None:
+    # From Dead Cells' Const (`static var DP_BACK = _uniq++`, all of them 0 after recompiling) and hxsl.Printer
+    # (`SWIZ = ["x", "y", "z", "w"]` recompiled as `[]`, which printed every swizzle as null).
+    _behaves_like_the_original(tmp_path, "FuzzStaticCounters")
