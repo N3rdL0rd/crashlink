@@ -35,7 +35,7 @@ For anything that doesn't need a live session, there are subcommands that run on
 | `inlines` | Find function bodies the compiler inlined, with their parameter types and per-site constants (`--at File.hx:line`, `--func <findex>`) |
 | `db` | Inspect a `.cldb` debug-info database (`db info`, `db check`, `db renames`, `db comments`) |
 | `hlasm` | Write a whole bytecode image as `.hlasm` source (see [Writing HashLink Bytecode by Hand](/hlasm)) |
-| `project` | Export a whole image as a Haxe project that compiles with `haxe build.hxml`: bodies decompiled, or stubbed with `--stubs` |
+| `project` | Export a whole image as a Haxe project that compiles with `haxe build.hxml`: bodies decompiled, or stubbed with `--stubs` |. `--haxe-version 4.0` writes source an older compiler accepts (no `??`, `Std.is`)
 | `hlc` | Transpile bytecode to C, optionally build it (`--build`) |
 | `mcp` | Run crashlink as an MCP server |
 | `gui` | Launch the graphical bytecode inspector |
