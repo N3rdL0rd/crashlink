@@ -350,3 +350,9 @@ def test_arrays_passed_to_an_overridden_method_keep_their_own_types(tmp_path: Pa
     # From Dead Cells' MapBuilder: a call through the vtable passes its arguments without the receiver, which
     # lined an Array<Bool> up with the Array<Room> parameter before it.
     _behaves_like_the_original(tmp_path, "FuzzVirtualCallArrays")
+
+
+def test_loop_bound_call_runs_once(tmp_path: Path) -> None:
+    # From Dead Cells' hxd.fmt.pak.Reader.readFile: `for (i in 0...input.readInt32())` evaluates its bound once,
+    # the temp holding it was folded into the loop condition, which read the stream again on every iteration.
+    _behaves_like_the_original(tmp_path, "FuzzLoopBoundCall")

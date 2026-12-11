@@ -3209,6 +3209,12 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                             free_locals.discard(f"reg:{next_stmt.target.reg_idx}")
                         if (
                             self._stmt_contains_local(next_stmt, temp_local)
+                            # A loop condition re-runs every iteration; real work (a call, arithmetic)
+                            # hoisted into it would run once per iteration instead of once.
+                            and not (
+                                isinstance(next_stmt, (IRWhileLoop, IRPrimitiveLoop))
+                                and self._has_nontrivial_computation(expr_to_inline)
+                            )
                             and not (
                                 self._has_nontrivial_computation(expr_to_inline)
                                 and (
