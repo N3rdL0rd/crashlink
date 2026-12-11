@@ -362,3 +362,9 @@ def test_static_initializers_that_step_counters_and_reuse_registers(tmp_path: Pa
     # From Dead Cells' Const (`static var DP_BACK = _uniq++`, all of them 0 after recompiling) and hxsl.Printer
     # (`SWIZ = ["x", "y", "z", "w"]` recompiled as `[]`, which printed every swizzle as null).
     _behaves_like_the_original(tmp_path, "FuzzStaticCounters")
+
+
+def test_store_into_an_array_field_of_another_object_grows_the_array(tmp_path: Path) -> None:
+    # From Dead Cells' SpriteLib.sliceCustom: `g.frames[frame] = fd` was written through the backing native
+    # array, past its end, once the grow guard in front of it was dropped.
+    _behaves_like_the_original(tmp_path, "FuzzFieldArrayStore")

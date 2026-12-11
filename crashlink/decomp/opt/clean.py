@@ -1267,6 +1267,7 @@ class IRArrayGrowGuardEliminator(TraversingIROptimizer):
 
     def visit_block(self, block: IRBlock) -> None:
         new_statements = []
+        guard_removed = False
 
         for stmt in block.statements:
             if isinstance(stmt, IRConditional) and not (stmt.false_block and stmt.false_block.statements):
@@ -1291,10 +1292,40 @@ class IRArrayGrowGuardEliminator(TraversingIROptimizer):
                 ):
                     if DEBUG:
                         dbg_print(f"IRArrayGrowGuardEliminator: Removing __expand guard: {stmt}")
+                    guard_removed = True
                     continue
             new_statements.append(stmt)
 
+        if guard_removed:
+            new_statements = self._fold_backing_array(new_statements)
         block.statements = new_statements
+
+    def _fold_backing_array(self, statements: List[IRStatement]) -> List[IRStatement]:
+        """`t = arr.array; t[i] = v` (what is left of a bracket write once its guard is gone) is
+        `arr[i] = v`: written through the backing array it would skip the growing the guard did."""
+        folded: List[IRStatement] = []
+        index = 0
+        while index < len(statements):
+            stmt = statements[index]
+            following = statements[index + 1] if index + 1 < len(statements) else None
+            if (
+                isinstance(stmt, IRAssign)
+                and isinstance(stmt.target, IRLocal)
+                and isinstance(stmt.expr, IRField)
+                and stmt.expr.field_name == "array"
+                and isinstance(following, IRAssign)
+                and isinstance(following.target, IRArrayAccess)
+                and following.target.array == stmt.target
+                and _count_mentions(self.func.block, stmt.target) == 2
+            ):
+                following.target.array = stmt.expr
+                following.adopt(stmt)
+                folded.append(following)
+                index += 2
+                continue
+            folded.append(stmt)
+            index += 1
+        return folded
 
 
 class IRArrayObjBoundsCheckCollapser(TraversingIROptimizer):
@@ -4139,6 +4170,10 @@ class IRConstructorFolder(TraversingIROptimizer):
         if expr == local:
             return True
         return any(self._expr_uses_local(child, local) for child in expr.get_children())
+
+
+def _count_mentions(stmt: IRStatement, local: IRLocal) -> int:
+    return (1 if stmt == local else 0) + sum(_count_mentions(child, local) for child in stmt.get_children())
 
 
 def _mentions_local(stmt: IRStatement, local: IRLocal) -> bool:
