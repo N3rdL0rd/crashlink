@@ -88,6 +88,7 @@ from ..decomp import (
 )
 from ..decomp.ir import IREnumPattern, IRInlineCall, basic_type_of_global
 from ..decomp.opt.clean import (
+    default_arg_regs,
     default_arg_value,
     nullable_basic_name,
     optional_basic_name,
@@ -843,16 +844,6 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             rendered[i] = _expression_to_haxe(made.target, code, ir_function)
         elif not isinstance(params[i], Ref):
             rendered[i] = f"{rendered[i]}.get()"
-    # A run of trailing nulls that holds an omitted optional basic argument is all omitted: the others
-    # in it are optional too, since source can't skip an argument to give a later one.
-    run_start = len(rendered)
-    while run_start > 0 and run_start <= len(params) and _is_null_const(call_args[run_start - 1]):
-        run_start -= 1
-    first_ref = next(
-        (k for k in range(run_start, len(rendered)) if k < len(params) and isinstance(params[k], Ref)), None
-    )
-    if first_ref is not None:
-        del rendered[first_ref:]
     while rendered:
         last = call_args[len(rendered) - 1]
         if not (
@@ -866,13 +857,16 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
     # An omitted optional basic argument that later arguments follow: the callee's own default stands in
     # for it, since `null` is not accepted for a basic type.
     if isinstance(expr.target, IRConst) and isinstance(expr.target.value, Function):
-        callee_defaults = overriding_default_arg_regs(code, expr.target.value)
+        callee_defaults = {
+            reg: found[1] for reg, found in overriding_default_arg_regs(code, expr.target.value).items()
+        }
+        callee_defaults.update(default_arg_regs(code, expr.target.value))
         for k in range(len(rendered)):
             if not (_is_null_const(call_args[k]) and k < len(params) and isinstance(params[k], Ref)):
                 continue
             entry = callee_defaults.get(skip + k)
             if entry is not None and optional_basic_name(code, params[k]):
-                rendered[k] = _expression_to_haxe(default_arg_value(code, entry[1]), code, ir_function)
+                rendered[k] = _expression_to_haxe(default_arg_value(code, entry), code, ir_function)
 
     # An omitted optional argument before required ones is left out too, which Haxe resolves
     # by type; `null` is not accepted for a basic type. Only when no later argument could be
@@ -1427,6 +1421,14 @@ def _render_expression(
                 code,
                 ir_function,
             )
+        if (
+            isinstance(target_type.definition, Virtual)
+            and not any(f.name.resolve(code) == expr.field_name for f in target_type.definition.fields)
+            and not target_str.startswith("(")
+        ):
+            # A field the structure type does not declare (one the program adds to its rows by name) is
+            # reached through Dynamic.
+            return f"({target_str} : Dynamic).{expr.field_name}"
         if expr.dynamic and (
             isinstance(target_type.definition, Obj) or disasm.type_name(code, expr.get_type()) == "Dyn"
         ):
@@ -1449,7 +1451,7 @@ def _render_expression(
             and not target_str.startswith("(")
         ) or (
             target_type.kind.value == Type.Kind.DYN.value
-            and (isinstance(expr.target, IRArrayAccess) or re.fullmatch(r"\w+\[[^\[\]]+\]", target_str))
+            and (isinstance(expr.target, IRArrayAccess) or re.fullmatch(r"[\w.]+\[[^\[\]]+\]", target_str))
             and not target_str.startswith("(")
         ):
             # An element of an array of a type variable is read as Dynamic: Haxe knows no field on `T`.
@@ -2066,10 +2068,24 @@ def _render_expression(
             return f"haxe.Int64.make({', '.join(_expression_to_haxe(a, code, ir_function) for a in expr.constructor_args)})"
         else:
             ctor_args = [_expression_to_haxe(a, code, ir_function) for a in expr.constructor_args]
+            plain_args = list(ctor_args)
             ctor_owner = expr.get_type().definition
             ctor = _find_constructor(code, ctor_owner) if isinstance(ctor_owner, Obj) else None
             ctor_sig = ctor.type.resolve(code).definition if ctor is not None else None
-            if ctor is not None and expr.constructor_args and isinstance(ctor_sig, Fun):
+            if isinstance(ctor_sig, Fun) and len(ctor_sig.args) == len(expr.constructor_args) + 1:
+                for i, a in enumerate(expr.constructor_args):
+                    if isinstance(ctor_sig.args[i + 1].resolve(code).definition, Dyn):
+                        ctor_args[i] = _ascribe_literal_for_dynamic(a, ctor_args[i], code)
+            for i, a in enumerate(expr.constructor_args):
+                ctor_args[i] = _cast_erased_array(
+                    a, ctor_args[i], ir_function, code, any_local=isinstance(a, IRCall)
+                )
+            if (
+                ctor is not None
+                and expr.constructor_args
+                and isinstance(ctor_sig, Fun)
+                and len(ctor_sig.args) == len(expr.constructor_args) + 1
+            ):
                 # Optional basic parameters arrive as references, as for any call.
                 index = fIndex()
                 index.value = ctor.findex.value
@@ -2080,16 +2096,19 @@ def _render_expression(
                     [IRConst(code, IRConst.ConstType.NULL), *expr.constructor_args],
                 )
                 with_refs = _call_args(ctor_call, code, ir_function, skip=1)
-                if len(with_refs) == len(ctor_args) and any(r != c for r, c in zip(with_refs, ctor_args)):
-                    ctor_args = with_refs
-            if isinstance(ctor_sig, Fun) and len(ctor_sig.args) == len(expr.constructor_args) + 1:
-                for i, a in enumerate(expr.constructor_args):
-                    if isinstance(ctor_sig.args[i + 1].resolve(code).definition, Dyn):
-                        ctor_args[i] = _ascribe_literal_for_dynamic(a, ctor_args[i], code)
-            for i, a in enumerate(expr.constructor_args):
-                ctor_args[i] = _cast_erased_array(
-                    a, ctor_args[i], ir_function, code, any_local=isinstance(a, IRCall)
-                )
+                if len(with_refs) == len(ctor_args):
+                    ctor_args = [r if r != p else c for r, c, p in zip(with_refs, ctor_args, plain_args)]
+                else:
+                    # Arguments left out: only where the constructor declares each omitted one's default.
+                    own_defaults = default_arg_regs(code, ctor)
+                    sig_args = ctor_sig.args
+                    omitted_ok = all(
+                        (k + 1) in own_defaults
+                        for k, a in enumerate(expr.constructor_args)
+                        if _is_null_const(a) and isinstance(sig_args[k + 1].resolve(code).definition, Ref)
+                    )
+                    if omitted_ok:
+                        ctor_args = with_refs
             args_str = ", ".join(ctor_args)
             rendered = f"new {typeargs.refine_map(disasm.STD_WRAPPED.get(type_name) or disasm.type_to_haxe(type_name), getattr(expr, 'map_value', None))}{disasm.generic_arguments(code, expr.get_type())}({args_str})"
             owner = expr.get_type().definition
@@ -3135,10 +3154,14 @@ def _generate_statements(
                 # keep the last element in a variable of the enclosing scope.
                 kept_elem = elem_str
                 elem_str = f"{kept_elem}_it"
-                output_lines.append(
-                    f"{indent}var {kept_elem}: "
-                    f"{getattr(ir_function, '_local_types', {}).get(kept_elem) or disasm._haxe_annotation(code, stmt.elem.get_type())};"
+                kept_type = getattr(ir_function, "_local_types", {}).get(
+                    kept_elem
+                ) or disasm._haxe_annotation(code, stmt.elem.get_type())
+                # Set before the loop: it may not run at all.
+                kept_start = {"Int": "0", "UInt": "0", "Float": "0.0", "Single": "0.0", "Bool": "false"}.get(
+                    kept_type, "null"
                 )
+                output_lines.append(f"{indent}var {kept_elem}: {kept_type} = {kept_start};")
                 declared_vars_in_scope.add(kept_elem)
             output_lines.append(f"{indent}for ({elem_str} in {array_str}) {{")
             if kept_elem:
@@ -3222,6 +3245,17 @@ def _generate_statements(
                             if re.fullmatch(r"[\w.]+", strip(val_str))
                             else f"cast ({val_str})"
                         )
+                    returned = _strip_casts(stmt.value)
+                    if (
+                        isinstance(stmt.value, IRCast)
+                        and isinstance(stmt.value.get_type().definition, Virtual)
+                        and isinstance(returned, (IRArrayAccess, IRCall))
+                        and returned.get_type().kind.value == Type.Kind.DYN.value
+                        and not strip(val_str).startswith(("cast ", "(cast "))
+                    ):
+                        # An element of an erased array is typed by the array's own structure, which the
+                        # declared structure may differ from.
+                        val_str = f"cast {val_str}"
                     output_lines.append(f"{indent}return {val_str};")
             else:
                 output_lines.append(f"{indent}return;")
