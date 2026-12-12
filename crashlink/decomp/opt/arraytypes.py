@@ -289,7 +289,9 @@ def _record_array_source(
         if _array_type_name(arr_type, code) in _ERASED_ARRAY_TYPES:
             # A referenced class rendered later can pick up this field type.
             cls = _class_name_of(expr.target, code)
-            if cls is not None:
+            # A field holding an ArrayDyn is declared `Array<Dynamic>` (or `Array<T>` of a generic class): what
+            # one user does with it says nothing about the others.
+            if cls is not None and _array_type_name(arr_type, code) != "hl.types.ArrayDyn":
                 key = (cls, expr.field_name)
                 previous = global_cache.get(key)
                 global_cache[key] = (
