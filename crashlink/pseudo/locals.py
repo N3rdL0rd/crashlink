@@ -1403,6 +1403,16 @@ def _collect_locals(root: IRStatement) -> Dict[str, str]:
     return locals
 
 
+def _more_specific_value(held: Optional[str], stored: str) -> str:
+    """The map value type to declare: what the arrays stored through `set` name for their elements
+    (`Array<T>`) over the whole-image web's erased `Array<Dynamic>`."""
+    if held is not None and held != stored:
+        if re.fullmatch(r"(Array<)+Dynamic>+", held) and stored.count("Array<") == held.count("Array<"):
+            return stored
+        return held
+    return stored
+
+
 def _map_values_stored(
     root: IRStatement, code: Bytecode, known: Optional[Dict[str, Optional[str]]] = None
 ) -> Dict[str, Optional[str]]:
@@ -1464,6 +1474,17 @@ def _map_values_stored(
                 continue
             kind = value.get_type().kind.value
             found = "?" if kind == Type.Kind.DYN.value else disasm._haxe_annotation(code, value.get_type())
+            if found == "Array<Dynamic>":
+                # An array stored as a value carries the element type its allocation or declaration recovered.
+                elem = (
+                    value.recovered_elem_type
+                    if isinstance(value, IRArrayLiteral)
+                    else value.array_elem_type
+                    if isinstance(value, IRLocal)
+                    else None
+                )
+                if elem is not None and disasm._haxe_annotation(code, elem) != "Dynamic":
+                    found = f"Array<{disasm.boxed_element_annotation(code, elem)}>"
             stored.setdefault(receiver.name, set()).add(found)
     values: Dict[str, Optional[str]] = {
         name: next(iter(found)) if len(found) == 1 and "?" not in found and name not in read_from else None
@@ -1527,7 +1548,7 @@ def _tag_map_allocations(root: IRStatement, code: Bytecode, findex: int, locals_
     stored = _map_values_stored(root, code, dict(by_name))
     for name, value in stored.items():
         if value is not None and name not in shared:
-            by_name.setdefault(name, value)
+            by_name[name] = _more_specific_value(by_name.get(name), value)
 
     def visit(stmt: IRStatement) -> None:
         if id(stmt) in seen:

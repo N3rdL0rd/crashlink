@@ -430,3 +430,10 @@ def test_continue_inside_a_branch_that_more_statements_follow(tmp_path: Path) ->
     # inside a loop body that goes on to read the value both branches set. Dropping that `continue`
     # (it is not at the end of the loop body) sent a null enum into a `switch`.
     _behaves_like_the_original(tmp_path, "FuzzNestedContinue")
+
+
+def test_typed_calls_on_the_elements_of_an_array_passed_to_a_closure(tmp_path: Path) -> None:
+    # From Dead Cells' BiomeDisp.fillJunkDecks: decks stored in a map as `Array<Deck>` and handed to a
+    # closure that calls `deck.push(v)` (one optional argument left out). Typed `Array<Dynamic>`,
+    # the elements dispatched dynamically and failed with "Missing arguments : 3 expected but 2 passed".
+    _behaves_like_the_original(tmp_path, "FuzzDeckPush")

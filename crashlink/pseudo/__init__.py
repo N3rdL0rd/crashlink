@@ -187,6 +187,7 @@ from .locals import (
     _collect_locals as _collect_locals,
     _separate_unrelated_same_names as _separate_unrelated_same_names,
     _map_values_stored as _map_values_stored,
+    _more_specific_value as _more_specific_value,
     _tag_map_allocations as _tag_map_allocations,
 )
 from .members import (

@@ -223,6 +223,7 @@ from .locals import (
     _collect_locals,
     _separate_unrelated_same_names,
     _map_values_stored,
+    _more_specific_value,
     _tag_map_allocations,
 )
 
@@ -3158,7 +3159,21 @@ def _generate_statements(
                     and getattr(ir_function, "_local_types", {}).get(source.array.name) == "Array<Dynamic>"
                 )
             )
-            if (isinstance(source, (IRField, IRCall)) and _reads_through_dynamic(source, ir_function)) or (
+            elem_annotation = disasm._haxe_annotation(code, stmt.elem.get_type())
+            erased_local = (
+                isinstance(source, IRLocal)
+                and elem_annotation != "Dynamic"
+                and disasm.type_name(code, source.get_type()) == "hl.types.ArrayObj"
+                and (
+                    getattr(ir_function, "_local_types", {}).get(source.name) == "Array<Dynamic>"
+                    or source.name in getattr(ir_function, "_erased_params", ())
+                )
+            )
+            if erased_local:
+                # An object array declared `Array<Dynamic>` hands out Dynamic elements: calls on them
+                # would dispatch dynamically (and miss the optional arguments a typed call fills in).
+                array_str = f"(cast {array_str} : Array<{elem_annotation}>)"
+            elif (isinstance(source, (IRField, IRCall)) and _reads_through_dynamic(source, ir_function)) or (
                 isinstance(source, IRLocal) and source.name in getattr(ir_function, "_dynamic_names", ())
             ):
                 # A field read off a Dynamic value (an element of an erased array) is Dynamic too.
@@ -4321,6 +4336,9 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                 if len(names_by_reg.get(local.reg_idx, ())) <= 1
                 else stored_values.get(local.name)
             )
+            specific = stored_values.get(local.name)
+            if held_value is not None and specific is not None:
+                held_value = _more_specific_value(held_value, specific)
             local_types[local.name] = typeargs.refine_map(local_types[local.name], held_value)
             map_values.setdefault(local.name, held_value)
             proposed = typeargs.element_type(code, func_core, local.reg_idx)
