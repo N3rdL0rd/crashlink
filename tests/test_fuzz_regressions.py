@@ -456,3 +456,10 @@ def test_loop_control_flow_through_switches_nested_loops_and_try(tmp_path: Path)
     # break/continue/return from the arms of switches, nested loops and try blocks, each followed by
     # code that only the arms that fall through may reach.
     _behaves_like_the_original(tmp_path, "FuzzLoopControl")
+
+
+def test_variable_named_on_a_call_that_reads_its_register(tmp_path: Path) -> None:
+    # From Dead Cells' Visibility.drawPolygon: `edges = project(edges, ..)` leaves `var pe = edges`
+    # on the very register the call reads. The name was taken for an in-place update, so the
+    # `while (pe.next != null) pe = pe.next` walk read a different local and never advanced.
+    _behaves_like_the_original(tmp_path, "FuzzAliasedCallResult")

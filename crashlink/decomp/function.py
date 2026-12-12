@@ -557,7 +557,12 @@ class IRFunction:
                 continue
             name = _source_local_name(self.code, assign[0].resolve(self.code))
             self._user_reg_indices.add(reg)
-            if reg in _op_reads(op) and reg in self._reg_first_assign and name not in seen_names.get(reg, ()):
+            if (
+                reg in _op_reads(op)
+                and reg in self._reg_first_assign
+                and name not in seen_names.get(reg, ())
+                and op.op not in ("Call0", "Call1", "Call2", "Call3", "Call4", "CallN")
+            ):
                 # An update in place (`i++`) is not the first write of a variable: a name the debug
                 # info gives it belongs to a variable compiled onto the register already in use
                 # (`var j = i` after a loop), and splitting here would lose the update.
