@@ -1061,7 +1061,9 @@ def _retype_capture_aliases(body: str, captured: List[str], ir_function: Optiona
         return m.group(0)
 
     return re.sub(
-        rf"(\bvar \w+): Array<Dynamic> = ((?:{OPEN}.)?{_CTX_MARK}(\d+){_CTX_MARK}(?:{CLOSE})?)", retype, body
+        rf"(\bvar \w+): Array<Dynamic> = ((?:{OPEN}.)?{_CTX_MARK}(\d+){_CTX_MARK}(?:{CLOSE})?)(?=;)",
+        retype,
+        body,
     )
 
 
