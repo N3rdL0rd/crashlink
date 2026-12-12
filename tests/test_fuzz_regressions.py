@@ -417,3 +417,9 @@ class Main {
         func.nassigns = None
     text = project.export(code)["src/Main.hx"]
     assert "- 1 <= 0" not in text and "--;" in text
+
+
+def test_modulo_binds_tighter_than_multiplication(tmp_path: Path) -> None:
+    # From Dead Cells' libs.Rand: `(seed * 16807.0) % 2147483647.0`. Haxe parses `a * b % c` as
+    # `a * (b % c)`, so the product must stay parenthesised or every seeded random number changes.
+    _behaves_like_the_original(tmp_path, "FuzzModuloPrecedence")

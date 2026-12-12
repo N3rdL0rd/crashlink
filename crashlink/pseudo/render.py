@@ -287,7 +287,8 @@ _HAXE_OP_PRECEDENCE = {
     "-": 8,
     "*": 9,
     "/": 9,
-    "%": 9,
+    # Unlike C, Haxe binds `%` tighter than `*` and `/`: `a * b % c` is `a * (b % c)`.
+    "%": 10,
 }
 
 
