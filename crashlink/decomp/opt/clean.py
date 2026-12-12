@@ -3067,33 +3067,36 @@ class IRRedundantContinueEliminator(TraversingIROptimizer):
     Removes redundant `else { continue; }` blocks that are the last statement
     of a loop body. After the if-block, control naturally falls through to the
     end of the loop body, which is equivalent to continuing the loop, so the
-    explicit else-continue is just noise.
+    explicit else-continue is just noise. Only a conditional at the very end of
+    the loop body qualifies (directly, or as the last statement of a branch of
+    another conditional that is): inside a branch that more statements follow,
+    the `continue` skips them.
     """
 
     def __init__(self, function: "IRFunction") -> None:
         super().__init__(function)
-        self._loop_depth = 0
+        self._tail_blocks: Set[int] = set()
 
     def before_visit_statement(self, statement: IRStatement) -> None:
         if isinstance(statement, (IRWhileLoop, IRPrimitiveLoop)):
-            self._loop_depth += 1
-
-    def after_visit_statement(self, statement: IRStatement) -> None:
-        if isinstance(statement, (IRWhileLoop, IRPrimitiveLoop)):
-            self._loop_depth -= 1
+            self._tail_blocks.add(id(statement.body))
 
     def visit_block(self, block: IRBlock) -> None:
-        if self._loop_depth == 0 or not block.statements:
+        if id(block) not in self._tail_blocks or not block.statements:
             super().visit_block(block)
             return
 
         last = block.statements[-1]
-        if isinstance(last, IRConditional) and last.false_block is not None:
-            false_stmts = [s for s in last.false_block.statements if not isinstance(s, IRReturn)]
-            if len(false_stmts) == 1 and isinstance(false_stmts[0], IRContinue):
-                dbg_print("IRRedundantContinueEliminator: removing trailing else { continue; }")
-                last.false_block = IRBlock(self.func.code)
-                last.false_block.statements = []
+        if isinstance(last, IRConditional):
+            if last.false_block is not None:
+                false_stmts = [s for s in last.false_block.statements if not isinstance(s, IRReturn)]
+                if len(false_stmts) == 1 and isinstance(false_stmts[0], IRContinue):
+                    dbg_print("IRRedundantContinueEliminator: removing trailing else { continue; }")
+                    last.false_block = IRBlock(self.func.code)
+                    last.false_block.statements = []
+                else:
+                    self._tail_blocks.add(id(last.false_block))
+            self._tail_blocks.add(id(last.true_block))
 
         super().visit_block(block)
 

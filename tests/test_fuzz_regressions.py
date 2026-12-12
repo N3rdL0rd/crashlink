@@ -423,3 +423,10 @@ def test_modulo_binds_tighter_than_multiplication(tmp_path: Path) -> None:
     # From Dead Cells' libs.Rand: `(seed * 16807.0) % 2147483647.0`. Haxe parses `a * b % c` as
     # `a * (b % c)`, so the product must stay parenthesised or every seeded random number changes.
     _behaves_like_the_original(tmp_path, "FuzzModuloPrecedence")
+
+
+def test_continue_inside_a_branch_that_more_statements_follow(tmp_path: Path) -> None:
+    # From Dead Cells' MapBuilder.fillRoomData: `else { idx = ...; if (idx >= 0) {...} else { continue; } }`
+    # inside a loop body that goes on to read the value both branches set. Dropping that `continue`
+    # (it is not at the end of the loop body) sent a null enum into a `switch`.
+    _behaves_like_the_original(tmp_path, "FuzzNestedContinue")
