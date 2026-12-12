@@ -484,3 +484,10 @@ def test_variable_started_by_a_field_read_of_its_own_register(tmp_path: Path) ->
     # the register that held `rooms[0]`. The name was dropped as an in-place update, so the walk
     # `cur = cur.parent` wrote a different variable than the loop tested.
     _behaves_like_the_original(tmp_path, "FuzzFieldWalkVariable")
+
+
+def test_array_literal_nested_in_a_call_argument(tmp_path: Path) -> None:
+    # From Dead Cells' Swamp.finalize: `run(.., [rng.pick(rooms)])` allocated its array natively and
+    # the literal folder dropped the allocation and the store without replacing the use, which
+    # passed a null native array (a segfault in the original game's level generation).
+    _behaves_like_the_original(tmp_path, "FuzzArrayLiteralInCallArg")

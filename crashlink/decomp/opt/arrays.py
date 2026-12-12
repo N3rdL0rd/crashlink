@@ -880,6 +880,51 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
                     return stmt
         return stmt
 
+    @staticmethod
+    def _referenced_children(node: IRStatement) -> List[IRStatement]:
+        """The expressions `node` holds, as `_find_anon_call` reaches them (several expression classes
+        report incomplete `get_children()`)."""
+        kids: List[Any] = list(node.get_children())
+        if isinstance(node, IRAssign):
+            kids.append(node.expr)
+        elif isinstance(node, IRReturn) and node.value is not None:
+            kids.append(node.value)
+        elif isinstance(node, IRCall):
+            kids.extend(node.args)
+        elif isinstance(node, IRCast):
+            kids.append(node.expr)
+        elif isinstance(node, IRField):
+            kids.append(node.target)
+        elif isinstance(node, IRArrayAccess):
+            kids.extend((node.array, node.index))
+        elif isinstance(node, (IRArithmetic, IRBoolExpr)):
+            kids.extend((node.left, node.right))
+        elif isinstance(node, (IREnumField, IREnumIndex)):
+            kids.append(node.value)
+        elif isinstance(node, IREnumConstruct):
+            kids.extend(node.args)
+        elif isinstance(node, IRArrayLiteral):
+            kids.extend(node.elements)
+        elif isinstance(node, IRNew):
+            kids.extend(node.constructor_args)
+        return [kid for kid in kids if isinstance(kid, IRStatement)]
+
+    def _replace_deep(self, root: IRStatement, old: IRStatement, new: Any) -> bool:
+        """Replace `old` wherever it sits under `root`; False when it is nowhere in it."""
+        pending: List[IRStatement] = [root]
+        seen: Set[int] = set()
+        while pending:
+            node = pending.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            kids = self._referenced_children(node)
+            if any(kid is old for kid in kids):
+                self._replace_child(node, old, new)
+                return True
+            pending.extend(kids)
+        return False
+
     def _replace_child(self, parent: IRStatement, old: IRStatement, new: Any) -> None:
         if isinstance(parent, IRAssign):
             if parent.target is old:
@@ -1180,7 +1225,8 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
             type_value = type_arg.value if isinstance(type_arg, IRConst) else None
         if isinstance(type_value, Type) and type_value.kind.value != Type.Kind.DYN.value:
             literal.recovered_elem_type = type_value
-        self._replace_child(use_stmt, anon_call, literal)
+        if not self._replace_deep(use_stmt, anon_call, literal):
+            return None
         use_stmt.adopt(*stmts[start:i])  # alloc + element/store statements are dropped
         return use_stmt, i - start + 1
 
