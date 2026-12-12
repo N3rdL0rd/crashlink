@@ -306,6 +306,25 @@ def _source_local_name(code: Bytecode, name: str) -> str:
     return f"{name}_" if name in roots else name
 
 
+# Ops that build a value from a register they also overwrite (`x = f(x)`, `x = x.next`): a debug name
+# on one starts a variable, where `x++` and `x = x + k` only update one.
+_FRESH_VALUE_OPS = frozenset(
+    (
+        "Call0",
+        "Call1",
+        "Call2",
+        "Call3",
+        "Call4",
+        "CallN",
+        "CallMethod",
+        "CallThis",
+        "CallClosure",
+        "Field",
+        "GetArray",
+    )
+)
+
+
 class IRFunction:
     """
     Intermediate representation of a function.
@@ -579,7 +598,7 @@ class IRFunction:
                 reg in _op_reads(op)
                 and reg in self._reg_first_assign
                 and name not in seen_names.get(reg, ())
-                and op.op not in ("Call0", "Call1", "Call2", "Call3", "Call4", "CallN")
+                and op.op not in _FRESH_VALUE_OPS
             ):
                 # An update in place (`i++`) is not the first write of a variable: a name the debug
                 # info gives it belongs to a variable compiled onto the register already in use

@@ -477,3 +477,10 @@ def test_variable_updated_through_a_temp_in_inlined_loops(tmp_path: Path) -> Non
     # its own variable compiles to `t = d + k; d = t`. The store back was read as a fresh temp, so
     # the loop never changed what it tested.
     _behaves_like_the_original(tmp_path, "FuzzInlinedAngleLoops")
+
+
+def test_variable_started_by_a_field_read_of_its_own_register(tmp_path: Path) -> None:
+    # From Dead Cells' CliffMapBuilder.removeCollisionOutOfRooms: `var cur = rooms[0].parent` writes
+    # the register that held `rooms[0]`. The name was dropped as an in-place update, so the walk
+    # `cur = cur.parent` wrote a different variable than the loop tested.
+    _behaves_like_the_original(tmp_path, "FuzzFieldWalkVariable")
