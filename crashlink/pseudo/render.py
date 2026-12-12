@@ -271,16 +271,17 @@ def _render_typekind_comparison(
 _HAXE_OP_PRECEDENCE = {
     "||": 1,
     "&&": 2,
-    # Haxe gives &, |, ^ equal precedence, left-to-right (not C-style tiers).
-    "|": 3,
-    "^": 3,
-    "&": 3,
-    "==": 6,
-    "!=": 6,
-    "<": 6,
-    "<=": 6,
-    ">": 6,
-    ">=": 6,
+    # Unlike C, Haxe binds the bitwise operators tighter than the comparisons (`a & b == c` is
+    # `(a & b) == c`), and gives &, |, ^ one tier, left to right.
+    "==": 3,
+    "!=": 3,
+    "<": 3,
+    "<=": 3,
+    ">": 3,
+    ">=": 3,
+    "|": 4,
+    "^": 4,
+    "&": 4,
     "<<": 7,
     ">>": 7,
     ">>>": 7,
@@ -288,7 +289,7 @@ _HAXE_OP_PRECEDENCE = {
     "-": 8,
     "*": 9,
     "/": 9,
-    # Unlike C, Haxe binds `%` tighter than `*` and `/`: `a * b % c` is `a * (b % c)`.
+    # ...and `%` tighter than `*` and `/`: `a * b % c` is `a * (b % c)`.
     "%": 10,
 }
 
