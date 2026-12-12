@@ -501,3 +501,9 @@ def test_captured_array_keeps_its_element_type_inside_a_lambda(tmp_path: Path) -
     # of the boxed Float ("Can't cast f64 to null<f64>").
     files = _behaves_like_the_original(tmp_path, "FuzzCapturedNullableArray")
     assert "Array<Dynamic>" not in "".join(files.values())
+
+
+def test_product_with_a_quotient_operand_keeps_its_grouping(tmp_path: Path) -> None:
+    # From Dead Cells' hxd.snd.Data.resample: `samples * (rate / samplingRate)` was written `samples * rate /
+    # samplingRate`, which multiplies the integers first (overflowing) and sized a sound's buffer wrongly.
+    _behaves_like_the_original(tmp_path, "FuzzRegroupedProduct")

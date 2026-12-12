@@ -331,7 +331,16 @@ def _expr_to_haxe_with_precedence(
         parent_prec = _HAXE_OP_PRECEDENCE.get(parent_op, 10)
         needs_parens = (
             child_prec < parent_prec
-            or (is_right and parent_op in _HAXE_NON_ASSOC_OPS and child_prec == parent_prec)
+            or (
+                is_right
+                and child_prec == parent_prec
+                # `a * (b / c)` is not `a * b / c`, and a Float sum or product regroups differently.
+                and (
+                    parent_op in _HAXE_NON_ASSOC_OPS
+                    or expr.op.symbol in _HAXE_NON_ASSOC_OPS
+                    or expr.get_type().kind.value in (Type.Kind.F32.value, Type.Kind.F64.value)
+                )
+            )
             or (
                 is_right
                 and parent_op in _HAXE_BITWISE_OPS
