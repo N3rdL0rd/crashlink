@@ -470,3 +470,10 @@ def test_alias_that_the_loop_goes_on_updating(tmp_path: Path) -> None:
     # runs on `e = e.next`. The loop condition read the register as `edges`, so `e` advanced and
     # the loop never ended.
     _behaves_like_the_original(tmp_path, "FuzzAliasedLoopVariable")
+
+
+def test_variable_updated_through_a_temp_in_inlined_loops(tmp_path: Path) -> None:
+    # From Dead Cells' angle helpers: `while (d < -PI) d += 2 * PI` inlined without debug names for
+    # its own variable compiles to `t = d + k; d = t`. The store back was read as a fresh temp, so
+    # the loop never changed what it tested.
+    _behaves_like_the_original(tmp_path, "FuzzInlinedAngleLoops")

@@ -766,10 +766,19 @@ class IRFunction:
                 # _split_local disambiguate an unrelated register that shares
                 # the name (e.g. `b += 5` lifted into a fresh reg rendering as
                 # `var b1` instead of `b = b + 5`).
-                if self._is_continuation_write(op):
+                if self._is_continuation_write(op) or self._is_copy_back(op_idx):
                     continue
                 return True
         return False
+
+    def _is_copy_back(self, op_idx: int) -> bool:
+        """True if the op is `x = t` right after the op that computed `t` from `x` (`t = x + k; x = t`):
+        a variable updated through a temporary, which continues it like `x += k`."""
+        op = self.ops[op_idx]
+        if op.op != "Mov" or op_idx == 0:
+            return False
+        before = self.ops[op_idx - 1]
+        return _op_writes(before) == op.df["src"].value and op.df["dst"].value in _op_reads(before)
 
     def _is_continuation_write(self, op: Opcode) -> bool:
         """True if `op`'s dst-write plausibly continues the register's current named
@@ -1062,7 +1071,11 @@ class IRFunction:
         reg_idx = op.df["dst"].value
         current = self.locals[reg_idx]
         default_name = f"var{reg_idx}"
-        if current.name != default_name and not self._is_continuation_write(op):
+        if (
+            current.name != default_name
+            and not self._is_continuation_write(op)
+            and not self._is_copy_back(op_idx)
+        ):
             self._split_local(reg_idx, default_name, defining_op_idx=op_idx)
 
     def apply_annotations(self) -> None:
