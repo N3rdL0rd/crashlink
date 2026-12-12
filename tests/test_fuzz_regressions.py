@@ -437,3 +437,9 @@ def test_typed_calls_on_the_elements_of_an_array_passed_to_a_closure(tmp_path: P
     # closure that calls `deck.push(v)` (one optional argument left out). Typed `Array<Dynamic>`,
     # the elements dispatched dynamically and failed with "Missing arguments : 3 expected but 2 passed".
     _behaves_like_the_original(tmp_path, "FuzzDeckPush")
+
+
+def test_blit_on_an_array_of_dynamic_keeps_its_class(tmp_path: Path) -> None:
+    # From Dead Cells' libs.RandDeck.grow: `a.blit(...)` on an `Array<Dynamic>` field. The value is an
+    # ArrayDyn, which is not an ArrayBase: casting it to one failed at run time.
+    _behaves_like_the_original(tmp_path, "FuzzDynArrayBlit")

@@ -1876,7 +1876,13 @@ def _render_expression(
                         blit_args = [_expression_to_haxe(arg, code, ir_function) for arg in rest_args]
                         if not strip(blit_args[1]).startswith("cast "):
                             blit_args[1] = f"cast {blit_args[1]}"
-                        return f"(cast {instance_method[: -len('.blit')]} : hl.types.ArrayBase).blit({', '.join(blit_args)})"
+                        # (An `ArrayDyn` wraps its array: it is not an `ArrayBase` and must keep its own class.)
+                        blit_class = (
+                            "hl.types.ArrayDyn"
+                            if code.full_func_name(expr.target.value).startswith("hl.types.ArrayDyn.")
+                            else "hl.types.ArrayBase"
+                        )
+                        return f"(cast {instance_method[: -len('.blit')]} : {blit_class}).blit({', '.join(blit_args)})"
                     # get_X()/set_X(v) calls into a std-lib property accessor
                     # collapse to `obj.X` / `obj.X = v` sugar, since the
                     # accessor method itself is private and can't be called
@@ -1942,7 +1948,12 @@ def _render_expression(
                 if not strip(blit_args[1]).startswith("cast "):
                     blit_args[1] = f"cast {blit_args[1]}"
                 receiver = _expression_to_haxe(expr.target.target, code, ir_function)
-                return f"(cast {receiver} : hl.types.ArrayBase).blit({', '.join(blit_args)})"
+                blit_class = (
+                    "hl.types.ArrayDyn"
+                    if disasm.type_name(code, expr.target.target.get_type()) == "hl.types.ArrayDyn"
+                    else "hl.types.ArrayBase"
+                )
+                return f"(cast {receiver} : {blit_class}).blit({', '.join(blit_args)})"
 
             callee_str = _expression_to_haxe(expr.target, code, ir_function)
             if strip(callee_str) == "null":
@@ -3163,6 +3174,8 @@ def _generate_statements(
             erased_local = (
                 isinstance(source, IRLocal)
                 and elem_annotation != "Dynamic"
+                and not elem_annotation.startswith("Array<")
+                and isinstance(stmt.elem.get_type().definition, Obj)
                 and disasm.type_name(code, source.get_type()) == "hl.types.ArrayObj"
                 and (
                     getattr(ir_function, "_local_types", {}).get(source.name) == "Array<Dynamic>"
