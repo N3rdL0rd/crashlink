@@ -5,7 +5,7 @@ Type-kind checks, cast rendering and literal-type ascription helpers for the ren
 from __future__ import annotations
 
 import re
-from typing import Optional, Set, Dict, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from .doc import strip
 from ..core import Bytecode, Obj, Type, Function, Fun, Enum, Null
 from .. import disasm
@@ -26,7 +26,7 @@ from ..decomp import (
     IRNullCoalesce,
 )
 from ..decomp.opt.arraytypes import function_return_elem_type
-from .hierarchy import _in_override_chain
+from .hierarchy import _ancestors, _declared_methods, _in_override_chain, _method_body, _subclasses
 
 
 def _is_int_kind(typ: "Type") -> bool:
@@ -120,11 +120,10 @@ def _is_dynamic_int_read(operand: Optional[IRExpression]) -> bool:
 
 
 def _typed_return_elem(code: Bytecode, func: Function) -> Optional[Type]:
-    """The element type `func`'s returns recover, unless it is a method of an override chain: Haxe
-    matches the return types of the methods exactly, so only the erased type is declared there."""
-    elem = function_return_elem_type(code, func)
-    if elem is None:
-        return None
+    """The element type `func`'s returns recover. Haxe matches the return types of an override chain
+    exactly, and an `Array<Dynamic>` declared where the others declare `Array<T>` is a different
+    run-time array (ArrayDyn, not ArrayObj), so the whole chain declares the one type its members'
+    returns agree on, and the erased type when they disagree."""
     owners: Optional[Dict[int, Obj]] = code.__dict__.get("_method_owners")
     if owners is None:
         owners = {}
@@ -135,9 +134,30 @@ def _typed_return_elem(code: Bytecode, func: Function) -> Optional[Type]:
                     owners.setdefault(proto.findex.value, definition)
         code.__dict__["_method_owners"] = owners
     owner = owners.get(func.findex.value)
-    if owner is not None and _in_override_chain(code, owner, code.partial_func_name(func)):
-        return None
-    return elem
+    name = code.partial_func_name(func)
+    if owner is None or not _in_override_chain(code, owner, name):
+        return function_return_elem_type(code, func)
+    cache: Dict[Tuple[int, str], Optional[Type]] = code.__dict__.setdefault("_chain_return_elems", {})
+    root = next(
+        (a for a in reversed(list(_ancestors(code, owner))) if name in _declared_methods(code, a)), owner
+    )
+    key = (id(root), name)
+    if key not in cache:
+        found: List[Type] = []
+        agree = True
+        for member in [root, *_subclasses(code, root)]:
+            body = _method_body(code, [member], name)
+            if body is None:
+                continue
+            elem = function_return_elem_type(code, body)
+            if elem is None:
+                continue
+            if found and elem != found[0]:
+                agree = False
+                break
+            found.append(elem)
+        cache[key] = found[0] if agree and found else None
+    return cache[key]
 
 
 def _return_annotation(code: Bytecode, func: Function, ret_type: Type) -> str:
