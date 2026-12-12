@@ -504,6 +504,20 @@ class IRFunction:
         else:
             dbg_print("Skipping lift.")
 
+    def _param_assigns(self, has_this: bool) -> List[Any]:
+        """The debug assigns that name the parameters, in order: those placed at op 0, or before the
+        body. A scope the compiler opened before the body (a variable it hoisted) shows up there too,
+        with a negative position; when that leaves more names than parameters, only the op-0 ones count."""
+        assigns = self.func.assigns or []
+        candidates = [assign for assign in assigns if assign[1].value <= 0]
+        fun_def = self.func.type.resolve(self.code).definition
+        if isinstance(fun_def, Fun):
+            count = max(0, len(fun_def.args) - (1 if has_this else 0))
+            at_start = [assign for assign in candidates if assign[1].value == 0]
+            if len(candidates) > count and len(at_start) == count:
+                return at_start
+        return candidates
+
     def _is_instance_method(self) -> bool:
         """Return True if this function is bound as a prototype on a class."""
         findex = self.func.findex.value
@@ -543,9 +557,12 @@ class IRFunction:
         param_start = 1 if (is_instance or has_this_ops) else 0
         param_idx = 0
         seen_names: Dict[int, Set[str]] = {}
+        param_assigns = {id(assign) for assign in self._param_assigns(param_start == 1)}
         for assign in self.func.assigns:
             val = assign[1].value - 1
             if val < 0:
+                if id(assign) not in param_assigns:
+                    continue
                 reg = param_start + param_idx
                 param_idx += 1
                 if reg < len(self.func.regs):
@@ -1283,7 +1300,7 @@ class IRFunction:
             # in order — not necessarily register 0: that's `this` for instance
             # methods/constructors, so parameters start at register 1 there.
             param_start = 1 if has_this else 0
-            param_candidates = [assign for assign in self.func.assigns if assign[1].value <= 0]
+            param_candidates = self._param_assigns(has_this)
             param_count: Optional[int] = None
             fun_def = self.func.type.resolve(self.code).definition
             if isinstance(fun_def, Fun):
