@@ -450,3 +450,9 @@ def test_switch_default_that_continues_the_loop(tmp_path: Path) -> None:
     # reads what the cases assigned. Dropping the default let the stale value of the previous
     # iteration through (and an empty icon name threw "Unknown frame").
     _behaves_like_the_original(tmp_path, "FuzzSwitchDefaultContinue")
+
+
+def test_loop_control_flow_through_switches_nested_loops_and_try(tmp_path: Path) -> None:
+    # break/continue/return from the arms of switches, nested loops and try blocks, each followed by
+    # code that only the arms that fall through may reach.
+    _behaves_like_the_original(tmp_path, "FuzzLoopControl")
