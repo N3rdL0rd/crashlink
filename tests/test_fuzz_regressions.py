@@ -463,3 +463,10 @@ def test_variable_named_on_a_call_that_reads_its_register(tmp_path: Path) -> Non
     # on the very register the call reads. The name was taken for an in-place update, so the
     # `while (pe.next != null) pe = pe.next` walk read a different local and never advanced.
     _behaves_like_the_original(tmp_path, "FuzzAliasedCallResult")
+
+
+def test_alias_that_the_loop_goes_on_updating(tmp_path: Path) -> None:
+    # From Dead Cells' Visibility.drawPolygon: `var e = edges` shares edges' register and the loop
+    # runs on `e = e.next`. The loop condition read the register as `edges`, so `e` advanced and
+    # the loop never ended.
+    _behaves_like_the_original(tmp_path, "FuzzAliasedLoopVariable")

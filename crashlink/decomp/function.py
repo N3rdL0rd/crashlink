@@ -529,6 +529,7 @@ class IRFunction:
         """Build a mapping from op index to (register, name) for SSA-esque splitting."""
         self._op_assigns: Dict[int, Dict[int, str]] = {}
         self._op_aliases: Dict[int, List[Tuple[int, str]]] = {}
+        self._alias_takeover: Set[Tuple[int, int]] = set()
         self._user_reg_indices: Set[int] = set()
         self._reg_first_assign: Dict[int, int] = {}
         self._op_id_to_idx: Dict[int, int] = {id(op): i for i, op in enumerate(self.ops)}
@@ -582,6 +583,14 @@ class IRFunction:
                 self._op_aliases.setdefault(val, []).append((reg, name))
             if reg not in self._reg_first_assign or val < self._reg_first_assign[reg]:
                 self._reg_first_assign[reg] = val
+        # An alias whose name later writes the register while the original name never does is the
+        # variable the code goes on with (`var e = edges; while (e != null) e = e.next`).
+        for val, aliases in self._op_aliases.items():
+            for reg, alias in aliases:
+                primary = self._op_assigns[val][reg]
+                later = [names[reg] for v, names in self._op_assigns.items() if v > val and reg in names]
+                if alias in later and primary not in later:
+                    self._alias_takeover.add((val, reg))
 
     def is_scoped_user_temp(self, local: "IRLocal") -> bool:
         """Whether an anonymous `varN` temp actually is a user-named variable.
@@ -2395,6 +2404,8 @@ class IRFunction:
                     alias_local = IRLocal(alias, self.func.regs[reg], code=self.code)
                     self.all_locals.append(alias_local)
                     block.statements.append(IRAssign(self.code, alias_local, src_local))
+                    if (op_idx, reg) in self._alias_takeover:
+                        self.locals[reg] = alias_local
 
     def _shortest_distances(
         self,
