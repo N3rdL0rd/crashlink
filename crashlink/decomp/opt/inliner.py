@@ -2678,7 +2678,13 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                 return False
         return False
 
-    def _provably_loop_fresh(self, block: IRBlock, def_index: int, temp: IRLocal) -> bool:
+    def _provably_loop_fresh(
+        self,
+        block: IRBlock,
+        def_index: int,
+        temp: IRLocal,
+        continuation: Optional[_Continuation] = None,
+    ) -> bool:
         """True if dropping `temp`'s definition at `block.statements[def_index]`
         is safe even though `block` is (or is nested in) a loop body.
 
@@ -2695,7 +2701,13 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         statements = block.statements
         lifetime = _ScopedLocalLifetime(self.func.block)
         if def_index + 2 == len(statements):
-            return not any(lifetime.reads(stmt, temp) for stmt in statements[:def_index])
+            if any(lifetime.reads(stmt, temp) for stmt in statements[:def_index]):
+                return False
+            # `block` need not be the loop body itself: an arm of a conditional ends here too, and
+            # what follows the conditional may still read the temp.
+            return continuation is None or lifetime.dead_in(
+                _Continuation.after(statements, def_index + 2, continuation), temp
+            )
         # The use may also be followed by more statements, as long as no read of `temp` survives
         # anywhere (none in the rest of the block, none elsewhere in the function). A copy of another
         # local (`t = i; i++; use(t)`) is left alone: inlining it turns the use into `i - 1`, which
@@ -3137,7 +3149,10 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                         # would run twice).
                         if not (
                             isinstance(expr_to_inline, IRExpression)
-                            and (not inside_loop_body or self._provably_loop_fresh(block, i, temp_local))
+                            and (
+                                not inside_loop_body
+                                or self._provably_loop_fresh(block, i, temp_local, continuation)
+                            )
                             and i + 1 < len(statements)
                             and (
                                 self._call_move_ok(statements[i + 1], temp_local)
@@ -3225,7 +3240,10 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                             and not (
                                 self._has_nontrivial_computation(expr_to_inline)
                                 and (
-                                    (inside_loop_body and not self._provably_loop_fresh(block, i, temp_local))
+                                    (
+                                        inside_loop_body
+                                        and not self._provably_loop_fresh(block, i, temp_local, continuation)
+                                    )
                                     or self._count_local_reads(next_stmt, temp_local) > 1
                                 )
                             )
@@ -3249,7 +3267,10 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                             later_uses = (
                                 False
                                 if rebinds
-                                or (inside_loop_body and self._provably_loop_fresh(block, i, temp_local))
+                                or (
+                                    inside_loop_body
+                                    and self._provably_loop_fresh(block, i, temp_local, continuation)
+                                )
                                 else (
                                     (hazardous and not self._read_only_by(next_stmt, temp_local))
                                     or not (
@@ -3300,7 +3321,9 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                                         if (
                                             inside_loop_body
                                             and not sole_reader
-                                            and not self._provably_loop_fresh(block, i, temp_local)
+                                            and not self._provably_loop_fresh(
+                                                block, i, temp_local, continuation
+                                            )
                                         ):
                                             new_statements.append(current_stmt)
                                             new_statements.append(next_stmt)
