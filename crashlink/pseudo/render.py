@@ -883,7 +883,9 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             rendered[i] = _expression_to_haxe(made.target, code, ir_function)
         elif not isinstance(params[i], Ref):
             rendered[i] = f"{rendered[i]}.get()"
-    while rendered:
+    # A method read through Dynamic and called on the spot has no signature to fill an omitted argument.
+    through_dynamic = isinstance(expr.target, IRField) and expr.target.dynamic
+    while rendered and not through_dynamic:
         last = call_args[len(rendered) - 1]
         if not (
             isinstance(last, IRConst)
@@ -917,7 +919,8 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
     for i, text in enumerate(rendered):
         arg = call_args[i]
         if (
-            isinstance(arg, IRConst)
+            not through_dynamic
+            and isinstance(arg, IRConst)
             and arg.const_type == IRConst.ConstType.NULL
             and isinstance(params[i], Ref)
             # A later bare `null` could be taken for this parameter, leaving the one it was for unfilled.
