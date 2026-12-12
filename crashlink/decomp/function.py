@@ -709,6 +709,7 @@ class IRFunction:
             reg_idx=reg_idx,
             defining_op_idx=defining_op_idx,
         )
+        new_local.debug_name = base_name
         self.locals[reg_idx] = new_local
         self.all_locals.append(new_local)
         # Cached blocks may still reference the old local object; force them to
@@ -1067,7 +1068,9 @@ class IRFunction:
                     # A closure captured the old value by value, so a write to the variable
                     # (the same name, or its renamed form) is a new `var`.
                     self._split_local(reg_idx, name, defining_op_idx=op_idx, avoid_same_reg=True, fresh=True)
-                elif current.name != name:
+                elif current.name != name and current.debug_name != name:
+                    # (A local renamed `e1` because another register holds `e` is still `e` to the
+                    # debug info: its later writes are the same variable, not a new one.)
                     self._split_local(reg_idx, name, defining_op_idx=op_idx)
             return
         # No debug name at this op. If it still writes a register that currently

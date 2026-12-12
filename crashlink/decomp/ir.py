@@ -253,6 +253,9 @@ class IRLocal(IRExpression):
         self.type = type
         self.reg_idx = reg_idx
         self.defining_op_idx: Optional[int] = defining_op_idx
+        # The debug info's name for the variable, before the lifter renamed it to keep it apart
+        # from a same-named variable in another register (`e` became `e1`).
+        self.debug_name: Optional[str] = None
         # Set by IRNativeArrayAllocOptimizer when this local is bound to a
         # `Native.alloc_array(ty, size)` result: the bytecode's own "Array" kind
         # carries no element-type info, but Haxe's hl.NativeArray<T> needs one,
