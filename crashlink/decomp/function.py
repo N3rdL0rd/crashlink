@@ -3455,12 +3455,18 @@ class IRFunction:
                     case_keys[target_node] = case_val
                 self.locals = entry_locals.copy()
                 self._new_defined_regs = entry_new_regs.copy()
-                case_block_ir = self._lift_block(
-                    target_node,
-                    visited.copy(),
-                    stop_at=convergence_node,
-                    loop_ctx=loop_ctx,
-                )
+                if loop_ctx is not None and target_node == loop_ctx.header:
+                    # An arm that goes straight back to the loop header is a `continue`: the header is
+                    # in `visited`, so lifting it would give an empty arm that falls out of the switch.
+                    case_block_ir = IRBlock(self.code)
+                    case_block_ir.statements.append(IRContinue(self.code, synthetic=not self._trap_depth))
+                else:
+                    case_block_ir = self._lift_block(
+                        target_node,
+                        visited.copy(),
+                        stop_at=convergence_node,
+                        loop_ctx=loop_ctx,
+                    )
                 new_regs |= self._new_defined_regs
                 if edge_type.startswith("switch: case:"):
                     cases[case_keys[target_node]] = case_block_ir

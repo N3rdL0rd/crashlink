@@ -443,3 +443,10 @@ def test_blit_on_an_array_of_dynamic_keeps_its_class(tmp_path: Path) -> None:
     # From Dead Cells' libs.RandDeck.grow: `a.blit(...)` on an `Array<Dynamic>` field. The value is an
     # ArrayDyn, which is not an ArrayBase: casting it to one failed at run time.
     _behaves_like_the_original(tmp_path, "FuzzDynArrayBlit")
+
+
+def test_switch_default_that_continues_the_loop(tmp_path: Path) -> None:
+    # From Dead Cells' Entity.refreshIcons: `default: continue;` in a switch followed by code that
+    # reads what the cases assigned. Dropping the default let the stale value of the previous
+    # iteration through (and an empty icon name threw "Unknown frame").
+    _behaves_like_the_original(tmp_path, "FuzzSwitchDefaultContinue")
