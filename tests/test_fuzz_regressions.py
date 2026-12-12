@@ -3,6 +3,7 @@
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Dict
 
 import pytest
 
@@ -168,7 +169,7 @@ def test_the_project_recompiles(exported: Path) -> None:
     assert result.returncode == 0, result.stderr
 
 
-def _behaves_like_the_original(tmp_path: Path, name: str) -> None:
+def _behaves_like_the_original(tmp_path: Path, name: str) -> Dict[str, str]:
     from crashtest.behavior import compare_programs, compile_haxe, resolve_hl_runtime
 
     if not shutil.which("haxe") or resolve_hl_runtime() is None:
@@ -183,6 +184,7 @@ def _behaves_like_the_original(tmp_path: Path, name: str) -> None:
     assert result.returncode == 0, result.stderr
     compared = compare_programs(original, folder / "out.hl", name)
     assert compared.passed, compared.to_json()
+    return files
 
 
 def test_value_of_a_try_expression_survives_the_join(tmp_path: Path) -> None:
@@ -491,3 +493,11 @@ def test_array_literal_nested_in_a_call_argument(tmp_path: Path) -> None:
     # the literal folder dropped the allocation and the store without replacing the use, which
     # passed a null native array (a segfault in the original game's level generation).
     _behaves_like_the_original(tmp_path, "FuzzArrayLiteralInCallArg")
+
+
+def test_captured_array_keeps_its_element_type_inside_a_lambda(tmp_path: Path) -> None:
+    # From Dead Cells' Arbiter.initSkills: a lambda stored into an `Array<Null<Float>>` it captured through
+    # a local typed `Array<Dynamic>`, which routes the store through `ArrayDyn.setDyn` and its checked cast
+    # of the boxed Float ("Can't cast f64 to null<f64>").
+    files = _behaves_like_the_original(tmp_path, "FuzzCapturedNullableArray")
+    assert "Array<Dynamic>" not in "".join(files.values())

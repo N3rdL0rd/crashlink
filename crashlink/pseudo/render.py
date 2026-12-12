@@ -1047,6 +1047,24 @@ def _expression_to_haxe(
     return text
 
 
+def _retype_capture_aliases(body: str, captured: List[str], ir_function: Optional[IRFunction]) -> str:
+    """A local a lambda body copies out of its capture context is declared erased (`Array<Dynamic>`)
+    in the helper; the variable it was captured from has the real type, and a store through the
+    erased view takes a different (checked) path than the typed array the source wrote to."""
+    declared = getattr(ir_function, "_local_types", {})
+
+    def retype(m: "re.Match[str]") -> str:
+        index = int(m.group(3))
+        outer = declared.get(strip(captured[index])) if index < len(captured) else None
+        if outer and outer.startswith("Array<") and outer != "Array<Dynamic>":
+            return f"{m.group(1)}: {outer} = {m.group(2)}"
+        return m.group(0)
+
+    return re.sub(
+        rf"(\bvar \w+): Array<Dynamic> = ((?:{OPEN}.)?{_CTX_MARK}(\d+){_CTX_MARK}(?:{CLOSE})?)", retype, body
+    )
+
+
 def _render_expression(
     expr: Optional[IRStatement],
     code: Bytecode,
@@ -1541,6 +1559,7 @@ def _render_expression(
                 captured = [_expression_to_haxe(c, code, ir_function) for c in expr.captures]
                 params, body = ctx_entry
                 body = _unshadow_captures(body, captured)
+                body = _retype_capture_aliases(body, captured, ir_function)
                 body = re.sub(
                     rf"(?:{OPEN}.)?{_CTX_MARK}(\d+){_CTX_MARK}(?:{CLOSE})?",
                     lambda m: captured[int(m.group(1))],
