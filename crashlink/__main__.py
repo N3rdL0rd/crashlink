@@ -776,6 +776,8 @@ def project_main(argv: List[str]) -> None:
     parser.add_argument("file", help="Input .hl / .dat file")
     parser.add_argument("output", help="Folder to write the project into")
     parser.add_argument("--stubs", action="store_true", help="Stub every function body")
+    parser.add_argument("--force", action="store_true", help="Write even if the folder is not empty")
+    parser.add_argument("-N", "--no-constants", action="store_true", help="Skip constant resolution")
     parser.add_argument(
         "--haxe-version",
         default="4.3",
