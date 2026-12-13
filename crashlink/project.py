@@ -26,11 +26,11 @@ import collections
 import os
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from .recovery import abstracts, typeinit
 from . import disasm
-from .core import Bytecode, Enum, Function, Obj, is_static_name
+from .core import Bytecode, Enum, Function, Native, Obj, is_static_name
 from .stdlib.types import STD_TYPES
 
 if TYPE_CHECKING:
@@ -678,29 +678,117 @@ def export(
     stubs: bool = False,
     progress: Optional[Callable[[int, int], None]] = None,
     haxe_version: Tuple[int, int] = (4, 3),
+    jobs: int = 1,
 ) -> Dict[str, str]:
     """The project's files, by path relative to its root: `build.hxml` and `src/...`.
 
     `haxe_version` is the compiler the project has to build with: older ones lack `??` (4.3) and
-    `Std.isOfType` (4.2), which are then written the way those versions take."""
-    from . import pseudo
+    `Std.isOfType` (4.2), which are then written the way those versions take. `jobs` renders that
+    many modules at once in forked processes (the image is shared, not copied); the output is the
+    same at any `jobs`."""
     from .pseudo import render
 
     plan = layout(code)
-    externs = pseudo.ProjectExterns()
-    texts: Dict[int, str] = {}
     modules = sorted(plan.modules.values(), key=lambda m: m.dotted)
     previous = render.HAXE_VERSION
     render.HAXE_VERSION = haxe_version
     try:
-        for done, module in enumerate(modules):
-            for declaration in module.declarations:
-                texts[id(declaration)] = _render(code, declaration, stubs, externs)
-            if progress is not None:
-                progress(done + 1, len(modules))
+        texts, externs = _render_modules(code, modules, stubs, progress, jobs)
     finally:
         render.HAXE_VERSION = previous
     return _assemble(code, plan, texts, externs)
+
+
+_POOL: Dict[str, Any] = {}
+"""What the forked workers read: the image, the modules, and the render settings."""
+
+
+def _render_one(
+    index: int,
+) -> Tuple[
+    int, List[str], Dict[int, Native], Dict[int, Tuple[str, int]], Set[int], Dict[Tuple[str, str], Any]
+]:
+    """Render one module's declarations, with the externs they call."""
+    from . import pseudo
+
+    code: Bytecode = _POOL["code"]
+    module = _POOL["modules"][index]
+    externs = pseudo.ProjectExterns()
+    texts = [_render(code, declaration, _POOL["stubs"], externs) for declaration in module.declarations]
+    # Recursive structures are collected across the whole image: a worker reports the ones it
+    # rendered through, by type index, and the parent publishes them before assembling.
+    types = _POOL["types"]
+    recursive = {types[key] for key in code._recursive_used if key in types}
+    # The element type of a class's array field is learned wherever the field is used, which may be
+    # another class's method: the parent pools it and renders a second time from the whole of it.
+    return index, texts, externs.natives, externs.functions, recursive, dict(code._global_field_elem_types)
+
+
+def _render_modules(
+    code: Bytecode,
+    modules: List[Any],
+    stubs: bool,
+    progress: Optional[Callable[[int, int], None]],
+    jobs: int,
+) -> Tuple[Dict[int, str], "pseudo.ProjectExterns"]:
+    """Render every module's declarations, in `jobs` processes when the platform can fork."""
+    from . import pseudo
+
+    externs = pseudo.ProjectExterns()
+    texts: Dict[int, str] = {}
+    if jobs > 1 and hasattr(os, "fork"):
+        import multiprocessing
+
+        _POOL.update(
+            code=code,
+            modules=modules,
+            stubs=stubs,
+            types={id(t.definition): i for i, t in enumerate(code.types)},
+        )
+        # Biggest first: the last module to finish then starts as early as possible.
+        order = sorted(
+            range(len(modules)),
+            key=lambda i: -sum(len(d.name) for d in modules[i].declarations),
+        )
+        # Two passes at most: the element type of a class's array field is learned wherever the
+        # field is used, which can be another class's method. The second pass starts from all of
+        # the first one's evidence, so no worker's text depends on what it rendered before.
+        units = 2 * len(modules)
+
+        def report(pass_index: int, done: int) -> None:
+            if progress is not None:
+                progress(min(units, pass_index * len(modules) + done), units)
+
+        discoveries: Dict[Tuple[str, str], Any] = {}
+        for pass_index in range(1 if stubs else 2):
+            externs.natives.clear()
+            externs.functions.clear()
+            found: Dict[Tuple[str, str], Any] = {}
+            with multiprocessing.get_context("fork").Pool(jobs) as pool:
+                for done, (index, rendered, natives, functions, recursive, evidence) in enumerate(
+                    pool.imap_unordered(_render_one, order, chunksize=1)
+                ):
+                    for position, declaration in enumerate(modules[index].declarations):
+                        texts[id(declaration)] = rendered[position]
+                    externs.natives.update(natives)
+                    externs.functions.update(functions)
+                    found.update(evidence)
+                    for type_index in recursive:
+                        code._recursive_used[id(code.types[type_index].definition)] = code.types[type_index]
+                    report(pass_index, done + 1)
+            if found == discoveries:
+                # The first pass saw all the evidence there is: its text already used it.
+                report(1, 2 * len(modules))
+                break
+            discoveries = found
+            code._global_field_elem_types = dict(found)
+        return texts, externs
+    for done, module in enumerate(modules):
+        for declaration in module.declarations:
+            texts[id(declaration)] = _render(code, declaration, stubs, externs)
+        if progress is not None:
+            progress(done + 1, len(modules))
+    return texts, externs
 
 
 _CONTEXT_ENUM = re.compile(r"^enum (__ClosureCtx_\d+) \{\n(?:[^\n]*\n)*?\}\n\n?", re.M)

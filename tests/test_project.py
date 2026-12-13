@@ -134,3 +134,12 @@ def test_project_recompiles_and_runs_the_same(original: Path, tmp_path: Path) ->
 
 def test_stubbed_project_compiles(original: Path, tmp_path: Path) -> None:
     _export(original, tmp_path / "stubbed", stubs=True)
+
+
+def test_parallel_export_writes_the_same_project(original: Path) -> None:
+    # Rendered by several processes, the project must be the one process's: no worker's text may
+    # depend on which other modules it happened to render first (array field element types are
+    # learned wherever the field is used, another class's method included).
+    code = Bytecode.from_path(str(original))
+    serial = project.export(code)
+    assert project.export(code, jobs=3) == serial

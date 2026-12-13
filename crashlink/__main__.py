@@ -777,6 +777,14 @@ def project_main(argv: List[str]) -> None:
     parser.add_argument("output", help="Folder to write the project into")
     parser.add_argument("--stubs", action="store_true", help="Stub every function body")
     parser.add_argument("--force", action="store_true", help="Write even if the folder is not empty")
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=min(os.cpu_count() or 1, 16),
+        metavar="N",
+        help="Render N modules at once (default: cores, up to 16; 1 renders them in this process)",
+    )
     parser.add_argument("-N", "--no-constants", action="store_true", help="Skip constant resolution")
     parser.add_argument(
         "--haxe-version",
@@ -811,7 +819,9 @@ def project_main(argv: List[str]) -> None:
                 bar.update(done - bar.n)
         except ImportError:
             pass
-    files = project.export(code, stubs=args.stubs, progress=progress, haxe_version=(major, minor))
+    files = project.export(
+        code, stubs=args.stubs, progress=progress, haxe_version=(major, minor), jobs=max(1, args.jobs)
+    )
     if bar is not None:
         bar.close()
     project.write(args.output, files)
