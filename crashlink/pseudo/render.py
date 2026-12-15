@@ -204,6 +204,7 @@ from .locals import (
     _null_guarded_ref_source,
     _is_simple_render_expr,
     _is_single_use_render_expr,
+    _dead_pure_temps,
     _free_locals_in_expr,
     _source_redefined_before_use,
     _read_write_counts,
@@ -2585,6 +2586,11 @@ def _generate_statements(
     prev_render_subs = getattr(ir_function, "_render_subs", None)
     ir_function._render_subs = render_subs
 
+    dead_temps = getattr(ir_function, "_dead_pure_temps", None)
+    if dead_temps is None:
+        dead_temps = _dead_pure_temps(ir_function.block)
+        setattr(ir_function, "_dead_pure_temps", dead_temps)
+
     for stmt_index, stmt in enumerate(statements):
         if (
             isinstance(stmt, IRAssign)
@@ -2592,6 +2598,8 @@ def _generate_statements(
             and stmt.target.name in unused_static_aliases
         ):
             continue
+        if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal) and stmt.target.name in dead_temps:
+            continue  # a dead pure temporary: declaring/assigning it only costs a register
         stmt_start_line = len(output_lines)
         # Substitutions are valid for the statement's own expressions unless a
         # local they depend on is overwritten before that expression is evaluated.
@@ -4469,6 +4477,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         )
     op_to_line: Dict[int, int] = {}
     setattr(ir_func, "_read_write_counts", None)
+    setattr(ir_func, "_dead_pure_temps", None)
     body_lines = _generate_statements(
         ir_func.block.statements,
         code,

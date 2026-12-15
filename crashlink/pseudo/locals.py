@@ -154,6 +154,79 @@ def _is_single_use_render_expr(expr: IRExpression) -> bool:
     return isinstance(expr, (IRLocal, IRConst))
 
 
+def _is_pure_render_expr(expr: IRExpression) -> bool:
+    """Whether evaluating `expr` can have no effect worth keeping: locals, plain
+    constants, and arithmetic/logic over them. Division and modulo can trap on a
+    zero divisor, a stepped arithmetic mutates its operand, and everything else
+    (calls, field/array reads, casts, allocations) can trap or mutate, so a dead
+    assignment holding one of those may be observable and must stay."""
+    if isinstance(expr, IRLocal):
+        return True
+    if isinstance(expr, IRConst):
+        return expr.const_type in (
+            IRConst.ConstType.INT,
+            IRConst.ConstType.FLOAT,
+            IRConst.ConstType.BOOL,
+            IRConst.ConstType.STRING,
+            IRConst.ConstType.NULL,
+        )
+    if isinstance(expr, IRArithmetic):
+        return (
+            not expr.step
+            and expr.op
+            not in (
+                IRArithmetic.ArithmeticType.SDIV,
+                IRArithmetic.ArithmeticType.UDIV,
+                IRArithmetic.ArithmeticType.SMOD,
+                IRArithmetic.ArithmeticType.UMOD,
+            )
+            and _is_pure_render_expr(expr.left)
+            and _is_pure_render_expr(expr.right)
+        )
+    if isinstance(expr, IRBoolExpr):
+        return (expr.left is None or _is_pure_render_expr(expr.left)) and (
+            expr.right is None or _is_pure_render_expr(expr.right)
+        )
+    if isinstance(expr, (IRNeg, IRNot)):
+        return expr.expr is not None and _is_pure_render_expr(expr.expr)
+    return False
+
+
+def _dead_pure_temps(root: IRStatement) -> Set[str]:
+    """Names of anonymous (`varN`) temporaries that are never read and whose every
+    write is a pure expression: the dead caches/initializers lifting leaves behind.
+    Declaring or assigning them would allocate a register that recompiles to a
+    store nothing loads, changing the register allocation around it."""
+    counts = _read_write_counts(root)
+    pure_writes: Dict[str, bool] = {}
+    seen: Set[int] = set()
+    pending: List[Optional[IRStatement]] = [root]
+    while pending:
+        node = pending.pop()
+        if node is None or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IRAssign) and isinstance(node.target, IRLocal):
+            name = node.target.name
+            if re.fullmatch(r"var\d+", name):
+                pure_writes[name] = pure_writes.get(name, True) and _is_pure_render_expr(node.expr)
+            pending.append(node.expr)
+            continue
+        if isinstance(node, IRArithmetic):
+            pending.extend((node.left, node.right))
+            continue
+        for child in node.get_children():
+            if isinstance(child, IRBlock):
+                pending.extend(child.statements)
+            else:
+                pending.append(child)
+    return {
+        name
+        for name, pure in pure_writes.items()
+        if pure and counts.get(name, (0, 0))[0] == 0 and counts.get(name, (0, 0))[1] >= 1
+    }
+
+
 def _free_locals_in_expr(expr: IRExpression) -> Set[IRLocal]:
     found: Set[IRLocal] = set()
 
@@ -496,7 +569,10 @@ def _plan_declarations(
 ) -> None:
     """Decide where each local is declared: inline at its defining statement (recorded in
     `inline_declarations`) or up front (appended to `output_lines`)."""
+    dead_temps = _dead_pure_temps(ir_func.block)
     for local_name in local_types:
+        if local_name in dead_temps:
+            continue  # never read, and every write is pure: no declaration is observable
         if local_name in initial_declared_vars or local_name == "this":
             continue
         # Catch-clause locals are declared by the `catch (e:T)` syntax; skip them.

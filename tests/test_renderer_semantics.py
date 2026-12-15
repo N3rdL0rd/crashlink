@@ -495,6 +495,45 @@ def test_cooldown_check_keeps_its_materialized_shape(tmp_path):
     assert "now " + chr(62) + "= readyAt" not in out
 
 
+def test_dead_pure_temporaries_are_identified():
+    # A `varN` temporary that is never read and only ever holds a pure arithmetic
+    # result is a dead cache: neither its declaration nor its assignment is
+    # observable. A dead temporary holding a call, or a division that can trap,
+    # or a temporary that is read, must keep its assignment.
+    from crashlink.decomp.ir import IRArithmetic
+    from crashlink.pseudo.locals import _dead_pure_temps
+
+    code = Bytecode.create_empty()
+    value = IRLocal("value", tIndex(1), code)
+    one = IRConst(code, IRConst.ConstType.INT, value=1)
+    two = IRConst(code, IRConst.ConstType.INT, value=2)
+
+    def block(*statements):
+        result = IRBlock(code)
+        result.statements = list(statements)
+        return result
+
+    def temp(name):
+        return IRLocal(name, tIndex(1), code)
+
+    root = block(
+        IRAssign(code, temp("var5"), IRArithmetic(code, value, one, IRArithmetic.ArithmeticType.MUL)),
+        IRAssign(code, temp("var6"), IRArithmetic(code, value, two, IRArithmetic.ArithmeticType.ADD)),
+        IRAssign(
+            code,
+            temp("var7"),
+            IRArithmetic(code, value, one, IRArithmetic.ArithmeticType.SDIV),
+        ),
+        IRAssign(
+            code,
+            temp("var8"),
+            IRArithmetic(code, value, one, IRArithmetic.ArithmeticType.ADD),
+        ),
+        IRReturn(code, temp("var8")),
+    )
+    assert _dead_pure_temps(root) == {"var5", "var6"}
+
+
 def test_boxing_temporaries_and_dead_markers_are_dropped():
     code = Bytecode.from_path("tests/haxe/AbstractOps.hl")
     out = IRClass(code, code.get_test_obj("AbstractOps")).pseudo()
