@@ -52,6 +52,10 @@ class Declaration:
     definition: Union[Obj, Enum]
     #: First source line of the type's code, to keep the module's order; 0 when unknown.
     line: int = 0
+    #: The type's index in the image's type list: the order declarations were laid out in,
+    #: kept so ties (unknown lines, types moved between modules) sort the same however the
+    #: declaration lists were built.
+    index: int = 0
 
 
 @dataclass
@@ -205,12 +209,13 @@ def layout(code: Bytecode) -> Layout:
         if isinstance(typ.definition, Enum) and typ.definition.name.value:
             enum_names.add(typ.definition.name.resolve(code))
 
-    def place(package: str, module: str, declaration: Declaration) -> None:
+    def place(package: str, module: str, declaration: Declaration, position: int) -> None:
         dotted = f"{package}.{module}" if package else module
+        declaration.index = position
         modules.setdefault(dotted, Module(package, module)).declarations.append(declaration)
 
     seen_abstracts = set()
-    for typ in code.types:
+    for position, typ in enumerate(code.types):
         definition = typ.definition
         if isinstance(definition, Enum):
             # Unnamed enums are closure capture contexts, declared by their class.
@@ -224,6 +229,7 @@ def layout(code: Bytecode) -> Layout:
                 package,
                 private_module or short,
                 Declaration("enum", short, private_module is not None, definition),
+                position,
             )
             continue
         if not isinstance(definition, Obj):
@@ -236,7 +242,15 @@ def layout(code: Bytecode) -> Layout:
             seen_abstracts.add(id(abstract))
             package, _, module = abstract.module.rpartition(".")
             line = _source_file(code, _functions(code, abstract.obj), abstract.name)[1]
-            place(package, module, Declaration("abstract", abstract.name, False, abstract.obj, line))
+            # A private abstract's path is `pkg._Module.Name`: declared `private` in that
+            # module, like the private types around it, so it keeps that bytecode name.
+            private = _split(abstract.path)[1] is not None
+            place(
+                package,
+                module,
+                Declaration("abstract", abstract.name, private, abstract.obj, line),
+                position,
+            )
             continue
         if raw.endswith(abstracts.IMPL_SUFFIX) and not (
             _split(_bytecode_name(raw))[1] is not None
@@ -253,11 +267,14 @@ def layout(code: Bytecode) -> Layout:
         functions = _functions(code, definition)
         if _is_std(code, name, functions):
             continue
-        package, private_module, short = _split(name)
+        # An interface's registration name carries its module (`pkg._Module.Name` when
+        # private) even where its static half's name does not.
+        listed = interface.name if interface is not None else name
+        package, private_module, short = _split(listed)
         kind = "interface" if interface is not None else "class"
         source, line = _source_file(code, functions, short)
         if private_module is not None:
-            place(package, private_module, Declaration(kind, short, True, definition, line))
+            place(package, private_module, Declaration(kind, short, True, definition, line), position)
             continue
         module = short
         if source is not None:
@@ -268,7 +285,7 @@ def layout(code: Bytecode) -> Layout:
                     paths[name] = f"{package}.{stem}.{short}"
                 else:
                     imports.append(f"{stem}.{short}")
-        place(package, module, Declaration(kind, short, False, definition, line))
+        place(package, module, Declaration(kind, short, False, definition, line), position)
 
     for module in modules.values():
         module.declarations.sort(key=_declaration_order(module))
@@ -324,6 +341,158 @@ def _rewriter(paths: Dict[str, str]) -> Callable[[str], str]:
     return lambda text: disasm.source_paths(disasm.outside_literals(text, rewrite_chunk))
 
 
+_MEMBER = re.compile(r"\b(?:static\s+)?(?:inline\s+)?(var|function)\s+([A-Za-z_]\w*)")
+
+
+def _brace_depths(lines: List[str]) -> Optional[List[int]]:
+    """Brace depth after each line, string literals and comments aside; None when the
+    braces never balance, so the text is not the shape `_order_static_members` expects."""
+    depths: List[int] = []
+    depth = 0
+    block_comment = False
+    for line in lines:
+        i = 0
+        while i != len(line):
+            if block_comment:
+                stop = line.find("*/", i)
+                if stop == -1:
+                    i = len(line)
+                else:
+                    block_comment = False
+                    i = stop + 2
+                continue
+            pair = line[i : i + 2]
+            if pair == "/*":
+                block_comment = True
+                i += 2
+                continue
+            if pair == "//":
+                break
+            ch = line[i]
+            if ch == '"' or ch == "'":
+                i += 1
+                while i != len(line):
+                    if line[i] == "\\":
+                        i = min(i + 2, len(line))
+                        continue
+                    i += 1
+                    if line[i - 1] == ch:
+                        break
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        depths.append(depth)
+        if depth != abs(depth):
+            return None
+    if depth != 0 or block_comment:
+        return None
+    return depths
+
+
+def _static_slots(code: Bytecode, definition: Obj) -> List[str]:
+    """The static half's field names in slot order: static variables and static functions
+    share that one list, interleaved as they were declared."""
+    for half in _halves(definition):
+        try:
+            name = half.name.resolve(code)
+        except Exception:
+            continue
+        if is_static_name(name):
+            try:
+                return [member.name.resolve(code) for member in half.fields]
+            except Exception:
+                return []
+    return []
+
+
+def _member_name(block: List[str]) -> Optional[str]:
+    for line in block:
+        found = _MEMBER.search(line)
+        if found is not None:
+            return found.group(2)
+    return None
+
+
+def _order_static_members(text: str, name: str, slots: List[str]) -> str:
+    """Declare a class's static variables and static functions interleaved, in the static
+    half's slot order (`slots`). The renderer groups them apart (variables first, then
+    functions, the functions in binding order), and the compiler numbers static slots in
+    declaration order, so grouping shifts every slot after the first static function.
+    Instance fields and prototypes keep their own orders either way, so only the static
+    members move, together, to where the first of them was. Anything whose shape is not
+    the renderer's (unbalanced braces, no class header for `name`) is left as it is."""
+    if not slots:
+        return text
+    rank = {slot: position for position, slot in enumerate(slots)}
+    lines = text.split("\n")
+    depths = _brace_depths(lines)
+    if depths is None:
+        return text
+    header = next(
+        (
+            i
+            for i, line in enumerate(lines)
+            if depths[i] == 1
+            and re.search(rf"\bclass\s+{re.escape(name)}\b", line)
+            and line.rstrip().endswith("{")
+        ),
+        None,
+    )
+    if header is None:
+        return text
+    close = len(lines) - 1
+    while close > header and not lines[close].strip():
+        close -= 1
+    if lines[close].strip() != "}" or depths[close] != 0:
+        return text
+    # Blocks of (blank lines before it, its lines, its static slot rank, or -1).
+    blocks: List[Tuple[List[str], List[str], int]] = []
+    sep: List[str] = []
+    cur: Optional[List[str]] = None
+    cur_sep: List[str] = []
+    for i in range(header + 1, close):
+        line = lines[i]
+        if cur is None:
+            if not line.strip():
+                sep.append(line)
+                continue
+            cur = [line]
+            cur_sep = sep
+            sep = []
+        else:
+            cur.append(line)
+        if depths[i] == 1 and (line.rstrip().endswith(";") or line.rstrip().endswith("}")):
+            member = _member_name(cur)
+            blocks.append((cur_sep, cur, rank.get(member, -1) if member is not None else -1))
+            cur = None
+    if cur is not None:
+        member = _member_name(cur)
+        blocks.append((cur_sep, cur, rank.get(member, -1) if member is not None else -1))
+    trailing = sep
+    placed = [i for i, block in enumerate(blocks) if block[2] != -1]
+    if len(placed) == 0 or len(placed) == 1:
+        return text
+    ranks = [block[2] for block in blocks if block[2] != -1]
+    contiguous = placed == list(range(placed[0], placed[0] + len(placed)))
+    if ranks == sorted(ranks) and contiguous:
+        return text
+    statics = sorted((block for block in blocks if block[2] != -1), key=lambda block: block[2])
+    others = [block for block in blocks if block[2] == -1]
+    at = sum(1 for block in blocks[: placed[0]] if block[2] == -1)
+    ordered = others[:at] + statics + others[at:]
+    out = lines[: header + 1]
+    for position, (block_sep, block_lines, _) in enumerate(ordered):
+        if position != 0:
+            out.extend(block_sep)
+        out.extend(block_lines)
+    out.extend(trailing)
+    out.extend(lines[close:])
+    return "\n".join(out)
+
+
 def _render(code: Bytecode, declaration: Declaration, stubs: bool, externs: "pseudo.ProjectExterns") -> str:
     from . import pseudo
     from .decomp import IRClass
@@ -335,14 +504,18 @@ def _render(code: Bytecode, declaration: Declaration, stubs: bool, externs: "pse
         )
     target = pseudo.ModuleDeclaration(declaration.name, declaration.private, externs)
     if stubs:
-        return pseudo._stub_class(code, definition, target)
-    try:
-        return pseudo._class_body(IRClass(code, definition), module=target)[0]
-    except Exception as e:
-        # Keep the project whole: the type with its signatures, and why it isn't decompiled.
-        return f"// decompilation failed: {type(e).__name__}: {e}\n" + pseudo._stub_class(
-            code, definition, target
-        )
+        text = pseudo._stub_class(code, definition, target)
+    else:
+        try:
+            text = pseudo._class_body(IRClass(code, definition), module=target)[0]
+        except Exception as e:
+            # Keep the project whole: the type with its signatures, and why it isn't decompiled.
+            text = f"// decompilation failed: {type(e).__name__}: {e}\n" + pseudo._stub_class(
+                code, definition, target
+            )
+    if declaration.kind == "class":
+        text = _order_static_members(text, declaration.name, _static_slots(code, definition))
+    return text
 
 
 def _defines(code: Bytecode) -> List[str]:
@@ -669,8 +842,10 @@ def _move_declaration(
 
 
 def _declaration_order(module: Module):
-    """The module's main type first, the rest in source order."""
-    return lambda d: (d.name != module.name, d.line == 0, d.line)
+    """The module's main type first, the rest in source order; types with no source line
+    (enums and interfaces, which have no code to place them by) keep the image's type
+    order, so the text is the same however the declaration lists were assembled."""
+    return lambda d: (d.name != module.name, d.line == 0, d.line, d.index)
 
 
 def export(
@@ -773,6 +948,10 @@ def _render_modules(
                     code._recursive_used[id(code.types[type_index].definition)] = code.types[type_index]
                 if progress is not None:
                     progress(done + 1, len(modules))
+        # Workers finish in no particular order: index the merged externs the same way
+        # however they were collected, so the project text cannot depend on job order.
+        externs.natives = dict(sorted(externs.natives.items()))
+        externs.functions = dict(sorted(externs.functions.items()))
         return texts, externs
     base = dict(code._global_field_elem_types)
     for done, module in enumerate(modules):
@@ -782,6 +961,8 @@ def _render_modules(
             texts[id(declaration)] = _render(code, declaration, stubs, externs)
         if progress is not None:
             progress(done + 1, len(modules))
+    externs.natives = dict(sorted(externs.natives.items()))
+    externs.functions = dict(sorted(externs.functions.items()))
     return texts, externs
 
 
