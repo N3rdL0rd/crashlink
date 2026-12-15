@@ -63,7 +63,9 @@ def render(code: Bytecode, name: str) -> str:
 
 def test_closure_over_this_renders_as_lambda(program: Bytecode) -> None:
     rendered = render(program, "register")
-    assert "(r) -> this.status = r" in rendered
+    # `hook` takes an `Int -> Void` callback, so the discarded assignment renders
+    # as a block lambda rather than an arrow typed by the assignment's value.
+    assert "(r) -> { this.status = r; }" in rendered
     assert "__anon_" not in rendered
 
 
