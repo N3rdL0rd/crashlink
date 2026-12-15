@@ -195,6 +195,50 @@ class Main {
     assert actual == expected
 
 
+def test_nested_lambdas_sharing_the_outer_context_render_as_lambdas(tmp_path: Path) -> None:
+    # Two lambdas inside a capturing lambda share the outer capture context object
+    # itself as their environment; that aliasing is the outer lambda's captures, so
+    # neither the outer nor the inner lambdas need a synthetic context enum or `.bind`.
+    source = """
+class Main {
+    static function main() {
+        var x = 1;
+        var outer = function() {
+            var f = function() { return x + 1; };
+            var g = function() { return x + 2; };
+            return f() + g();
+        };
+        Sys.println(outer());
+    }
+}
+"""
+    files, expected, actual = roundtrip(tmp_path, source)
+    assert "__ClosureCtx" not in files["src/Main.hx"]
+    assert ".bind(" not in files["src/Main.hx"]
+    assert "() -> x + 1" in files["src/Main.hx"]
+    assert "() -> x + 2" in files["src/Main.hx"]
+    assert actual == expected
+
+
+def test_capture_written_after_the_closure_keeps_its_binding(tmp_path: Path) -> None:
+    # The captured variable is rewritten after the closure is made but before it runs:
+    # a lambda over the variable would be correct here only because Haxe boxes it, while
+    # the context the compiler built holds the old value -- so the binding must not be
+    # flattened into a plain capture of the value at creation time.
+    source = """
+class Main {
+    static function main() {
+        var x = 1;
+        var f = function() { return x; };
+        x = 2;
+        Sys.println(f());
+    }
+}
+"""
+    files, expected, actual = roundtrip(tmp_path, source)
+    assert actual == expected
+
+
 def test_closure_that_only_throws_keeps_its_void_type(tmp_path: Path) -> None:
     # `() -> throw x` would be typed as returning Dynamic, which a Void function value can't be cast from.
     source = """

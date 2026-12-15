@@ -196,7 +196,9 @@ def _unshadow_captures(body: str, captured: List[str]) -> str:
 
 def _capture_context_in_place(ir_func: IRFunction, ctx_bodies: Dict[int, Tuple[List[str], str]]) -> None:
     """The same as `_hoist_closure_contexts` for a context the optimizer already folded into the
-    closure that is bound to it."""
+    closure that is bound to it, and for a closure bound to the enclosing closure's own context
+    parameter (the shared/aliased context of nested lambdas capturing the same variables)."""
+    ctx_param_name = getattr(ir_func, "_ctx_param_name", None)
     for block in [n for n in _walk_ir(ir_func.block) if isinstance(n, IRBlock)]:
         for idx, stmt in enumerate(block.statements):
             for node in _walk_ir(stmt):
@@ -204,14 +206,49 @@ def _capture_context_in_place(ir_func: IRFunction, ctx_bodies: Dict[int, Tuple[L
                     isinstance(node, IRBoundClosure)
                     and node.captures is None
                     and node.fun.findex.value in ctx_bodies
-                    and isinstance(node.obj, IREnumConstruct)
-                    and isinstance(node.obj.get_type().definition, Enum)
-                    and cast(Enum, node.obj.get_type().definition).name.value == 0
-                    and all(_is_capture_variable(a, ir_func) for a in node.obj.args)
                 ):
                     continue
-                captured = node.obj.args
                 params, body = ctx_bodies[node.fun.findex.value]
+                captured: List[IRExpression]
+                if isinstance(node.obj, IREnumConstruct):
+                    definition = node.obj.get_type().definition
+                    if not (
+                        isinstance(definition, Enum)
+                        and definition.name.value == 0
+                        and all(_is_capture_variable(a, ir_func) for a in node.obj.args)
+                    ):
+                        continue
+                    captured = node.obj.args
+                elif (
+                    ctx_param_name is not None
+                    and isinstance(node.obj, IRLocal)
+                    and node.obj.name == ctx_param_name
+                ):
+                    # Nested captures reuse the enclosing context object itself as their
+                    # environment: what they capture is that object's parameters, read
+                    # through the enclosing parameter (which the placeholder rendering
+                    # above resolves when this function is itself inlined).
+                    definition = node.obj.get_type().definition
+                    if not (
+                        isinstance(definition, Enum)
+                        and definition.name.value == 0
+                        and len(definition.constructs) == 1
+                    ):
+                        continue
+                    field_types = definition.constructs[0].params
+                    if any(
+                        isinstance(n, IRAssign)
+                        and isinstance(n.target, IRLocal)
+                        and n.target.name == ctx_param_name
+                        for n in _walk_ir(ir_func.block)
+                    ):
+                        continue  # rebinding the context would retarget a lambda, not the closure
+                    captured = [
+                        IREnumField(ir_func.code, node.obj, f"param{i}", field_type, 0)
+                        for i, field_type in enumerate(field_types)
+                    ]
+                else:
+                    continue
                 if any(int(m) >= len(captured) for m in re.findall(_CTX_MARK + r"(\d+)" + _CTX_MARK, body)):
                     continue
                 if _parameters_shadow(params, captured):
