@@ -361,6 +361,38 @@ def test_nonnull_facts_flow_through_a_join_per_predecessor(tmp_path: Path) -> No
     assert sig_named(checked_before, "$Main.f") != sig_named(one_arm, "$Main.f")
 
 
+def test_array_length_spellings_are_one_load(tmp_path: Path) -> None:
+    # ArrayDyn.get_length, the ArrayObj/ArrayBytes length fields and ArraySize all
+    # read the backing array's size; a user field that happens to be named length
+    # is a different load and stays one.
+    from crashlink.equivalence.digest import explain
+
+    lt, gt = chr(60), chr(62)
+
+    def arr(elem: str) -> str:
+        return f"Array{lt}{elem}{gt}"
+
+    source = (
+        "class Box { public var v:Int; public function new(v:Int) { this.v = v; } }\n"
+        "class Foo { public var length:Int; public function new() { length = 0; } }\n"
+        "class Main {\n"
+        f"    @:keep static function dyn(a:{arr('Dynamic')}):Int {{ return a.length; }}\n"
+        f"    @:keep static function objs(a:{arr('Box')}):Int {{ return a.length; }}\n"
+        f"    @:keep static function ints(a:{arr('Int')}):Int {{ return a.length; }}\n"
+        "    @:keep static function usr(f:Foo):Int { return f.length; }\n"
+        "    static function main() {}\n}\n"
+    )
+    code = build_full(tmp_path, "a", source)
+
+    def text(name: str) -> str:
+        func = next(f for f in code.functions if code.full_func_name(f) == name)
+        return explain(code, func)
+
+    for name in ("$Main.dyn", "$Main.objs", "$Main.ints"):
+        assert "load(ArraySize, I32)" in text(name), name
+    assert "load(Field, length, obj:Foo, I32)" in text("$Main.usr")
+
+
 def test_a_function_without_a_signature_never_matches() -> None:
     from crashlink.equivalence import Signature
 

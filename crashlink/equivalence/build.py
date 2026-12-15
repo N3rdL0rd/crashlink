@@ -161,6 +161,8 @@ OUT_ONLY = {("native", "std.itos"), ("native", "std.ftos")}
 """Natives whose second argument is an out-parameter."""
 COMMUTES = {"Add", "Mul", "And", "Or", "Xor"}
 ARITH = {"Add", "Sub", "Mul", "SDiv", "UDiv", "SMod", "UMod", "Shl", "SShr", "UShr", "And", "Or", "Xor"}
+ARRAY_LENGTH_FIELDS = ("obj:hl.types.ArrayObj",)
+"""Wrapper types whose `length` field is the array length, beside the `ArrayBytes_` ones."""
 LOAD_GUARDED = {
     "Field",
     "EnumField",
@@ -903,15 +905,31 @@ class Builder:
                     )
                 )
                 return
-            set_dst(
-                g.pure(
-                    "load",
-                    ("Field", fname, self.reg_desc[obj_reg], dst_desc()),
-                    obj,
-                    self.read(MEM, b),
-                    ty=dst_desc(),
+            if fname == "length" and (
+                self.reg_desc[obj_reg] in ARRAY_LENGTH_FIELDS
+                or self.reg_desc[obj_reg].startswith("obj:hl.types.ArrayBytes_")
+            ):
+                # The std wrappers' length field is the backing array's size, which
+                # the ArraySize opcode and ArrayDyn.get_length also read.
+                set_dst(
+                    g.pure(
+                        "load",
+                        ("ArraySize", dst_desc()),
+                        obj,
+                        self.read(MEM, b),
+                        ty=dst_desc(),
+                    )
                 )
-            )
+            else:
+                set_dst(
+                    g.pure(
+                        "load",
+                        ("Field", fname, self.reg_desc[obj_reg], dst_desc()),
+                        obj,
+                        self.read(MEM, b),
+                        ty=dst_desc(),
+                    )
+                )
         elif name in ("SetField", "SetThis"):
             obj_reg = df["obj"].value if name == "SetField" else 0
             obj = self.reg(obj_reg, b, lazy_ok=True)
@@ -1022,6 +1040,29 @@ class Builder:
                 set_dst(self.to_text(boxed, "int", dst_desc()))
             elif callee == ("fn", "$String.__add__") and len(args) == 2:
                 set_dst(self.concat(args[0], args[1], dst_desc()))
+            elif callee == ("fn", "hl.types.ArrayDyn.get_length") and len(args) == 1:
+                # The erased array's length getter reads the backing array's size,
+                # exactly what ArraySize and the wrappers' length fields read. Only
+                # this std callee, on its ArrayDyn receiver, is folded.
+                arg_regs = [r.value for r in df["args"].value] if "args" in df else [
+                    df[f"arg{i}"].value for i in range(5) if f"arg{i}" in df
+                ]
+                if arg_regs and self.reg_desc[arg_regs[0]] in (
+                    "obj:hl.types.ArrayDyn",
+                    "Null(obj:hl.types.ArrayDyn)",
+                ):
+                    self.guard(b, args[0])
+                    set_dst(
+                        g.pure(
+                            "load",
+                            ("ArraySize", dst_desc()),
+                            args[0],
+                            self.read(MEM, b),
+                            ty=dst_desc(),
+                        )
+                    )
+                else:
+                    set_dst(self.effect(b, "call", (callee,), *args, ty=dst_desc()))
             else:
                 set_dst(self.effect(b, "call", (callee,), *args, ty=dst_desc()))
         elif name in ("CallMethod", "CallThis"):
