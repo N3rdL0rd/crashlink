@@ -215,6 +215,8 @@ class _Pending:
     def __init__(self, kind: str) -> None:
         self.kind = kind
         self.fields: Dict[Tuple[str, object], Node] = {}
+        self.arity: Optional[int] = None
+        """For an enum allocation: how many fields its construct takes, when known."""
 
 
 class Built:
@@ -438,10 +440,34 @@ class Builder:
             marker = self.g.pure("position", ())
             for key in (("dyn", "fileName"), ("dyn", "lineNumber")):
                 fields[key] = marker
+        if info.kind == "enumalloc" and info.arity is not None:
+            # An allocation whose every field was set is the enum constructor applied
+            # to those fields: `EnumAlloc` with stores, and `MakeEnum`, are one value
+            # (the closure-context spelling and the constructor spelling). A partly
+            # filled allocation stays an allocation with stores.
+            enum_fields = {k[1]: v for k, v in fields.items() if k[0] == "enum"}
+            if (
+                len(fields) == len(enum_fields)
+                and set(enum_fields) == set(range(info.arity))
+            ):
+                real = self.effect(
+                    b,
+                    "makeenum",
+                    lazy.attrs,
+                    *[enum_fields[i] for i in range(info.arity)],
+                    nonnull=True,
+                    ty=lazy.ty,
+                )
+                self.g.alias(lazy, real)
+                self.facts.add(real.id)
+                return real
         real = self.effect(b, info.kind, lazy.attrs, nonnull=True, ty=lazy.ty)
         self.g.alias(lazy, real)
         self.facts.add(real.id)
-        for (how, key), value in sorted(fields.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))):
+        for (how, key), value in sorted(
+            fields.items(),
+            key=lambda kv: (kv[0][0], 0, kv[0][1], "") if isinstance(kv[0][1], int) else (kv[0][0], 1, 0, str(kv[0][1])),
+        ):
             attrs: Tuple[object, ...] = (key,) if how == "enum" or how == "dyn" else (key, lazy.ty)
             effect = {"enum": "SetEnumField", "dyn": "DynSet", "field": "SetField"}[how]
             self.effect(b, effect, attrs, real, value)
@@ -1008,11 +1034,20 @@ class Builder:
             set_dst(self.lazy("new", (dst_desc(),), dst_desc()))
         elif name == "EnumAlloc":
             construct = self._construct(df["dst"].value, df["construct"].value)
-            set_dst(self.lazy("enumalloc", (construct,), dst_desc()))
+            node = self.lazy("enumalloc", (construct,), dst_desc())
+            self.pending[node.id].arity = self._construct_arity(df["dst"].value, df["construct"].value)
+            set_dst(node)
         elif name == "MakeEnum":
             construct = self._construct(df["dst"].value, df["construct"].value)
             args = [self.reg(r.value, b) for r in df["args"].value]
-            set_dst(self.effect(b, "makeenum", (construct,), *args, nonnull=True, ty=dst_desc()))
+            # Held back like an allocation filled by stores, so the two spellings of
+            # one enum value materialise the same way (see `materialise`).
+            node = self.lazy("enumalloc", (construct,), dst_desc())
+            pending = self.pending[node.id]
+            pending.arity = len(args)
+            for index, arg in enumerate(args):
+                pending.fields[("enum", index)] = arg
+            set_dst(node)
         elif name in ("Call0", "Call1", "Call2", "Call3", "Call4", "CallN"):
             args = self._call_args(df, b)
             callee = self.namer.function(df["fun"].value)
@@ -1116,6 +1151,12 @@ class Builder:
         if "args" in df:
             return [self.reg(r.value, b) for r in df["args"].value]
         return [self.reg(df[f"arg{i}"].value, b) for i in range(5) if f"arg{i}" in df]
+
+    def _construct_arity(self, enum_reg: int, construct: int) -> Optional[int]:
+        defn = self.func.regs[enum_reg].resolve(self.code).definition
+        if isinstance(defn, Enum) and construct >= 0 and len(defn.constructs) > construct:
+            return len(defn.constructs[construct].params)
+        return None
 
     def _construct(self, enum_reg: int, construct: int) -> Tuple[str, str]:
         enum_type = self.func.regs[enum_reg].resolve(self.code).definition

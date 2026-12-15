@@ -393,6 +393,29 @@ def test_array_length_spellings_are_one_load(tmp_path: Path) -> None:
     assert "load(Field, length, obj:Foo, I32)" in text("$Main.usr")
 
 
+def test_a_filled_enum_allocation_is_the_constructor(tmp_path: Path) -> None:
+    # The compiler builds a closure context with EnumAlloc plus stores, and a written
+    # enum value with MakeEnum. A fully filled allocation is the constructor applied
+    # to its fields, so both spellings summarise as one makeenum; the fields keep
+    # their order and identity through it.
+    from crashlink.equivalence.digest import explain
+
+    source = (
+        "enum E { Some(x:Int); None; }\n"
+        "class Main {\n"
+        "    @:keep static function cap(p:Int, q:Int):Int { var f = () -> p + q; return f(); }\n"
+        "    @:keep static function en(p:Int):Int { var e:E = Some(p); "
+        "return switch e { case Some(x): x; case None: 0; } }\n"
+        "    static function main() {}\n}\n"
+    )
+    code = build_full(tmp_path, "a", source)
+    cap = next(f for f in code.functions if code.full_func_name(f) == "$Main.cap")
+    en = next(f for f in code.functions if code.full_func_name(f) == "$Main.en")
+    assert "makeenum" in explain(code, cap)
+    assert "enumalloc" not in explain(code, cap)
+    assert "makeenum" in explain(code, en)
+
+
 def test_a_function_without_a_signature_never_matches() -> None:
     from crashlink.equivalence import Signature
 
