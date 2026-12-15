@@ -10,6 +10,7 @@ numbers things the same way, which keeps the comparison sound.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple
 
 from ..core import (
@@ -35,6 +36,19 @@ INT_KINDS = frozenset({1, 2, 3, 4, 7})  # U8 U16 I32 I64 Bool
 FLOAT_KINDS = frozenset({5, 6})  # F32 F64
 VOID_KIND = 0
 
+_CLOSURE_CTX = re.compile(r"__ClosureCtx_\d+\Z")
+
+
+def is_closure_ctx_name(name: str) -> bool:
+    """Whether a dotted name ends in the capture-context enum name the renderer
+    gives an anonymous closure's context (`__ClosureCtx_` plus its type index)."""
+    return _CLOSURE_CTX.match(name.rsplit(".", 1)[-1].lstrip("$")) is not None
+
+
+def _destatic(name: str) -> str:
+    head, dot, last = name.rpartition(".")
+    return f"{head}{dot}{last.lstrip(chr(36))}" if dot else last.lstrip(chr(36))
+
 
 class Namer:
     """Stable names for the references of one bytecode image."""
@@ -47,6 +61,30 @@ class Namer:
         self._children: Optional[Dict[int, List[Obj]]] = None
         self.unstable = False
         """Set when a name had to fall back to a raw index."""
+        self._type_names: Set[str] = set()
+        for typ in code.types:
+            defn = typ.definition
+            if isinstance(defn, (Obj, Enum, Abstract)):
+                try:
+                    raw = defn.name.resolve(code)
+                except Exception:
+                    continue
+                self._type_names.add(raw)
+                self._type_names.add(_destatic(raw))
+
+    def canonical_type(self, name: str) -> str:
+        """A type name with a private module segment dropped, when that is provably
+        the same type: `pkg._Mod.Name` is the private `Name` of module `Mod`, the
+        same declaration spelled `pkg.Name` when it is public in its own module.
+        The segment is dropped only when the stripped name denotes no other type
+        in this image, so a private and a public type of one short name in one
+        image are never merged."""
+        parts = name.split(".")
+        if len(parts) >= 2 and parts[-2].startswith("_") and len(parts[-2]) > 1:
+            stripped = ".".join([*parts[:-2], parts[-1]])
+            if stripped not in self._type_names and _destatic(stripped) not in self._type_names:
+                return stripped
+        return name
 
     # -- types --------------------------------------------------------------------------------
 
@@ -69,11 +107,18 @@ class Namer:
         defn = typ.definition
         kind = typ.kind.value
         if isinstance(defn, Obj):
-            return f"obj:{defn.name.resolve(code)}"
+            return f"obj:{self.canonical_type(defn.name.resolve(code))}"
         if isinstance(defn, Enum):
-            return f"enum:{defn.name.resolve(code)}"
+            # An anonymous capture context has no name in the original (its name
+            # index reads whatever string sits first in the table), and the
+            # renderer's spelling carries its type index, which differs between
+            # images. One token for all of them; their constructs are compared
+            # by the fields they carry, under the one construct name.
+            if defn.name.value == 0 or is_closure_ctx_name(defn.name.resolve(code)):
+                return "enum:__ClosureCtx"
+            return f"enum:{self.canonical_type(defn.name.resolve(code))}"
         if isinstance(defn, Abstract):
-            return f"abs:{defn.name.resolve(code)}"
+            return f"abs:{self.canonical_type(defn.name.resolve(code))}"
         if isinstance(defn, Fun):
             args = ",".join(self.type_index(a.value) for a in defn.args)
             return f"fun({args})->{self.type_index(defn.ret.value)}"
@@ -101,6 +146,9 @@ class Namer:
         if isinstance(target, Native):
             return ("native", code.full_func_name(target))
         name = code.full_func_name(target)
+        owner, dot, meth = name.rpartition(".")
+        if owner:
+            name = self.canonical_type(owner) + dot + meth
         # `__anon_N` is what decompiled output calls a lifted closure; the original has no name for it,
         # so a closure is always identified by what it does.
         if name != "<none>" and not name.rsplit(".", 1)[-1].startswith("__anon_"):

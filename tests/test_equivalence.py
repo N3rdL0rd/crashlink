@@ -416,6 +416,67 @@ def test_a_filled_enum_allocation_is_the_constructor(tmp_path: Path) -> None:
     assert "makeenum" in explain(code, en)
 
 
+def test_a_private_module_type_is_its_public_spelling(tmp_path: Path) -> None:
+    # A private type is named for its module in the bytecode; declared public in
+    # its own module it is the same type under the plain name. When only one of
+    # the two exists in an image the names compare equal; a capture context is
+    # one token either way, its index never part of the comparison.
+    from crashlink.equivalence.digest import explain
+
+    def source(private: bool) -> str:
+        decl = "private class Hidden" if private else "class Hidden"
+        return (
+            f"{decl} {{ public var v:Int; public function new(v:Int) {{ this.v = v; }} }}\n"
+            "class Main {\n"
+            "    @:keep static function f(h:Hidden):Int { return h.v; }\n"
+            "    @:keep static function cap(p:Int, q:Int):Int { var g = () -> p + q; return g(); }\n"
+            "    static function main() {}\n}\n"
+        )
+
+    priv = build_full(tmp_path, "a", source(True))
+    pub = build_full(tmp_path, "b", source(False))
+    assert sig_named(priv, "$Main.f") == sig_named(pub, "$Main.f")
+    cap = next(f for f in priv.functions if priv.full_func_name(f) == "$Main.cap")
+    assert "enum:__ClosureCtx, Ctx" in explain(priv, cap)
+
+
+def test_a_private_type_is_not_merged_with_a_public_one_of_the_same_name(tmp_path: Path) -> None:
+    # An image holding both spellings as different types keeps them apart: the
+    # private segment is dropped only when the stripped name is unused there.
+    def build_pkg(name: str, param_type: str) -> Bytecode:
+        folder = tmp_path / f"{name}{next(_counter)}"
+        src = folder / "src"
+        (src / "pkg").mkdir(parents=True)
+        (src / "pkg" / "Hidden.hx").write_text(
+            "package pkg;\nclass Hidden { public var v:Int; public function new(v:Int) { this.v = v; } }\n"
+        )
+        (src / "pkg" / "Mod.hx").write_text(
+            "package pkg;\n"
+            "private class Hidden { public var v:Int; public function new(v:Int) { this.v = v; } }\n"
+            "class Mod {\n"
+            "    @:keep public static function makeHidden(x:Int):Hidden { return new Hidden(x); }\n"
+            f"    @:keep public static function f(h:{param_type}):Int {{ return h.v; }}\n"
+            "}\n"
+        )
+        (src / "Main.hx").write_text(
+            "class Main { static function main() { var x = new pkg.Hidden(1); "
+            "var y = pkg.Mod.makeHidden(2); Sys.println(x.v + y.v); "
+            "try Sys.println(pkg.Mod.f(null)) catch (e:Dynamic) {} } }\n"
+        )
+        target = folder / "out.hl"
+        result = subprocess.run(
+            ["haxe", "-cp", str(src), "-main", "Main", "-dce", "no", "-hl", str(target)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        return Bytecode.from_path(str(target))
+
+    priv = build_pkg("a", "Hidden")
+    pub = build_pkg("b", "pkg.Hidden")
+    assert sig_named(priv, "pkg.$Mod.f") != sig_named(pub, "pkg.$Mod.f")
+
+
 def test_a_function_without_a_signature_never_matches() -> None:
     from crashlink.equivalence import Signature
 

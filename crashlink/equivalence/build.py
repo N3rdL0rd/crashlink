@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Set, Tuple, Union, cast
 
 from ..core import Bytecode, Enum, Fun, Function, Type
 from .lift import Block, Lifted, Unsupported, liveness
-from .names import FLOAT_KINDS, INT_KINDS, VOID_KIND, Namer
+from .names import FLOAT_KINDS, INT_KINDS, VOID_KIND, Namer, is_closure_ctx_name
 
 # ============================================================================
 # terms
@@ -1161,9 +1161,15 @@ class Builder:
     def _construct(self, enum_reg: int, construct: int) -> Tuple[str, str]:
         enum_type = self.func.regs[enum_reg].resolve(self.code).definition
         if isinstance(enum_type, Enum):
+            construct_name = enum_type.constructs[construct].name.resolve(self.code)
+            if enum_type.name.value == 0 or is_closure_ctx_name(enum_type.name.resolve(self.code)):
+                # The one constructor of a capture context: unnamed in the original
+                # (its name index reads the table's first string), `Ctx` in the
+                # renderer's spelling. Compare the fields, not the spelling.
+                construct_name = "Ctx"
             return (
                 self.namer.type(self.func.regs[enum_reg].resolve(self.code)),
-                enum_type.constructs[construct].name.resolve(self.code),
+                construct_name,
             )
         self.namer.unstable = True
         return ("?", str(construct))
