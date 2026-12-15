@@ -154,6 +154,7 @@ from .enums import (
 from .closures import (
     _is_lambda_text,
     _inline_closure,
+    _lambda_text,
     _CTX_MARK,
     _written_after,
     _CTX_REF,
@@ -1579,7 +1580,7 @@ def _render_expression(
                     lambda m: captured[int(m.group(1))],
                     body,
                 )
-                return f"({', '.join(params[1:])}) -> {body}"
+                return _lambda_text(params[1:], body, expr.fun.type.resolve(code).definition, code)
         # The function is the head of a `.bind`, so it takes the environment as its first parameter and
         # has to stay a typed helper rather than become a lambda.
         previous = getattr(ir_function, "_bind_head", False)

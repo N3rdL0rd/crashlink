@@ -239,6 +239,36 @@ class Main {
     assert actual == expected
 
 
+def test_void_callbacks_render_as_block_lambdas(tmp_path: Path) -> None:
+    # A Void callback whose body is one call returning a value (`log.push`): written as an
+    # arrow it would be typed by that value and re-wrapped when converted to the Void
+    # callback type, so the discarded value belongs in a block body. A callback that
+    # does return its body's value keeps the arrow form.
+    source = """
+class Main {
+    static var log:Array<Int> = [];
+    static function main() {
+        var d:Dynamic = {};
+        d.onTick = function(v:Int) { log.push(v + 100); };
+        var h = new H();
+        h.onDone = function(v:Int) { log.push(v + 200); };
+        var add = (v:Int) -> v + 1;
+        d.onTick(3);
+        h.onDone(4);
+        Sys.println(log[0]); Sys.println(log[1]);
+        Sys.println(add(4));
+    }
+}
+class H { public var onDone:Int->Void; public function new() {} }
+"""
+    files, expected, actual = roundtrip(tmp_path, source)
+    text = files["src/Main.hx"]
+    assert 'd.onTick = (v) -> { Main.log.push(v + 100); };' in text
+    assert 'h.onDone = (v) -> { Main.log.push(v + 200); };' in text
+    assert "(v) -> v + 1" in text
+    assert actual == expected
+
+
 def test_closure_that_only_throws_keeps_its_void_type(tmp_path: Path) -> None:
     # `() -> throw x` would be typed as returning Dynamic, which a Void function value can't be cast from.
     source = """

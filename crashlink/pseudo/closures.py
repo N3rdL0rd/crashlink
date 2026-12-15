@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from typing import Optional, List, Dict, Tuple, cast, Iterator
 from .doc import OPEN, CLOSE, strip
-from ..core import Bytecode, Function, Fun, Enum
+from ..core import Bytecode, Function, Fun, Enum, Type
 from .. import disasm
 from ..decomp import (
     IRCast,
@@ -43,6 +43,25 @@ _LAMBDA_START = re.compile(r"(\([^()]*\)|\w+) -> |function\(")
 def _paren_lambda(rendered: str) -> str:
     """A lambda written as an operand or callee extends as far right as it can: parenthesise it."""
     return f"({rendered})" if _LAMBDA_START.match(strip(rendered)) else rendered
+
+
+def _lambda_text(params: List[str], body: str, fun_type: object, code: Bytecode) -> str:
+    """`(params) -> body`, or `(params) -> { body; }` when the helper returns Void.
+
+    A Void helper discards its body's value, but an arrow lambda takes the type of
+    its body expression: written `(v) -> log.push(v)` for a Void callback (a typed
+    `Int -> Void` field, a callback parameter, or a dynamic `dynOn*` field), Haxe
+    wraps the lambda in a converting closure instead of emitting the callback
+    itself. The block form ends without a value, as the helper does."""
+    text = f"({', '.join(params)}) -> {body}"
+    if not isinstance(fun_type, Fun):
+        return text
+    if fun_type.ret.resolve(code).kind.value != Type.Kind.VOID.value:
+        return text
+    plain = strip(body)
+    if plain.startswith(("{", "throw ", "return ")) or "\n" in plain:
+        return text
+    return f"({', '.join(params)}) -> {{ {body}; }}"
 
 
 def _inline_closure(
@@ -88,7 +107,7 @@ def _inline_closure(
             return None
         body = _plain_sub(re.compile(rf"(?<![\w.]){re.escape(old)}\b"), obj_str, body)
     getattr(ir_function, "_inlined_closures", set()).add(expr.fun.findex.value)
-    return f"({', '.join(params[1:])}) -> {body}"
+    return _lambda_text(params[1:], body, expr.fun.type.resolve(code).definition, code)
 
 
 _CTX_MARK = "\x00"
@@ -564,9 +583,9 @@ def _closure_adapter(
     if optional is not None:
         getattr(ir_function, "_inlined_closures", set()).add(expr.fun.findex.value)
         names = [f"a{i}" for i in range(len(optional))]
-        params = ", ".join(f"?{n}" if flag else n for n, flag in zip(names, optional))
+        params = [f"?{n}" if flag else n for n, flag in zip(names, optional)]
         callee = f"({obj_str})" if _is_lambda_text(obj_str) else obj_str
-        return f"({params}) -> {callee}({', '.join(names)})"
+        return _lambda_text(params, f"{callee}({', '.join(names)})", expr.fun.type.resolve(code).definition, code)
     if expr.fun.findex.value in getattr(ir_function, "_return_adapters", ()):
         getattr(ir_function, "_inlined_closures", set()).add(expr.fun.findex.value)
         return obj_str
@@ -610,4 +629,4 @@ def _inline_anonymous(func: "Function", code: Bytecode, ir_function: Optional[IR
         return None
     params, body = entry
     getattr(ir_function, "_inlined_closures", set()).add(func.findex.value)
-    return f"({', '.join(params)}) -> {body}"
+    return _lambda_text(params, body, func.type.resolve(code).definition, code)
