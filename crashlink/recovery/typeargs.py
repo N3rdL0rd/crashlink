@@ -6,7 +6,21 @@ import weakref
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
-from ..core import Bytecode, Dyn, Enum, Fun, Function, Native, Null, Obj, Opcode, Type, Virtual, tIndex
+from ..core import (
+    Bytecode,
+    Dyn,
+    Enum,
+    Fun,
+    Function,
+    Native,
+    Null,
+    Obj,
+    Opcode,
+    Ref,
+    Type,
+    Virtual,
+    tIndex,
+)
 
 # ============================================================================
 # generics
@@ -51,10 +65,15 @@ def _evidence(code: Bytecode, caller: Function, op_index: int, reg: int, array: 
     """True if the register a call reads was filled by a conversion made for a type variable:
     a boxing or a cast, whose result isn't Dynamic. For an `Array<T>` parameter (an ArrayDyn)
     it is a cast of a typed array to it."""
+    current = reg
     for i in range(op_index - 1, -1, -1):
         writer = caller.ops[i]
         dst = writer.df.get("dst")
-        if dst is None or dst.value != reg:
+        if dst is None or dst.value != current:
+            continue
+        if writer.op == "Mov" and writer.df.get("src") is not None:
+            # The conversion filled the register this copy was made from.
+            current = writer.df["src"].value
             continue
         if array:
             return writer.op == "SafeCast" and _array_name(code, caller.regs[writer.df["src"].value]) in (
@@ -330,6 +349,13 @@ def is_enum_parameter(code: Bytecode, findex: int, position: int) -> bool:
 #
 # The type every such read of a register agrees on (reads through `Mov` copies count for both) is
 # its element type.
+# `T` need not be a class type: an enum, function, structure (a `ToVirtual` conversion instead of
+# a cast) or a nullable basic type reads out the same way, and a checked cast (`SafeCast`) is not
+# evidence, since source can spell it. A value stored into the backing array, or pushed, names `T`
+# only where subtyping cannot: a basic value boxed to its nullable form, an enum, function,
+# structure, abstract or superclass-free class type, or a value an unchecked cast produced.
+# A subclass instance stored into a base array looks exactly like an exact one, so class types
+# with a superclass stay silent. `pop`/`shift` reads are the read above through a call.
 # ============================================================================
 
 _element_cache: Dict[int, Tuple["weakref.ReferenceType[Bytecode]", Dict[Tuple[int, int], str]]] = {}
@@ -398,6 +424,76 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
         backing: Dict[int, int] = {}
         poisoned: Set[int] = set()
         ops = func.ops
+
+        def element_name(typ: Type) -> Optional[str]:
+            kind = typ.kind.value
+            if kind in (
+                Type.Kind.VOID.value,
+                Type.Kind.DYN.value,
+                Type.Kind.U8.value,
+                Type.Kind.U16.value,
+                Type.Kind.I32.value,
+                Type.Kind.I64.value,
+                Type.Kind.F32.value,
+                Type.Kind.F64.value,
+                Type.Kind.BOOL.value,
+            ):
+                return None
+            if isinstance(typ.definition, Ref):
+                return None
+            if isinstance(typ.definition, Obj) and typ.definition.name.resolve(code) in (
+                "hl.types.ArrayObj",
+                "hl.types.ArrayDyn",
+            ):
+                return None
+            annotation = disasm._haxe_annotation(code, typ)
+            return annotation if annotation != "Dynamic" else None
+
+        def last_writer(reg: int, before: int) -> Optional[Opcode]:
+            for earlier in range(before - 1, -1, -1):
+                dst = ops[earlier].df.get("dst")
+                if dst is not None and dst.value == reg:
+                    return ops[earlier]
+            return None
+
+        def stored_name(reg: int, at: int) -> Optional[str]:
+            typ = func.regs[reg].resolve(code)
+            annotation = element_name(typ)
+            if annotation is not None:
+                if isinstance(typ.definition, Obj):
+                    writer = last_writer(reg, at)
+                    trusted = writer is not None and writer.op == "UnsafeCast"
+                    if typ.definition.super.value >= 0 and not trusted:
+                        return None
+                return annotation
+            if typ.kind.value == Type.Kind.DYN.value:
+                writer = last_writer(reg, at)
+                if writer is not None and writer.op == "ToDyn" and writer.df.get("src") is not None:
+                    source = func.regs[writer.df["src"].value].resolve(code)
+                    if source.kind.value in (
+                        Type.Kind.I32.value,
+                        Type.Kind.F32.value,
+                        Type.Kind.F64.value,
+                        Type.Kind.BOOL.value,
+                    ):
+                        return "Null\u003c" + disasm._haxe_annotation(code, source) + "\u003e"
+            return None
+
+        def followed_conversion(at: int, reg: int) -> Optional[Opcode]:
+            current = reg
+            for later in range(at + 1, len(ops)):
+                nxt = ops[later]
+                if nxt.op == "Mov" and nxt.df.get("src") is not None and nxt.df["src"].value == current:
+                    dst = nxt.df.get("dst")
+                    if dst is None:
+                        return None
+                    current = dst.value
+                    continue
+                if nxt.df.get("src") is not None and nxt.df["src"].value == current:
+                    return nxt if nxt.op in ("UnsafeCast", "ToVirtual", "SafeCast") else None
+                return None
+            return None
+
         # A register that something other than a copy also writes is reused for unrelated arrays:
         # a copy into it says nothing of the array that comes later.
         reused = {
@@ -424,22 +520,46 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                 owner = code.types[regs[df["obj"].value]].definition
                 if isinstance(owner, Obj) and _field_name(code, owner, df["field"].value) == "array":
                     backing[df["dst"].value] = df["obj"].value
-            elif name == "GetArray" and df["array"].value in backing and index + 1 < len(ops):
-                follow = ops[index + 1]
-                if follow.df.get("src") is None or follow.df["src"].value != df["dst"].value:
+            elif name == "GetArray" and df["array"].value in backing:
+                follow = followed_conversion(index, df["dst"].value)
+                if follow is None:
                     continue
-                if follow.op == "SafeCast" and regs[follow.df["dst"].value] in array_types:
+                if regs[follow.df["dst"].value] in array_types and follow.op in ("SafeCast", "UnsafeCast"):
                     # An array of arrays: its element type is the inner array's, once that is known.
                     nested.append((backing[df["array"].value], follow.df["dst"].value))
                     continue
-                if follow.op != "UnsafeCast":
+                if follow.op == "SafeCast":
                     continue
-                element: Type = func.regs[follow.df["dst"].value].resolve(code)
-                if element.kind.value == Type.Kind.DYN.value or not isinstance(element.definition, Obj):
-                    continue
-                evidence.setdefault(backing[df["array"].value], set()).add(
-                    disasm._haxe_annotation(code, element)
-                )
+                ann = element_name(func.regs[follow.df["dst"].value].resolve(code))
+                if ann is not None:
+                    evidence.setdefault(backing[df["array"].value], set()).add(ann)
+            elif name == "SetArray" and df["array"].value in backing:
+                stored = stored_name(df["src"].value, index)
+                if stored is not None:
+                    evidence.setdefault(backing[df["array"].value], set()).add(stored)
+            elif name is not None and name.startswith("Call") and "fun" in df:
+                args = _call_args(op)
+                if args and regs[args[0]] in array_types:
+                    callee = code.fn(df["fun"].value)
+                    cname = code.full_func_name(callee) if isinstance(callee, Function) else ""
+                    value_at = None
+                    if cname in ("hl.types.ArrayObj.push", "hl.types.ArrayObj.unshift") and len(args) >= 2:
+                        value_at = args[1]
+                    elif cname == "hl.types.ArrayObj.insert" and len(args) >= 3:
+                        value_at = args[2]
+                    if value_at is not None:
+                        stored = stored_name(value_at, index)
+                        if stored is not None:
+                            evidence.setdefault(args[0], set()).add(stored)
+                    elif cname in ("hl.types.ArrayObj.pop", "hl.types.ArrayObj.shift") and "dst" in df:
+                        follow = followed_conversion(index, df["dst"].value)
+                        if follow is not None and follow.op != "SafeCast":
+                            if regs[follow.df["dst"].value] in array_types:
+                                nested.append((args[0], follow.df["dst"].value))
+                            else:
+                                popped = element_name(func.regs[follow.df["dst"].value].resolve(code))
+                                if popped is not None:
+                                    evidence.setdefault(args[0], set()).add(popped)
 
         def solve() -> Dict[int, Set[str]]:
             solved: Dict[int, Set[str]] = {}
@@ -491,6 +611,167 @@ def refine_array(annotation: str, element: Optional[str]) -> str:
 
 
 # ============================================================================
+# arrayflavor / optionalparams
+#
+# Which erased array a register holds, and which parameters are optional.
+# An ArrayObj register is a typed array of an object element type, an ArrayDyn
+# register is an array of Dynamic, an ArrayBytes register is a packed native
+# array of one basic type, and a native-array register is HL's own array kind.
+# Only the bytecodes name these; neither spelling says the element or value
+# type, which `element_type` recovers separately for ArrayObj registers.
+#
+# An optional basic parameter arrives either by reference (an hl.Ref of the
+# basic type, dereferenced in the body) or boxed (a Null of the basic type);
+# an optional reference parameter arrives as the reference type itself. The
+# shapes alone do not prove optionality: a required Null-of-basic or reference
+# parameter compiles to the same signature, and so does passing an explicit
+# null at a call. What proves a default is the prologue the compiler emits,
+# a leading null test that loads a constant when the parameter is null, before
+# anything reads or writes the parameter. A hand-written guard in exactly
+# that position is indistinguishable from a written default and recompiles
+# to the same opcodes as one, so it is reported as default evidence; a guard
+# anywhere else is not. This API only reports evidence: it mutates nothing,
+# so a caller can render the parameter (and its default) while keeping the
+# callee body and its register types exactly as they are.
+def array_flavor(code: Bytecode, func: Function, reg: int) -> Optional[str]:
+    """Which erased array register `reg` of `func` holds: "obj" for an ArrayObj, "dyn" for an
+    ArrayDyn, "bytes" for a packed ArrayBytes array, "native" for a native HL array, else None."""
+    if reg not in range(len(func.regs)):
+        return None
+    typ = func.regs[reg].resolve(code)
+    if isinstance(typ.definition, Obj):
+        name = typ.definition.name.resolve(code)
+        if name == "hl.types.ArrayObj":
+            return "obj"
+        if name == "hl.types.ArrayDyn":
+            return "dyn"
+        if name.startswith("hl.types.ArrayBytes_"):
+            return "bytes"
+        return None
+    if typ.kind.value == Type.Kind.ARRAY.value:
+        return "native"
+    return None
+
+
+@dataclass(frozen=True)
+class OptionalParameter:
+    """Evidence that one parameter of a signature is optional, as far as the bytecode proves it.
+
+    `index` is the index into the signature's arguments, receiver included when there is one
+    (the same convention as `type_variables`). `shape` is "ref" for an hl.Ref parameter, "boxed"
+    for a Null-of-basic parameter and "reference" otherwise. `annotation` is the parameter type
+    as the erased signature renders it, `value_annotation` the type of the value it carries
+    (the type inside the Ref or Null), and `nullable_annotation` that value's nullable spelling.
+    `has_default` is set only when the leading null-test prologue loads a constant, whose op is
+    at `default_op_index` in the function's ops; a Ref parameter is reported even without one,
+    since the Ref signature itself is the by-reference optional shape, while a boxed or
+    reference parameter without such a prologue is not reported at all (see the section above).
+    """
+
+    index: int
+    shape: str
+    annotation: str
+    value_annotation: str
+    nullable_annotation: str
+    has_default: bool
+    default_op_index: Optional[int]
+
+
+_BASIC_KINDS = (
+    Type.Kind.U8.value,
+    Type.Kind.U16.value,
+    Type.Kind.I32.value,
+    Type.Kind.I64.value,
+    Type.Kind.F32.value,
+    Type.Kind.F64.value,
+    Type.Kind.BOOL.value,
+)
+_DEFAULT_LOADS = ("Int", "Float", "Bool", "String", "GetGlobal")
+
+
+def optional_parameters(code: Bytecode, func: Function | Native) -> Dict[int, OptionalParameter]:
+    """The parameters of `func` that are optional on the evidence above, by signature index.
+
+    A default is only the leading prologue: consecutive null tests, each loading one constant
+    into the parameter when it is null (in place, or dereferenced from a Ref parameter), with
+    nothing before them. The scan stops at the first op that is not such a group, so a null
+    guard after the parameter is read is never claimed, and a group whose load is not a single
+    constant (a call, an allocation) claims no default either. Nothing is mutated.
+    """
+    from .. import disasm
+
+    signature = func.type.resolve(code).definition
+    if not isinstance(signature, Fun):
+        return {}
+    arity = len(signature.args)
+    shapes: Dict[int, Tuple[str, str, str, str]] = {}
+    for idx in range(arity):
+        arg = signature.args[idx].resolve(code)
+        declared = disasm._haxe_annotation(code, arg)
+        if isinstance(arg.definition, Ref):
+            inner = arg.definition.type.resolve(code)
+            value = disasm._haxe_annotation(code, inner)
+            nullable = "Null\u003c" + value + "\u003e" if inner.kind.value in _BASIC_KINDS else value
+            shapes[idx] = ("ref", value, nullable, declared)
+        elif isinstance(arg.definition, Null):
+            inner = arg.definition.type.resolve(code)
+            shapes[idx] = ("boxed", disasm._haxe_annotation(code, inner), declared, declared)
+        else:
+            shapes[idx] = ("reference", declared, declared, declared)
+    ops = func.ops if isinstance(func, Function) else []
+    found: Dict[int, int] = {}
+    index = 0
+    while index in range(len(ops)):
+        test = ops[index]
+        if test.op != "JNotNull" or test.df["offset"].value != 2:
+            break
+        param = test.df["reg"].value
+        if param not in range(arity) or param in found:
+            break
+        if shapes[param][0] == "ref":
+            if index + 3 not in range(len(ops)):
+                break
+            load, skip, unref = ops[index + 1], ops[index + 2], ops[index + 3]
+            loaded = load.df.get("dst")
+            if not (
+                load.op in ("Int", "Float", "Bool")
+                and loaded is not None
+                and loaded.value != param
+                and skip.op == "JAlways"
+                and skip.df["offset"].value == 1
+                and unref.op == "Unref"
+                and unref.df["src"].value == param
+                and unref.df["dst"].value == loaded.value
+            ):
+                break
+            found[param] = index + 1
+            index += 4
+        else:
+            if index + 2 not in range(len(ops)):
+                break
+            load, convert = ops[index + 1], ops[index + 2]
+            loaded = load.df.get("dst")
+            if not (
+                load.op in _DEFAULT_LOADS
+                and loaded is not None
+                and loaded.value != param
+                and convert.op in ("Mov", "ToDyn")
+                and convert.df["dst"].value == param
+                and convert.df["src"].value == loaded.value
+            ):
+                break
+            found[param] = index + 1
+            index += 3
+    result: Dict[int, OptionalParameter] = {}
+    for idx in range(arity):
+        shape, value, nullable, declared = shapes[idx]
+        if shape == "ref" or idx in found:
+            result[idx] = OptionalParameter(
+                idx, shape, declared, value, nullable, idx in found, found.get(idx)
+            )
+    return result
+
+
 # mapargs
 #
 # Recovery of the value type of erased `haxe.ds` maps.
