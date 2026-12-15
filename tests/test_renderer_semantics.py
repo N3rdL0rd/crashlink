@@ -450,6 +450,51 @@ def test_single_expression_closures_render_inline(tmp_path):
     assert "__anon_" not in out
 
 
+def test_inverting_a_float_comparison_keeps_the_negation():
+    # `!(a LT b)` materializes as JNotLt + Bool false + JTrue and is true for NaN,
+    # where the ordered complement is false. Inverting a float LT in branch-flip
+    # positions (empty true arm, continue/break, do-while tail) must therefore
+    # keep the negated comparison; an Int comparison has no NaN case and keeps
+    # the direct complement.
+    from crashlink.pseudo.render import _inverted_bool_expr_to_haxe
+
+    lt, gt = chr(60), chr(62)
+    code = Bytecode.create_empty()
+
+    def compare(op, type_index):
+        left = IRLocal("p", tIndex(type_index), code)
+        right = IRLocal("q", tIndex(type_index), code)
+        return _inverted_bool_expr_to_haxe(IRBoolExpr(code, op, left, right), code, None)
+
+    float_lt = compare(IRBoolExpr.CompareType.LT, 2)
+    assert float_lt == f"!(p {lt} q)"
+    assert gt + "=" not in float_lt
+    assert compare(IRBoolExpr.CompareType.GTE, 2) == f"!(p {gt}= q)"
+    assert compare(IRBoolExpr.CompareType.LT, 1) == f"p {gt}= q"
+    # Inverting the already-negated form collapses back to the ordered comparison.
+    assert compare(IRBoolExpr.CompareType.NOT_LT, 2) == f"p {lt} q"
+
+
+def test_cooldown_check_keeps_its_materialized_shape(tmp_path):
+    if not shutil.which("haxe"):
+        pytest.skip("Haxe required to build the fixture")
+    lt = chr(60)
+    out = _decompile_source(
+        tmp_path,
+        "CooldownShape",
+        "class CooldownShape {\n"
+        "    static function main():Void {\n"
+        "        var now = 10.0;\n"
+        "        var readyAt = 5.0;\n"
+        f"        var ready = !(now {lt} readyAt);\n"
+        "        if (ready) Sys.println(ready);\n"
+        "    }\n"
+        "}\n",
+    )
+    assert f"!(now {lt} readyAt)" in out
+    assert "now " + chr(62) + "= readyAt" not in out
+
+
 def test_boxing_temporaries_and_dead_markers_are_dropped():
     code = Bytecode.from_path("tests/haxe/AbstractOps.hl")
     out = IRClass(code, code.get_test_obj("AbstractOps")).pseudo()

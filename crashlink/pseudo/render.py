@@ -2453,6 +2453,30 @@ def _inverted_bool_expr_to_haxe(expr: IRBoolExpr, code: Bytecode, ir_function: I
         return "false"
     if expr.op == IRBoolExpr.CompareType.FALSE:
         return "true"
+    ordered_symbols = {
+        IRBoolExpr.CompareType.LT: "<",
+        IRBoolExpr.CompareType.LTE: "<=",
+        IRBoolExpr.CompareType.GT: ">",
+        IRBoolExpr.CompareType.GTE: ">=",
+    }
+    if (
+        expr.op in ordered_symbols
+        and expr.left is not None
+        and expr.right is not None
+        and any(
+            operand.get_type().kind.value in (Type.Kind.F32.value, Type.Kind.F64.value)
+            for operand in (expr.left, expr.right)
+        )
+    ):
+        # Inverting an ordered float comparison is not its complement: with NaN every
+        # ordered comparison is false, while the negation is true (the `JNotLt` +
+        # `Bool false` + `JTrue` materialization of `!(a < b)`). Rendering the
+        # complement (`a >= b`) recompiles to `JSGte` and flips the NaN case, which
+        # is exactly the cooldown-shaped check `!(now < readyAt)`.
+        symbol = ordered_symbols[expr.op]
+        left = _expr_to_haxe_with_precedence(expr.left, code, ir_function, symbol)
+        right = _expr_to_haxe_with_precedence(expr.right, code, ir_function, symbol, is_right=True)
+        return f"!({left} {symbol} {right})"
     if expr.left and expr.right and expr.op in op_map:
         swap_map = {
             IRBoolExpr.CompareType.EQ: IRBoolExpr.CompareType.EQ,
