@@ -253,6 +253,7 @@ class Builder:
         self.incomplete: Dict[int, Dict[Var, Node]] = {}
         self.unprocessed_preds: List[int] = [len(p) for p in self.preds]
         self.facts_out: Dict[int, Set[int]] = {}
+        self.edge_facts: Dict[Tuple[int, int], Set[int]] = {}
         self.facts: Set[int] = set()
         self.overrides: Dict[int, Dict[Var, Node]] = {}
         self.has_setglobal = any(op.op == "SetGlobal" for b in lifted.blocks for op in b.ops)
@@ -497,7 +498,37 @@ class Builder:
 
     def known_nonnull(self, node: Node) -> bool:
         node = self.g.find(node)
-        return node.nonnull or node.id in self.facts
+        if node.nonnull or node.id in self.facts:
+            return True
+        if node.kind == "phi":
+            return self._phi_nonnull(node, set())
+        return False
+
+    def _phi_nonnull(self, phi: Node, seen: Set[int]) -> bool:
+        """A join value is known non-null when the value arriving from every predecessor
+        was known non-null on that predecessor's exit facts (its edge facts when the
+        predecessor branches on it). A phi over itself, or over a predecessor that has
+        not been processed yet (a loop back edge), is not known."""
+        if phi.id in seen or not phi.args:
+            return False
+        if 0 > phi.block or phi.block >= self.nblocks:
+            return False
+        preds = self.preds[phi.block]
+        if len(preds) != len(phi.args):
+            return False
+        seen.add(phi.id)
+        return all(self._known_on_edge(p, phi.block, a, seen) for p, a in zip(preds, phi.args))
+
+    def _known_on_edge(self, pred: int, succ: int, node: Node, seen: Set[int]) -> bool:
+        node = self.g.find(node)
+        if node.nonnull:
+            return True
+        facts = self.edge_facts.get((pred, succ), self.facts_out.get(pred, set()))
+        if node.id in facts:
+            return True
+        if node.kind == "phi":
+            return self._phi_nonnull(node, seen)
+        return False
 
     def guard(self, b: int, node: Node) -> None:
         if not self.strict or self.known_nonnull(node):
@@ -1085,7 +1116,13 @@ class Builder:
         self.cur[b] = dict(self.overrides.get(b, {}))
         # A value that was non-null at the end of every predecessor already processed is non-null
         # here; the ones not processed yet are back edges, which only add to what the loop entry knew.
-        known = [self.facts_out[p] for p in self.preds[b] if p in self.facts_out]
+        # A predecessor that branches on a value refines what its edge to this block knows: the
+        # not-null edge of a null test carries that value as non-null, the null edge does not.
+        # Redefinition needs no explicit kill: facts name SSA nodes, so a rewritten register's
+        # new node is simply absent until something proves it again.
+        known = [
+            self.edge_facts.get((p, b), self.facts_out[p]) for p in self.preds[b] if p in self.facts_out
+        ]
         self.facts = set.intersection(*known) if known else set()
         self.cell_pending = {}
         if b == 0:
@@ -1113,6 +1150,18 @@ class Builder:
         self.processed.add(b)
         self.term_nodes[b] = nodes
         self.facts_out[b] = set(self.facts)
+        if term.kind == "cond" and len(term.succs) == 2 and term.succs[0] != term.succs[1]:
+            tested: List[Node] = []
+            if term.pred == "null" and nodes:
+                tested = [nodes[0]]
+            elif term.pred == "eq" and len(nodes) == 2:
+                tested = [
+                    nodes[1 - i] for i, nd in enumerate(nodes) if self.g.find(nd).kind == "null"
+                ]
+            for nd in tested:
+                nid = self.g.find(nd).id
+                self.edge_facts[(b, term.succs[0])] = self.facts - {nid}
+                self.edge_facts[(b, term.succs[1])] = self.facts | {nid}
         for s in dict.fromkeys(term.succs):
             self.unprocessed_preds[s] -= 1
             if self.unprocessed_preds[s] == 0:

@@ -326,6 +326,41 @@ def test_a_materialized_bool_value_is_its_comparison(tmp_path: Path) -> None:
     assert sig_named(negated, "$Main.f") != sig_named(plain, "$Main.f")
 
 
+def test_nonnull_facts_flow_through_a_join_per_predecessor(tmp_path: Path) -> None:
+    # A value known non-null on every arm is known at the join, so the join's own
+    # null check is redundant there; known on only one arm it is not, and the two
+    # programs must not match. Checks made inside each arm count for that arm.
+    def source(body: str) -> str:
+        return (
+            "class Box { public var v:Int; public function new(v:Int) { this.v = v; } "
+            "public function m():Int { return v + 1; } }\n"
+            "class Main {\n"
+            f"    @:keep static function f(p:Int, o:Box, m:Box):Int {{ {body} }}\n"
+            "    static function main() {}\n}\n"
+        )
+
+    both = build_full(
+        tmp_path,
+        "a",
+        source('var n:Box; if (p > 0) { if (o == null) throw "x"; n = o; } '
+               'else { if (m == null) throw "x"; n = m; } return n.m();'),
+    )
+    one_arm = build_full(
+        tmp_path,
+        "b",
+        source('var n:Box; if (p > 0) { if (o == null) throw "x"; n = o; } '
+               "else { n = m; } return n.m();"),
+    )
+    checked_before = build_full(
+        tmp_path,
+        "c",
+        source('if (o == null) throw "x"; if (m == null) throw "x"; '
+               "var n = p > 0 ? o : m; return n.m();"),
+    )
+    assert sig_named(both, "$Main.f") != sig_named(one_arm, "$Main.f")
+    assert sig_named(checked_before, "$Main.f") != sig_named(one_arm, "$Main.f")
+
+
 def test_a_function_without_a_signature_never_matches() -> None:
     from crashlink.equivalence import Signature
 
