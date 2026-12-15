@@ -46,6 +46,27 @@ def build(tmp_path: Path, name: str, body: str) -> Bytecode:
     return Bytecode.from_path(str(target))
 
 
+def build_full(tmp_path: Path, name: str, source: str) -> Bytecode:
+    folder = tmp_path / f"{name}{next(_counter)}"
+    (folder / "src").mkdir(parents=True)
+    (folder / "src" / "Main.hx").write_text(source)
+    target = folder / "out.hl"
+    result = subprocess.run(
+        ["haxe", "-cp", str(folder / "src"), "-main", "Main", "-dce", "no", "-hl", str(target)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    return Bytecode.from_path(str(target))
+
+
+def sig_named(code: Bytecode, func_name: str) -> str:
+    func = next(f for f in code.functions if code.full_func_name(f) == func_name)
+    result = signature(code, func)
+    assert result.digest is not None, result.reason
+    return result.digest
+
+
 def sig(code: Bytecode, strict: bool = True) -> str:
     func = next(f for f in code.functions if code.full_func_name(f) == "$Main.f")
     result = signature(code, func, strict=strict)
@@ -249,6 +270,60 @@ def test_signature_ignores_the_numbering_of_the_image(tmp_path: Path) -> None:
     padded_source = "    static function pad1(x:String):String { return x + 'pad'; }\n    static function pad2(x:Int):Int { return x * 7; }\n"
     padded = build(tmp_path, "b", padded_source + f("return a(p) + q;"))
     assert sig(plain) == sig(padded)
+
+
+def test_a_materialized_bool_is_its_comparison(tmp_path: Path) -> None:
+    # A float comparison materialized through a Bool diamond is the comparison, whether
+    # the diamond stores false on the true arm (JNotLt) or a Not negates the result.
+    # The ordered comparison is NOT the same: with NaN it is false where the negation
+    # of the less-than test is true, so the signatures must stay apart.
+    lt = chr(60)
+    ge = chr(62) + "="
+
+    def source(cond: str, via_diamond: bool) -> str:
+        if via_diamond:
+            body = f"var b = false; if (p {lt} q) b = false; else b = true; return b ? 1 : 2;"
+        else:
+            body = f"var b = {cond}; if (b) return 1; return 2;"
+        return (
+            "class Main {\n"
+            f"    @:keep static function f(p:Float, q:Float):Int {{ {body} }}\n"
+            "    static function main() {}\n}\n"
+        )
+
+    negated = build_full(tmp_path, "a", source(f"! (p {lt} q)", False))
+    diamond = build_full(tmp_path, "b", source("", True))
+    ordered = build_full(tmp_path, "c", source(f"p {ge} q", False))
+    direct = build_full(
+        tmp_path,
+        "d",
+        "class Main {\n"
+        f"    @:keep static function f(p:Float, q:Float):Int {{ if (! (p {lt} q)) return 1; return 2; }}\n"
+        "    static function main() {}\n}\n",
+    )
+    assert sig_named(negated, "$Main.f") == sig_named(diamond, "$Main.f")
+    assert sig_named(negated, "$Main.f") == sig_named(direct, "$Main.f")
+    assert sig_named(negated, "$Main.f") != sig_named(ordered, "$Main.f")
+
+
+def test_a_materialized_bool_value_is_its_comparison(tmp_path: Path) -> None:
+    # The same diamond returned as a value (not branched on) is the comparison too.
+    lt = chr(60)
+
+    def source(body: str) -> str:
+        return (
+            "class Main {\n"
+            f"    @:keep static function f(p:Float, q:Float):Bool {{ {body} }}\n"
+            "    static function main() {}\n}\n"
+        )
+
+    negated = build_full(tmp_path, "a", source(f"var b = ! (p {lt} q); return b;"))
+    diamond = build_full(
+        tmp_path, "b", source(f"var b = false; if (p {lt} q) b = false; else b = true; return b;")
+    )
+    plain = build_full(tmp_path, "c", source(f"var b = p {lt} q; return b;"))
+    assert sig_named(negated, "$Main.f") == sig_named(diamond, "$Main.f")
+    assert sig_named(negated, "$Main.f") != sig_named(plain, "$Main.f")
 
 
 def test_a_function_without_a_signature_never_matches() -> None:

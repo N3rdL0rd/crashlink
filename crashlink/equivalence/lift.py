@@ -493,7 +493,94 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
         if again:
             merge_blocks()
 
-    # -- canonical numbering ---------------------------------------------------------------------
+    # -- a materialized boolean folded back into its comparison ----------------------------------
+    #
+    # `if (c) r = true; else r = false; if (r) ...` and the same test written directly
+    # (`if (c) ... else ...`) are one behaviour: the diamond that sets r to a constant on each
+    # arm, joining at a block that branches on r, is replaced by the comparison block branching
+    # straight to the join's successors. The comparison may be spelled negated (`JNotLt`, for
+    # floats, where the negation is not the ordered comparison itself). Only the
+    # exact diamond is folded: each arm is a single Bool store of the same register
+    # to opposite constants, the arms have the comparison as their only predecessor,
+    # the join has only the arms as predecessors, and the join branches on that
+    # register with nothing before the branch. Anything else keeps its shape.
+    def fold_materialized() -> bool:
+        reachable, _counts = reach()
+        preds_of: Dict[int, Set[int]] = {s: set() for s in reachable}
+        for s in reachable:
+            for t in dict.fromkeys(raw[s].term.succs):
+                preds_of[t].add(s)
+        for c in reachable:
+            cb = raw[c]
+            cterm = cb.term
+            if cb.ends_trap or cterm.kind != "cond" or len(cterm.succs) != 2 or cterm.succs[0] == cterm.succs[1]:
+                continue
+            arms = []
+            ok = True
+            for arm_start in cterm.succs:
+                arm = raw.get(arm_start)
+                if (
+                    arm is None
+                    or arm.ends_trap
+                    or len(arm.ops) != 1
+                    or arm.term.kind != "jump"
+                    or len(arm.term.succs) != 1
+                ):
+                    ok = False
+                    break
+                op = arm.ops[0]
+                if op.op != "Bool":
+                    ok = False
+                    break
+                arms.append((op.df["dst"].value, bool(op.df["value"].value), arm.term.succs[0]))
+            if not ok or arms[0][0] != arms[1][0] or arms[0][1] == arms[1][1] or arms[0][2] != arms[1][2]:
+                continue
+            reg, join = arms[0][0], arms[0][2]
+            if reg in address_taken or join in (c, cterm.succs[0], cterm.succs[1]):
+                continue
+            if preds_of.get(cterm.succs[0]) != {c} or preds_of.get(cterm.succs[1]) != {c}:
+                continue
+            if preds_of.get(join) != {cterm.succs[0], cterm.succs[1]}:
+                continue
+            jb = raw.get(join)
+            if (
+                jb is None
+                or jb.ends_trap
+                or jb.term.kind != "cond"
+                or jb.term.pred != "true"
+                or jb.term.regs != (reg,)
+            ):
+                continue
+            # The join may negate the materialized value once (`var b` from a negated comparison forms
+            # this way) before branching on it; that flips which successor each arm
+            # reaches. Any other work in the join keeps the diamond as it is.
+            negate = False
+            if jb.ops:
+                if (
+                    len(jb.ops) != 1
+                    or jb.ops[0].op != "Not"
+                    or jb.ops[0].df["dst"].value != reg
+                    or jb.ops[0].df["src"].value != reg
+                ):
+                    continue
+                negate = True
+            s_true, s_false = jb.term.succs
+            via = []
+            for _reg, value, _j in arms:
+                if negate:
+                    value = not value
+                via.append(s_true if value else s_false)
+            if via[0] == via[1]:
+                cb.term = Term("jump", succs=(via[0],))
+            else:
+                cb.term = Term("cond", regs=cterm.regs, pred=cterm.pred, succs=(via[0], via[1]))
+            del raw[cterm.succs[0]], raw[cterm.succs[1]], raw[join]
+            return True
+        return False
+
+    while fold_materialized():
+        pass
+
     order: List[int] = []
     seen_ids: Set[int] = set()
     stack = [entry]

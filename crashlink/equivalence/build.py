@@ -352,6 +352,48 @@ class Builder:
 
     def _fill(self, phi: Node, var: Var, block: int) -> None:
         phi.args = [self.read(var, p) for p in self.preds[block]]
+        self._tag_bool_phi(phi, var, block)
+
+    def _tag_bool_phi(self, phi: Node, var: Var, block: int) -> None:
+        """A phi of opposite Bool constants from the two arms of one comparison is that
+        comparison as a value, however the arms spelled it (`JSLt` with a `Not`, or
+        `JNotLt` storing false on the true arm, for floats). Alias it to a `predbool`
+        node over the comparison's operands; the polarity records which arm stored
+        true. A register whose address is taken, or any join that is not exactly this
+        diamond, keeps its phi."""
+        if not isinstance(var, int) or var in self.cells:
+            return
+        preds = self.preds[block]
+        if len(preds) != 2 or any(0 > p for p in preds):
+            return
+        values: Dict[int, bool] = {}
+        cond: Optional[int] = None
+        for p in preds:
+            arm = self.lifted.blocks[p]
+            if len(arm.ops) != 1:
+                return
+            op = arm.ops[0]
+            if op.op != "Bool" or op.df["dst"].value != var:
+                return
+            values[p] = bool(op.df["value"].value)
+            pp = self.preds[p]
+            if len(pp) != 1 or 0 > pp[0]:
+                return
+            if cond is None:
+                cond = pp[0]
+            elif cond != pp[0]:
+                return
+        if cond is None or values[preds[0]] == values[preds[1]]:
+            return
+        cterm = self.lifted.blocks[cond].term
+        if cterm.kind != "cond" or len(cterm.succs) != 2 or set(cterm.succs) != set(preds):
+            return
+        operands = self.term_nodes[cond]
+        if len(operands) != len(cterm.regs) or not operands:
+            return
+        negated = not values[cterm.succs[0]]
+        node = self.g.pure("predbool", (cterm.pred, negated), *operands, ty=phi.ty)
+        self.g.alias(phi, node)
 
     def seal(self, block: int) -> None:
         self.sealed.add(block)
@@ -755,7 +797,18 @@ class Builder:
         elif name == "Not":
             src = R("src")
             src_f = g.find(src)
-            if src_f.kind == "Not" and self.reg_kind[df["dst"].value] == 7:
+            if src_f.kind == "predbool" and self.reg_kind[df["dst"].value] == 7:
+                # Negating a materialized comparison flips its polarity, which is
+                # the other arm's spelling of the same value.
+                set_dst(
+                    g.pure(
+                        "predbool",
+                        (src_f.attrs[0], not src_f.attrs[1]),
+                        *src_f.args,
+                        ty=dst_desc(),
+                    )
+                )
+            elif src_f.kind == "Not" and self.reg_kind[df["dst"].value] == 7:
                 set_dst(src_f.args[0])
             else:
                 set_dst(g.pure("Not", (), src, ty=dst_desc()))

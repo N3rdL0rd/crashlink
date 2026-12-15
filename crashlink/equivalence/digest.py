@@ -57,6 +57,8 @@ class _Digester:
                 elif node.kind == "catchval":
                     # (history, value) pairs: the value is the one written before that point
                     children = sorted(zip(children[0::2], children[1::2]))  # type: ignore[assignment]
+                elif node.kind == "predbool" and node.attrs[0] == "eq":
+                    children.sort()
                 elif node.kind in _DIGEST_COMMUTATIVE:
                     children.sort()
                 self.memo[node.id] = _h((node.kind, node.attrs, tuple(children)))
