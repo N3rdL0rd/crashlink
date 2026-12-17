@@ -218,5 +218,7 @@ def _pattern_captures(
             and 0 <= cid < len(enum_def.constructs)
             and len(params) <= len(enum_def.constructs[cid].params)
         ):
-            fallbacks = disasm.enum_param_names(first.expr.code, enum_def, cid, set(params) | unbound)[: len(params)]
+            fallbacks = disasm.enum_param_names(first.expr.code, enum_def, cid, set(params) | unbound)[
+                : len(params)
+            ]
     return [(fallbacks[i], name) if name in unbound else (name, None) for i, name in enumerate(params)]

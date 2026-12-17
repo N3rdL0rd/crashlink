@@ -361,7 +361,9 @@ def test_local_function_names_label_closures():
     from crashlink.decomp import IRConst
     from crashlink.pseudo.render import _temporary_name_hint
 
-    source = _V7_SOURCE.format(version=7) + """
+    source = (
+        _V7_SOURCE.format(version=7)
+        + """
 .f@1
     .lname "onClick"
     .returns t@0
@@ -369,6 +371,7 @@ def test_local_function_names_label_closures():
     .ops
         Ret reg0
 """
+    )
     code = AsmFile(source).assemble()
     closure = _fn(code, 1)
     assert code.local_func_name(closure) == "onClick"

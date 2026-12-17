@@ -263,8 +263,8 @@ class H { public var onDone:Int->Void; public function new() {} }
 """
     files, expected, actual = roundtrip(tmp_path, source)
     text = files["src/Main.hx"]
-    assert 'd.onTick = (v) -> { Main.log.push(v + 100); };' in text
-    assert 'h.onDone = (v) -> { Main.log.push(v + 200); };' in text
+    assert "d.onTick = (v) -> { Main.log.push(v + 100); };" in text
+    assert "h.onDone = (v) -> { Main.log.push(v + 200); };" in text
     assert "(v) -> v + 1" in text
     assert actual == expected
 

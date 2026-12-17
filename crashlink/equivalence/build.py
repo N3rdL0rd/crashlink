@@ -446,10 +446,7 @@ class Builder:
             # (the closure-context spelling and the constructor spelling). A partly
             # filled allocation stays an allocation with stores.
             enum_fields = {k[1]: v for k, v in fields.items() if k[0] == "enum"}
-            if (
-                len(fields) == len(enum_fields)
-                and set(enum_fields) == set(range(info.arity))
-            ):
+            if len(fields) == len(enum_fields) and set(enum_fields) == set(range(info.arity)):
                 real = self.effect(
                     b,
                     "makeenum",
@@ -466,7 +463,9 @@ class Builder:
         self.facts.add(real.id)
         for (how, key), value in sorted(
             fields.items(),
-            key=lambda kv: (kv[0][0], 0, kv[0][1], "") if isinstance(kv[0][1], int) else (kv[0][0], 1, 0, str(kv[0][1])),
+            key=lambda kv: (kv[0][0], 0, kv[0][1], "")
+            if isinstance(kv[0][1], int)
+            else (kv[0][0], 1, 0, str(kv[0][1])),
         ):
             attrs: Tuple[object, ...] = (key,) if how == "enum" or how == "dyn" else (key, lazy.ty)
             effect = {"enum": "SetEnumField", "dyn": "DynSet", "field": "SetField"}[how]
@@ -1079,9 +1078,11 @@ class Builder:
                 # The erased array's length getter reads the backing array's size,
                 # exactly what ArraySize and the wrappers' length fields read. Only
                 # this std callee, on its ArrayDyn receiver, is folded.
-                arg_regs = [r.value for r in df["args"].value] if "args" in df else [
-                    df[f"arg{i}"].value for i in range(5) if f"arg{i}" in df
-                ]
+                arg_regs = (
+                    [r.value for r in df["args"].value]
+                    if "args" in df
+                    else [df[f"arg{i}"].value for i in range(5) if f"arg{i}" in df]
+                )
                 if arg_regs and self.reg_desc[arg_regs[0]] in (
                     "obj:hl.types.ArrayDyn",
                     "Null(obj:hl.types.ArrayDyn)",
@@ -1208,9 +1209,7 @@ class Builder:
         # not-null edge of a null test carries that value as non-null, the null edge does not.
         # Redefinition needs no explicit kill: facts name SSA nodes, so a rewritten register's
         # new node is simply absent until something proves it again.
-        known = [
-            self.edge_facts.get((p, b), self.facts_out[p]) for p in self.preds[b] if p in self.facts_out
-        ]
+        known = [self.edge_facts.get((p, b), self.facts_out[p]) for p in self.preds[b] if p in self.facts_out]
         self.facts = set.intersection(*known) if known else set()
         self.cell_pending = {}
         if b == 0:
@@ -1243,9 +1242,7 @@ class Builder:
             if term.pred == "null" and nodes:
                 tested = [nodes[0]]
             elif term.pred == "eq" and len(nodes) == 2:
-                tested = [
-                    nodes[1 - i] for i, nd in enumerate(nodes) if self.g.find(nd).kind == "null"
-                ]
+                tested = [nodes[1 - i] for i, nd in enumerate(nodes) if self.g.find(nd).kind == "null"]
             for nd in tested:
                 nid = self.g.find(nd).id
                 self.edge_facts[(b, term.succs[0])] = self.facts - {nid}

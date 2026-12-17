@@ -585,7 +585,9 @@ def _closure_adapter(
         names = [f"a{i}" for i in range(len(optional))]
         params = [f"?{n}" if flag else n for n, flag in zip(names, optional)]
         callee = f"({obj_str})" if _is_lambda_text(obj_str) else obj_str
-        return _lambda_text(params, f"{callee}({', '.join(names)})", expr.fun.type.resolve(code).definition, code)
+        return _lambda_text(
+            params, f"{callee}({', '.join(names)})", expr.fun.type.resolve(code).definition, code
+        )
     if expr.fun.findex.value in getattr(ir_function, "_return_adapters", ()):
         getattr(ir_function, "_inlined_closures", set()).add(expr.fun.findex.value)
         return obj_str

@@ -1285,7 +1285,9 @@ class EnumConstruct(Serialisable):
             self.pnames = None
         else:
             names = self.pnames or []
-            self.pnames = names[: len(self.params)] + [VarInt(0) for _ in range(len(self.params) - len(names))]
+            self.pnames = names[: len(self.params)] + [
+                VarInt(0) for _ in range(len(self.params) - len(names))
+            ]
 
     def serialise(self) -> bytes:
         self.nparams.value = len(self.params)
@@ -1953,7 +1955,9 @@ class Function(Serialisable):
                 self.assigns = []
                 for _ in range(self.nassigns.value):
                     if self.version >= 6:
-                        self.assigns.append((strRef().deserialise(f), VarInt().deserialise(f), VarInt().deserialise(f)))
+                        self.assigns.append(
+                            (strRef().deserialise(f), VarInt().deserialise(f), VarInt().deserialise(f))
+                        )
                     else:
                         self.assigns.append((strRef().deserialise(f), VarInt().deserialise(f)))
         return self
@@ -2988,7 +2992,9 @@ class Bytecode(Serialisable):
                             raise MalformedBytecode("Enum construct has a parameter without a name entry")
                         for pname in construct.pnames:
                             if not 0 <= pname.value <= len(self.strings.value):
-                                raise MalformedBytecode(f"Invalid enum parameter name reference: {pname.value}")
+                                raise MalformedBytecode(
+                                    f"Invalid enum parameter name reference: {pname.value}"
+                                )
             elif isinstance(definition, Abstract):
                 string_ref(definition.name)
 

@@ -4767,7 +4767,9 @@ def _case_value_to_haxe(
             construct = enum_type.constructs[idx]
             name = disasm.enum_construct_name(code, enum_type, idx)
             params = (
-                param_names if param_names else disasm.enum_param_names(code, enum_type, idx, _local_names(ir_function))
+                param_names
+                if param_names
+                else disasm.enum_param_names(code, enum_type, idx, _local_names(ir_function))
             )
             if len(params) < len(construct.params):
                 params = params + ["_"] * (len(construct.params) - len(params))

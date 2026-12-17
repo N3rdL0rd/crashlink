@@ -609,7 +609,9 @@ class AsmFile:
                             if not construct.params or names[-1]:
                                 raise AsmError("An enum parameter name must follow its type", val.line)
                             if self._version < 7:
-                                raise AsmError("Enum parameter names need bytecode version 7 or later", val.line)
+                                raise AsmError(
+                                    "Enum parameter names need bytecode version 7 or later", val.line
+                                )
                             names[-1] = self._string(p, val.line).value + 1
                         else:
                             construct.params.append(tIndex(_parse_ref(p, "t", val.line)))

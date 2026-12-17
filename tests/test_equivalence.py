@@ -356,20 +356,20 @@ def test_nonnull_facts_flow_through_a_join_per_predecessor(tmp_path: Path) -> No
     both = build_full(
         tmp_path,
         "a",
-        source('var n:Box; if (p > 0) { if (o == null) throw "x"; n = o; } '
-               'else { if (m == null) throw "x"; n = m; } return n.m();'),
+        source(
+            'var n:Box; if (p > 0) { if (o == null) throw "x"; n = o; } '
+            'else { if (m == null) throw "x"; n = m; } return n.m();'
+        ),
     )
     one_arm = build_full(
         tmp_path,
         "b",
-        source('var n:Box; if (p > 0) { if (o == null) throw "x"; n = o; } '
-               "else { n = m; } return n.m();"),
+        source('var n:Box; if (p > 0) { if (o == null) throw "x"; n = o; } else { n = m; } return n.m();'),
     )
     checked_before = build_full(
         tmp_path,
         "c",
-        source('if (o == null) throw "x"; if (m == null) throw "x"; '
-               "var n = p > 0 ? o : m; return n.m();"),
+        source('if (o == null) throw "x"; if (m == null) throw "x"; var n = p > 0 ? o : m; return n.m();'),
     )
     assert sig_named(both, "$Main.f") != sig_named(one_arm, "$Main.f")
     assert sig_named(checked_before, "$Main.f") != sig_named(one_arm, "$Main.f")

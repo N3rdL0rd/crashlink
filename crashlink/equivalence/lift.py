@@ -513,7 +513,12 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
         for c in reachable:
             cb = raw[c]
             cterm = cb.term
-            if cb.ends_trap or cterm.kind != "cond" or len(cterm.succs) != 2 or cterm.succs[0] == cterm.succs[1]:
+            if (
+                cb.ends_trap
+                or cterm.kind != "cond"
+                or len(cterm.succs) != 2
+                or cterm.succs[0] == cterm.succs[1]
+            ):
                 continue
             arms = []
             ok = True
