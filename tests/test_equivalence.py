@@ -6,9 +6,11 @@ order of commutative operators, branch layout). The pairs that must not match di
 including the subtle ways: a different call order, a dropped null check, a changed constant.
 """
 
+import gc
 import itertools
 import shutil
 import subprocess
+import weakref
 from pathlib import Path
 from typing import Tuple
 
@@ -73,6 +75,18 @@ def sig(code: Bytecode, strict: bool = True) -> str:
     assert result, result.reason
     assert result.digest is not None
     return result.digest
+
+
+def test_signing_an_image_does_not_keep_it_alive(tmp_path: Path) -> None:
+    # A signer holds its image: a registry of signers keyed on the image kept every image ever signed
+    # alive, so a process scoring many builds grew by one whole image each.
+    code = build(tmp_path, "freed", f("return p + q;"))
+    sig(code)
+    sig(code, strict=False)
+    alive = weakref.ref(code)
+    del code
+    gc.collect()
+    assert alive() is None
 
 
 def pair(tmp_path: Path, a: str, b: str, strict: bool = True) -> Tuple[str, str]:

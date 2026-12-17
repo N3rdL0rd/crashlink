@@ -26,9 +26,8 @@ never compares equal to anything.
 
 from __future__ import annotations
 
-import weakref
 from dataclasses import dataclass
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, Optional, Set
 
 from ..core import Bytecode, Function
 from .build import build
@@ -105,16 +104,17 @@ class Signer:
             return Signature(None, str(exc))
 
 
-_signers: Dict[Tuple[int, bool, bool], Signer] = {}
-
-
 def _signer(code: Bytecode, strict: bool, ignore_positions: bool) -> Signer:
-    key = (id(code), strict, ignore_positions)
-    signer = _signers.get(key)
-    if signer is None or signer.code is not code:
-        signer = Signer(code, strict, ignore_positions)
-        _signers[key] = signer
-        weakref.finalize(code, _signers.pop, key, None)
+    # The signers live on the image they sign, so they are freed with it. A signer holds its image, so a
+    # module-level registry of signers keyed on the image kept every image ever signed alive for good
+    # (a `weakref.finalize` on the image can never fire while the registry references it): a process
+    # scoring many builds grew by one whole image per build. Here the image refers to its signers and
+    # they refer back to it, a cycle the garbage collector frees.
+    cache = code.__dict__.setdefault("_signers", {})
+    key = (strict, ignore_positions)
+    signer = cache.get(key)
+    if signer is None:
+        signer = cache[key] = Signer(code, strict, ignore_positions)
     return signer
 
 
