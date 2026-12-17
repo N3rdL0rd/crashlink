@@ -262,10 +262,10 @@ def _capture_context_in_place(ir_func: IRFunction, ctx_bodies: Dict[int, Tuple[L
                         for n in _walk_ir(ir_func.block)
                     ):
                         continue  # rebinding the context would retarget a lambda, not the closure
-                    captured = [
+                    captured = list[IRExpression](
                         IREnumField(ir_func.code, node.obj, f"param{i}", field_type, 0)
                         for i, field_type in enumerate(field_types)
-                    ]
+                    )
                 else:
                     continue
                 if any(int(m) >= len(captured) for m in re.findall(_CTX_MARK + r"(\d+)" + _CTX_MARK, body)):

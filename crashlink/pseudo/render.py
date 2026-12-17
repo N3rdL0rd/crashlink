@@ -2433,7 +2433,7 @@ def _render_expression(
     return f"/* <UnknownExpr: {type(expr).__name__}> */"
 
 
-def _inverted_bool_expr_to_haxe(expr: IRBoolExpr, code: Bytecode, ir_function: IRFunction) -> str:
+def _inverted_bool_expr_to_haxe(expr: IRBoolExpr, code: Bytecode, ir_function: Optional[IRFunction]) -> str:
     op_map = {
         IRBoolExpr.CompareType.EQ: "!=",
         IRBoolExpr.CompareType.NEQ: "==",

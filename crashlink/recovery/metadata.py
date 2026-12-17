@@ -343,7 +343,7 @@ def _source_ctx_name(ir_func: "IRFunction") -> Optional[str]:
     func = ir_func.func
     if not func.has_debug or not func.assigns:
         return None
-    for name_ref, op in func.assigns:
+    for name_ref, op, *_ in func.assigns:
         name = name_ref.resolve(ir_func.code)
         if op.value == 0 and name != _CTX_PARAM:
             return name

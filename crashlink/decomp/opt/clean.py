@@ -3148,14 +3148,14 @@ class IRDeadTempEliminator(_ReferenceAwareOptimizer):
     def _collect_user_names(self) -> Set[str]:
         names: Set[str] = set()
         if self.func.func.has_debug and self.func.func.assigns:
-            for name_ref, _ in self.func.func.assigns:
+            for name_ref, _, *_ in self.func.func.assigns:
                 names.add(name_ref.resolve(self.func.code))
         return names
 
     def _collect_user_reg_indices(self) -> Set[int]:
         indices: Set[int] = set()
         if self.func.func.has_debug and self.func.func.assigns:
-            for _, op_idx in self.func.func.assigns:
+            for _, op_idx, *_ in self.func.func.assigns:
                 val = op_idx.value - 1
                 if val >= 0 and val < len(self.func.ops):
                     op = self.func.ops[val]
@@ -3576,14 +3576,14 @@ class IRDeadStoreEliminator(_ReferenceAwareOptimizer):
     def _collect_user_names(self) -> Set[str]:
         names: Set[str] = set()
         if self.func.func.has_debug and self.func.func.assigns:
-            for name_ref, _ in self.func.func.assigns:
+            for name_ref, _, *_ in self.func.func.assigns:
                 names.add(name_ref.resolve(self.func.code))
         return names
 
     def _collect_user_reg_indices(self) -> Set[int]:
         indices: Set[int] = set()
         if self.func.func.has_debug and self.func.func.assigns:
-            for _, op_idx in self.func.func.assigns:
+            for _, op_idx, *_ in self.func.func.assigns:
                 val = op_idx.value - 1
                 if val >= 0 and val < len(self.func.ops):
                     op = self.func.ops[val]
@@ -3940,7 +3940,7 @@ class IRDeadAssignmentEliminator(_ReferenceAwareOptimizer):
     def _is_user_local_name(self, name: str) -> bool:
         if not self.func.func.has_debug or not self.func.func.assigns:
             return False
-        user_names = {name_ref.resolve(self.func.code) for name_ref, _ in self.func.func.assigns}
+        user_names = {name_ref.resolve(self.func.code) for name_ref, _, *_ in self.func.func.assigns}
         if name in user_names:
             return True
         for un in user_names:

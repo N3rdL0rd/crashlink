@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from crashlink.asm import AsmError, AsmFile, edit_function, function_to_hlasm, to_hlasm
-from crashlink.core import Bytecode, Function, Packed, Struct
+from crashlink.core import Bytecode, Enum, Function, Packed, Struct
 
 HAXE_DIR = Path(__file__).parent / "haxe"
 
@@ -17,6 +17,12 @@ def _fn(code: Bytecode, findex: int) -> Function:
     func = code.fn(findex)
     assert isinstance(func, Function)
     return func
+
+
+def _enum(code: Bytecode) -> Enum:
+    enum = code.types[2].definition
+    assert isinstance(enum, Enum)
+    return enum
 
 
 def _roundtrip(code: Bytecode) -> bytes:
@@ -305,10 +311,11 @@ def test_v7_header_enum_param_names_and_function_names_roundtrip():
 
     code = Bytecode.from_bytes(image)
     assert code.build_id == bytes(16)
-    enum = code.types[2].definition
+    enum = _enum(code)
     assert enum.constructs[1].param_name(code, 0) == "level"
     assert enum.constructs[1].param_name(code, 1) is None
-    assert _fn(code, 0).lname.value - 1 == code.strings.value.index("main")
+    lname = _fn(code, 0).lname
+    assert lname is not None and lname.value - 1 == code.strings.value.index("main")
     assert code.serialise() == image
     assert _roundtrip(code) == image
 
@@ -335,7 +342,8 @@ def test_v6_assigns_carry_a_scope_end():
 """
     image = AsmFile(source).assemble().serialise()
     func = _fn(Bytecode.from_bytes(image), 0)
-    assert [(a[0].value, a[1].value, a[2].value) for a in func.assigns] == [(0, 0, 1)]
+    assert func.assigns is not None
+    assert [tuple(v.value for v in assign) for assign in func.assigns] == [(0, 0, 1)]
     assert Bytecode.from_bytes(image).serialise() == image
 
 
@@ -348,11 +356,11 @@ def test_enum_param_names_prefer_recorded_names_and_avoid_clashes():
     from crashlink import disasm
 
     code = AsmFile(_V7_SOURCE.format(version=7)).assemble()
-    enum = code.types[2].definition
+    enum = _enum(code)
     assert disasm.enum_param_names(code, enum, 1) == ["level", "arg1"]
     assert disasm.enum_param_names(code, enum, 1, avoid={"level"}) == ["arg0", "arg1"]
     older = AsmFile(_V7_SOURCE.format(version=7).replace(' "level"', "")).assemble()
-    assert disasm.enum_param_names(older, older.types[2].definition, 1) == ["arg0", "arg1"]
+    assert disasm.enum_param_names(older, _enum(older), 1) == ["arg0", "arg1"]
 
 
 def test_local_function_names_label_closures():

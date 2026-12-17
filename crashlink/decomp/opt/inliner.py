@@ -782,7 +782,7 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
         self._mentions: Optional[IRMentionIndex] = None
         self._try_blocks: Optional[Set[int]] = None
         if self.func.func.has_debug and self.func.func.assigns:
-            for name_ref, op_idx in self.func.func.assigns:
+            for name_ref, op_idx, *_ in self.func.func.assigns:
                 self._user_variable_names.add(name_ref.resolve(self.func.code))
                 val = op_idx.value - 1
                 if val >= 0 and val < len(self.func.ops):
@@ -1576,7 +1576,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         self._user_variable_names: Set[str] = set()
         self._user_reg_indices: Set[int] = set()
         if self.func.func.has_debug and self.func.func.assigns:
-            for name_ref, op_idx in self.func.func.assigns:
+            for name_ref, op_idx, *_ in self.func.func.assigns:
                 self._user_variable_names.add(name_ref.resolve(self.func.code))
                 val = op_idx.value - 1
                 if val >= 0 and val < len(self.func.ops):
@@ -3622,7 +3622,7 @@ class IRTerminalValueInliner(_ReferenceAwareOptimizer):
         super().__init__(function)
         self._user_variable_names: Set[str] = set()
         if self.func.func.has_debug and self.func.func.assigns:
-            for name_ref, _ in self.func.func.assigns:
+            for name_ref, _, *_ in self.func.func.assigns:
                 self._user_variable_names.add(name_ref.resolve(self.func.code))
 
     def visit_block(self, block: IRBlock) -> None:
@@ -3952,7 +3952,7 @@ class IRCopyPropOptimizer(_ReferenceAwareOptimizer):
     def _is_user_local(self, local: IRLocal) -> bool:
         if not self.func.func.has_debug or not self.func.func.assigns:
             return False
-        user_names = {name_ref.resolve(self.func.code) for name_ref, _ in self.func.func.assigns}
+        user_names = {name_ref.resolve(self.func.code) for name_ref, _, *_ in self.func.func.assigns}
         if local.name in user_names:
             return True
         if local.name.startswith("var"):
@@ -3970,7 +3970,7 @@ class IRCopyPropOptimizer(_ReferenceAwareOptimizer):
                 idx = int(local.name[3:])
             except ValueError:
                 return False
-            for _, op_idx in self.func.func.assigns:
+            for _, op_idx, *_ in self.func.func.assigns:
                 val = op_idx.value - 1
                 if 0 <= val < len(self.func.ops):
                     op = self.func.ops[val]

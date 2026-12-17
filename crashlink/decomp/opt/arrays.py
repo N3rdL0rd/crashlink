@@ -1391,7 +1391,7 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
         if names is None:
             func = self.func.func
             names = (
-                {name.resolve(self.func.code) for name, _ in func.assigns}
+                {name.resolve(self.func.code) for name, _, *_ in func.assigns}
                 if func.has_debug and func.assigns
                 else set()
             )
