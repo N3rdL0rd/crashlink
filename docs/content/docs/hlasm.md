@@ -216,7 +216,7 @@ UTF-8). Other characters, including non-ASCII text, can be written directly.
 
 | Section | Contents |
 |---|---|
-| `.version N` | bytecode version (required). The bytes pool needs 5, constants need 4, assigns need 3 |
+| `.version N` | bytecode version (required). The bytes pool needs 5, constants need 4, assigns need 3; version 7 adds the build id, enum parameter names and `.lname` |
 | `.debugfiles` | debug file names, one string per line. Its presence turns debug info on |
 | `.strings`, `.ints`, `.floats`, `.bytes` | pool entries in order, one per line. Optional: literals used elsewhere are added after these |
 | `.types` | the type table, see below |
@@ -257,7 +257,7 @@ Classes, structs, enums and virtuals are blocks:
     .enum "Mode"               # t@3
         .global g@1            # optional
         "Off"
-        "On" (t@1)             # a construct with parameters
+        "On" (t@1 "level", t@1)  # a construct with parameters; names (version 7+) are optional
     .virtual                   # t@4
         "x" t@1
 ```
@@ -268,8 +268,9 @@ Classes, structs, enums and virtuals are blocks:
 .f@3
     .type t@6                  # the function's Fun type
     .regs t@1 t@1 t@2          # register types, reg0 first; one per line also works
+    .lname "main"              # optional (version 7+): the function's local name
     .assigns                   # optional (debug info): variable name, opcode index
-        "sum" 2
+        "sum" 2                # version 6+ adds the scope end: "sum" 2 5
     .ops
         Add reg2, reg0, reg1  @0:12
         Ret reg2

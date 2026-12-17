@@ -35,6 +35,7 @@ from typing import (
     Set,
     Tuple,
     TypeVar,
+    Union,
 )
 
 T = TypeVar("T", bound="VarInt")  # easier than reimplementing deserialise for each subclass
@@ -50,6 +51,11 @@ from .opcodes import opcodes, simple_calls
 _OPCODE_NAMES = tuple(opcodes)
 _OPCODE_IDS = {name: index for index, name in enumerate(_OPCODE_NAMES)}
 _SIMPLE_CALLS = frozenset(simple_calls)
+
+BUILD_ID_SIZE = 16
+"""
+Size of the build id in a version 7+ bytecode header.
+"""
 
 try:
     import platform
@@ -1224,20 +1230,62 @@ class EnumConstruct(Serialisable):
     Construct of an enum.
     """
 
-    __slots__ = ("name", "nparams", "params")
+    __slots__ = ("name", "nparams", "params", "pnames")
 
     def __init__(self) -> None:
         self.name = strRef()
         self.nparams = VarInt()
         self.params: List[tIndex] = []
+        # Bytecode version 7 and later: one entry per parameter, the parameter name's string index plus one
+        # (0 for an unnamed parameter). None when the bytecode predates version 7 or the construct has no
+        # parameters.
+        self.pnames: Optional[List[VarInt]] = None
 
-    def deserialise(self, f: BinaryIO | BytesIO) -> "EnumConstruct":
+    def deserialise(self, f: BinaryIO | BytesIO, version: int = 0) -> "EnumConstruct":
         self.name.deserialise(f)
         self.nparams.deserialise(f)
         _check_count(f, self.nparams.value)
         for _ in range(self.nparams.value):
             self.params.append(tIndex().deserialise(f))
+        if version >= 7 and self.nparams.value:
+            self.pnames = [VarInt().deserialise(f) for _ in range(self.nparams.value)]
         return self
+
+    def param_name(self, code: "Bytecode", index: int) -> Optional[str]:
+        """
+        The name of parameter `index`, or None when the bytecode doesn't record one.
+        """
+        if self.pnames is None or not 0 <= index < len(self.pnames):
+            return None
+        ref = self.pnames[index].value
+        if ref <= 0 or ref > len(code.strings.value):
+            return None
+        return code.strings.value[ref - 1]
+
+    def set_param_name(self, code: "Bytecode", index: int, name: Optional[str]) -> None:
+        """
+        Name parameter `index` (None clears it). The bytecode must be version 7 or later.
+        """
+        if code.version.value < 7:
+            raise ValueError("Enum parameter names need bytecode version 7 or later")
+        if not 0 <= index < len(self.params):
+            raise IndexError(f"Enum construct has no parameter {index}")
+        self.sync_pnames()
+        assert self.pnames is not None
+        self.pnames[index] = VarInt(0 if name is None else code.add_string(name).value + 1)
+
+    def sync_pnames(self, version: Optional[int] = None) -> None:
+        """
+        Make `pnames` agree with `params` (padding with unnamed entries) and, if `version` is given,
+        with that bytecode version (dropped before version 7).
+        """
+        if version is not None and version < 7:
+            self.pnames = None
+        elif not self.params:
+            self.pnames = None
+        else:
+            names = self.pnames or []
+            self.pnames = names[: len(self.params)] + [VarInt(0) for _ in range(len(self.params) - len(names))]
 
     def serialise(self) -> bytes:
         self.nparams.value = len(self.params)
@@ -1246,6 +1294,7 @@ class EnumConstruct(Serialisable):
                 self.name.serialise(),
                 self.nparams.serialise(),
                 b"".join([param.serialise() for param in self.params]),
+                b"".join([name.serialise() for name in self.pnames]) if self.pnames and self.params else b"",
             ]
         )
 
@@ -1268,13 +1317,13 @@ class Enum(TypeDef):
         self.nconstructs = VarInt()
         self.constructs: List[EnumConstruct] = []
 
-    def deserialise(self, f: BinaryIO | BytesIO) -> "Enum":
+    def deserialise(self, f: BinaryIO | BytesIO, version: int = 0) -> "Enum":
         self.name.deserialise(f)
         self._global.deserialise(f)
         self.nconstructs.deserialise(f)
         _check_count(f, self.nconstructs.value, 2)
         for _ in range(self.nconstructs.value):
-            self.constructs.append(EnumConstruct().deserialise(f))
+            self.constructs.append(EnumConstruct().deserialise(f, version))
         return self
 
     def serialise(self) -> bytes:
@@ -1438,14 +1487,14 @@ class Type(Serialisable):
         self.kind.length = 1
         self.definition: Optional[TypeDef] = None
 
-    def deserialise(self, f: BinaryIO | BytesIO) -> "Type":
+    def deserialise(self, f: BinaryIO | BytesIO, version: int = 0) -> "Type":
         # dbg_print(f"Type @ {tell(f)}")
         self.kind.deserialise(f, length=1)
         try:
             self.TYPEDEFS[self.kind.value]
             _def = self.TYPEDEFS[self.kind.value]()
             if isinstance(_def, TypeDef):
-                deserialised = _def.deserialise(f)
+                deserialised = _def.deserialise(f, version) if isinstance(_def, Enum) else _def.deserialise(f)
                 if isinstance(deserialised, TypeDef):
                     self.definition = deserialised
                 else:
@@ -1820,6 +1869,7 @@ class Function(Serialisable):
         "debuginfo",
         "nassigns",
         "assigns",
+        "lname",
         "calls",
     )
 
@@ -1834,8 +1884,20 @@ class Function(Serialisable):
         self.version: Optional[int] = None
         self.debuginfo: Optional[DebugInfo] = None
         self.nassigns: Optional[VarInt] = None
-        self.assigns: Optional[List[Tuple[strRef, VarInt]]] = None
+        # (name, opcode index) before bytecode version 6, (name, opcode index, scope end) from version 6 on
+        self.assigns: Optional[List[Union[Tuple[strRef, VarInt], Tuple[strRef, VarInt, VarInt]]]] = None
+        # Bytecode version 7 and later: the function's local name, as its string index plus one (0 for none).
+        self.lname: Optional[VarInt] = None
         self.calls: List[fIndex] = []
+
+    def local_name(self, code: "Bytecode") -> Optional[str]:
+        """
+        The name the source gave this function as a local function (bytecode version 7+), or None. Closures
+        have no proto or field to be named by, so this is the only name they can carry.
+        """
+        if self.lname is None or not 0 < self.lname.value <= len(code.strings.value):
+            return None
+        return code.strings.value[self.lname.value - 1]
 
     def called_by(self, code: "Bytecode") -> List[fIndex]:
         """
@@ -1881,14 +1943,19 @@ class Function(Serialisable):
         self.regs = [tIndex().deserialise(f) for _ in range(self.nregs.value)]
         ops = self.ops = [Opcode().deserialise(f) for _ in range(self.nops.value)]
         self.calls = [op.df["fun"] for op in ops if op.op in _SIMPLE_CALLS and "fun" in op.df]
+        if self.version >= 7:
+            self.lname = VarInt().deserialise(f)
         if self.has_debug:
             self.debuginfo = DebugInfo().deserialise(f, self.nops.value)
             if self.version >= 3:
                 self.nassigns = VarInt().deserialise(f)
-                _check_count(f, self.nassigns.value, 2)
+                _check_count(f, self.nassigns.value, 3 if self.version >= 6 else 2)
                 self.assigns = []
                 for _ in range(self.nassigns.value):
-                    self.assigns.append((strRef().deserialise(f), VarInt().deserialise(f)))
+                    if self.version >= 6:
+                        self.assigns.append((strRef().deserialise(f), VarInt().deserialise(f), VarInt().deserialise(f)))
+                    else:
+                        self.assigns.append((strRef().deserialise(f), VarInt().deserialise(f)))
         return self
 
     def insert_op(self, code: "Bytecode", idx: int, op: Opcode, debugRef: Optional[fileRef] = None) -> None:
@@ -1941,6 +2008,8 @@ class Function(Serialisable):
                 b"".join([encode_op(op) for op in self.ops]),
             ]
         )
+        if self.version and self.version >= 7:
+            res += (self.lname if self.lname is not None else VarInt(0)).serialise()
         if self.has_debug and self.debuginfo:
             res += self.debuginfo.serialise()
             if self.version and self.version >= 3:
@@ -2013,6 +2082,9 @@ class Bytecode(Serialisable):
         self.magic = RawData(3)
         self.version = SerialisableInt()
         self.version.length = 1
+        # Bytecode version 7 and later: an opaque 16-byte id that follows the file size in the header.
+        # The file size itself is recomputed on serialisation.
+        self.build_id: bytes = bytes(BUILD_ID_SIZE)
         self.flags = VarInt()
         self.has_debug_info: Optional[bool] = None
         self.nints = VarInt()
@@ -2442,6 +2514,15 @@ class Bytecode(Serialisable):
         self.track_section(f, "version")
         self.version.deserialise(f, length=1)
         dbg_print(f"with version {self.version.value}... ", end="")
+        if self.version.value >= 7:
+            self.track_section(f, "file_size")
+            file_size = SerialisableInt()
+            file_size.deserialise(f, length=4)
+            self.track_section(f, "build_id")
+            build_id = f.read(BUILD_ID_SIZE)
+            if len(build_id) != BUILD_ID_SIZE:
+                raise MalformedBytecode("Truncated bytecode header")
+            self.build_id = build_id
         self.track_section(f, "flags")
         self.flags.deserialise(f)
         self.has_debug_info = bool(self.flags.value & 1)
@@ -2537,7 +2618,7 @@ class Bytecode(Serialisable):
         _report_every_type = max(1, _ntypes // 100)
         for i in range(_ntypes):
             self.track_section(f, f"type {i}")
-            self.types.append(Type().deserialise(f))
+            self.types.append(Type().deserialise(f, self.version.value))
             if i % _report_every_type == 0:
                 _progress(0.07 + (i / _ntypes) * 0.13, "parsing types")
         dbg_print(f"Globals starting at {tell(f)}")
@@ -2727,6 +2808,8 @@ class Bytecode(Serialisable):
             [
                 self.magic.serialise(),
                 self.version.serialise(),
+                # the file size is patched in at the end
+                bytes(4) + self.build_id if self.version.value >= 7 else b"",
                 self.flags.serialise(),
                 self.nints.serialise(),
                 self.nfloats.serialise(),
@@ -2768,6 +2851,8 @@ class Bytecode(Serialisable):
             res += b"".join([func.serialise(validated=True) for func in self.functions])
         if self.constants:
             res += b"".join([constant.serialise() for constant in self.constants])
+        if self.version.value >= 7:
+            res = res[:4] + len(res).to_bytes(4, "little") + res[8:]
         dbg_print(f"Final size: {hex(len(res))}")
         dbg_print(f"{(datetime.now() - start_time).total_seconds()}s elapsed.")
         return res
@@ -2786,6 +2871,15 @@ class Bytecode(Serialisable):
         self.nglobals.value = len(self.global_types)
         self.nnatives.value = len(self.natives)
         self.nfunctions.value = len(self.functions)
+        for typ in self.types:
+            if isinstance(typ.definition, Enum):
+                for construct in typ.definition.constructs:
+                    construct.sync_pnames(self.version.value)
+        if self.version.value >= 7:
+            for function in self.functions:
+                function.version = self.version.value
+                if function.lname is None:
+                    function.lname = VarInt(0)
         if self.version.value >= 4:
             if self.nconstants is None:
                 self.nconstants = VarInt()
@@ -2886,6 +2980,15 @@ class Bytecode(Serialisable):
                     string_ref(construct.name)
                     for param in construct.params:
                         type_ref(param)
+                    if self.version.value < 7:
+                        if construct.pnames is not None:
+                            raise MalformedBytecode("Enum parameter names need bytecode version 7 or later")
+                    elif construct.params:
+                        if construct.pnames is None or len(construct.pnames) != len(construct.params):
+                            raise MalformedBytecode("Enum construct has a parameter without a name entry")
+                        for pname in construct.pnames:
+                            if not 0 <= pname.value <= len(self.strings.value):
+                                raise MalformedBytecode(f"Invalid enum parameter name reference: {pname.value}")
             elif isinstance(definition, Abstract):
                 string_ref(definition.name)
 
@@ -2922,6 +3025,11 @@ class Bytecode(Serialisable):
         for function in self.functions:
             for ref in function.regs:
                 type_ref(ref)
+            if self.version.value >= 7:
+                if function.version != self.version.value or function.lname is None:
+                    raise MalformedBytecode("Function lacks the version 7 local name")
+                if not 0 <= function.lname.value <= len(self.strings.value):
+                    raise MalformedBytecode(f"Invalid function local name reference: {function.lname.value}")
             nregs = len(function.regs)
             nops = len(function.ops)
             signature = self.types[function.type.value].definition
@@ -3309,6 +3417,13 @@ class Bytecode(Serialisable):
             if field:
                 return field.name.resolve(self)
         return "<none>"
+
+    def local_func_name(self, func: Function | Native) -> Optional[str]:
+        """
+        The source name of a local function (see `Function.local_name`), or None for a native, a function
+        without one, or bytecode before version 7. Unlike `partial_func_name`, a closure can have one.
+        """
+        return func.local_name(self) if isinstance(func, Function) else None
 
     def xref_index(self) -> "XrefIndex":
         """Build (or return cached) the full cross-reference index for this bytecode."""

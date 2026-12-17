@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 import weakref
 from collections import OrderedDict
-from typing import Any, Callable, Iterator, List, Optional, Dict, Tuple
+from typing import Any, Callable, Iterable, Iterator, List, Optional, Dict, Tuple
 
 try:
     from tqdm import tqdm
@@ -82,6 +82,30 @@ def enum_construct_name(code: Bytecode, definition: Enum, index: int) -> str:
     if definition.name.value == 0 and construct.name.value == 0:
         return "Ctx"
     return construct.name.resolve(code) or "Ctx"
+
+
+HAXE_KEYWORDS = frozenset(
+    "abstract break case cast catch class continue default do dynamic else enum extends extern false final for "
+    "function if implements import in inline interface macro new null operator overload override package "
+    "private public return static super switch this throw true try typedef untyped using var while".split()
+)
+
+
+def enum_param_names(code: Bytecode, definition: Enum, index: int, avoid: Iterable[str] = ()) -> List[str]:
+    """Names for a constructor's parameters when a pattern has to bind them itself: the names the
+    bytecode records (version 7+), or `argN` for a parameter with no usable name. A recorded name
+    that isn't a plain identifier, is a keyword, repeats, or is in `avoid` (a local the case body
+    could also mean) falls back to `argN`."""
+    construct = definition.constructs[index]
+    taken = set(avoid)
+    names: List[str] = []
+    for i in range(len(construct.params)):
+        name = construct.param_name(code, i)
+        if name is None or not re.fullmatch(r"[A-Za-z_]\w*", name) or name in HAXE_KEYWORDS or name in taken:
+            name = f"arg{i}"
+        taken.add(name)
+        names.append(name)
+    return names
 
 
 def type_name(code: Bytecode, typ: Type) -> str:
@@ -1128,6 +1152,8 @@ def func_header(code: Bytecode, func: Function | Native) -> str:
         return native_header(code, func)
     assert isinstance(func, Function)
     name = code.full_func_name(func)
+    if name == "<none>" and (local := func.local_name(code)):
+        name = f"<local {local}>"
     fun_type = func.type.resolve(code).definition
     if isinstance(fun_type, Fun):
         fun: Fun = fun_type

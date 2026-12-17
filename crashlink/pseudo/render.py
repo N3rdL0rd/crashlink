@@ -3453,7 +3453,19 @@ def _generate_statements(
                         and case_expr.field_name.startswith("param")
                     ):
                         # The case's own capture, which `_case_value_to_haxe` names argN.
-                        expr_str = f"arg{case_expr.field_name.removeprefix('param')}"
+                        slot = int(case_expr.field_name.removeprefix("param"))
+                        case_enum = case_expr.value.get_type().definition
+                        if (
+                            isinstance(case_enum, Enum)
+                            and case_expr.constructor_index is not None
+                            and 0 <= case_expr.constructor_index < len(case_enum.constructs)
+                            and slot < len(case_enum.constructs[case_expr.constructor_index].params)
+                        ):
+                            expr_str = disasm.enum_param_names(
+                                code, case_enum, case_expr.constructor_index, _local_names(ir_function)
+                            )[slot]
+                        else:
+                            expr_str = f"arg{slot}"
                     else:
                         expr_str = _expression_to_haxe(case_expr, code, ir_function)
                     output_lines.append(f"{indent}    case {case_str}: {expr_str};")
@@ -4500,11 +4512,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     return disasm.source_paths(_name_temporaries("\n".join(output_lines), ir_func, code)), op_to_line
 
 
-_HAXE_KEYWORDS = frozenset(
-    "abstract break case cast catch class continue default do dynamic else enum extends extern false final for "
-    "function if implements import in inline interface macro new null operator overload override package "
-    "private public return static super switch this throw true try typedef untyped using var while".split()
-)
+_HAXE_KEYWORDS = disasm.HAXE_KEYWORDS
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 
 
@@ -4522,6 +4530,10 @@ def _temporary_name_hint(expr: IRExpression, code: Bytecode) -> Optional[str]:
             name = code.partial_func_name(target.value)
         elif isinstance(target, IRField):
             name = target.field_name
+    elif isinstance(expr, IRBoundClosure):
+        name = code.local_func_name(expr.fun)
+    elif isinstance(expr, IRConst) and isinstance(expr.value, Function):
+        name = code.local_func_name(expr.value)
     elif isinstance(expr, IRNew):
         name = disasm.type_name(code, expr.get_type()).rpartition(".")[2].lstrip("$")
         name = name[:1].lower() + name[1:] if name else None
@@ -4718,6 +4730,11 @@ def _enum_pattern_to_haxe(pattern: IREnumPattern, code: Bytecode, qualified: boo
     return f"{name}({', '.join(params)})" if params else name
 
 
+def _local_names(ir_function: Optional[IRFunction]) -> Set[str]:
+    """Every local name in `ir_function`: what a name chosen for a pattern variable must not shadow."""
+    return {local.name for local in ir_function.all_locals} if ir_function is not None else set()
+
+
 def _case_value_to_haxe(
     case_value: IRConst,
     enum_type: Optional["Enum"],
@@ -4727,9 +4744,13 @@ def _case_value_to_haxe(
 ) -> str:
     if enum_type and isinstance(case_value, IRConst) and isinstance(case_value.value, str):
         case_str = case_value.value
-        for construct in enum_type.constructs:
+        for construct_index, construct in enumerate(enum_type.constructs):
             if construct.name.resolve(code) == case_value.value:
-                params = param_names if param_names else [f"arg{i}" for i in range(len(construct.params))]
+                params = (
+                    param_names
+                    if param_names
+                    else disasm.enum_param_names(code, enum_type, construct_index, _local_names(ir_function))
+                )
                 # DAE may have dropped assignments for trailing params that go
                 # unused, so the captured prefix can be shorter than the
                 # constructor's arity. Haxe requires every constructor arg to
@@ -4746,9 +4767,7 @@ def _case_value_to_haxe(
             construct = enum_type.constructs[idx]
             name = disasm.enum_construct_name(code, enum_type, idx)
             params = (
-                param_names
-                if param_names
-                else ([f"arg{i}" for i in range(len(construct.params))] if construct.params else [])
+                param_names if param_names else disasm.enum_param_names(code, enum_type, idx, _local_names(ir_function))
             )
             if len(params) < len(construct.params):
                 params = params + ["_"] * (len(construct.params) - len(params))

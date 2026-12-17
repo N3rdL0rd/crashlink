@@ -366,6 +366,7 @@ class AsmFile:
         self._bytes_index: Dict[bytes, int] = {}
         self._debugfile_index: Dict[str, int] = {}
         self.op_lines: List[int] = []
+        self._version = 0
         self._parse()
 
     @classmethod
@@ -601,7 +602,20 @@ class AsmFile:
                     raise AsmError("Expected an enum construct: <name> [(<param types>)]", val.line)
                 construct.name = self._string(tokens[0], val.line)
                 if len(tokens) == 2:
-                    construct.params = [tIndex(_parse_ref(p, "t", val.line)) for p in tokens[1]]
+                    # Each parameter is a type, optionally followed by its name (bytecode version 7+).
+                    names: List[int] = []
+                    for p in tokens[1]:
+                        if isinstance(p, _Str) or (isinstance(p, str) and p.startswith("s@")):
+                            if not construct.params or names[-1]:
+                                raise AsmError("An enum parameter name must follow its type", val.line)
+                            if self._version < 7:
+                                raise AsmError("Enum parameter names need bytecode version 7 or later", val.line)
+                            names[-1] = self._string(p, val.line).value + 1
+                        else:
+                            construct.params.append(tIndex(_parse_ref(p, "t", val.line)))
+                            names.append(0)
+                    if any(names):
+                        construct.pnames = [VarInt(n) for n in names]
                 enum.constructs.append(construct)
             return _make_type(enum)
         raise AsmError(f"Unknown type block '.{section.name}'", line)
@@ -933,6 +947,14 @@ class AsmFile:
         func.ops, positions = self._assemble_ops(ops_section, debug)
         func.has_debug = debug
         func.version = code.version.value
+        lname_section = section.find("lname")
+        if lname_section is not None:
+            if code.version.value < 7:
+                raise AsmError("'.lname' needs bytecode version 7 or later", lname_section.line)
+            tokens = list(self._flat(lname_section))
+            if len(tokens) != 1:
+                raise AsmError("'.lname' expects one string", lname_section.line)
+            func.lname = VarInt(self._string(tokens[0][0], tokens[0][1]).value + 1)
         if debug:
             func.debuginfo = DebugInfo()
             func.debuginfo.value = positions
@@ -940,17 +962,28 @@ class AsmFile:
             if assigns_section is not None:
                 if code.version.value < 3:
                     raise AsmError("'.assigns' needs bytecode version 3 or later", assigns_section.line)
-                assigns = []
+                assigns: List[Union[Tuple[strRef, VarInt], Tuple[strRef, VarInt, VarInt]]] = []
                 for tokens, ln in self._entries(assigns_section):
-                    if len(tokens) != 2:
-                        raise AsmError("Expected an assign: <name> <opcode index>", ln)
-                    assigns.append((self._string(tokens[0], ln), VarInt(_parse_int(tokens[1], ln))))
+                    if code.version.value >= 6:
+                        if len(tokens) != 3:
+                            raise AsmError("Expected an assign: <name> <opcode index> <scope end>", ln)
+                        assigns.append(
+                            (
+                                self._string(tokens[0], ln),
+                                VarInt(_parse_int(tokens[1], ln)),
+                                VarInt(_parse_int(tokens[2], ln)),
+                            )
+                        )
+                    else:
+                        if len(tokens) != 2:
+                            raise AsmError("Expected an assign: <name> <opcode index>", ln)
+                        assigns.append((self._string(tokens[0], ln), VarInt(_parse_int(tokens[1], ln))))
                 func.assigns = assigns
                 func.nassigns = VarInt(len(assigns))
         elif section.find("assigns") is not None:
             raise AsmError("'.assigns' needs a '.debugfiles' section", line)
 
-        known = {"regs", "type", "returns", "args", "ops", "assigns"}
+        known = {"regs", "type", "returns", "args", "ops", "assigns", "lname"}
         for val in section.body:
             if isinstance(val, AsmSection) and val.name not in known:
                 raise AsmError(f"Unknown subsection '.{val.name}' in '.{section.name}'", val.line)
@@ -1008,6 +1041,7 @@ class AsmFile:
 
         version = _parse_int(self._get_single_val("version"), sections["version"].line, "a version number")
         code = Bytecode.create_empty(no_extra_types=True, version=version)
+        self._version = version
         code.has_debug_info = "debugfiles" in sections
         if code.has_debug_info:
             assert code.debugfiles is not None
@@ -1202,7 +1236,12 @@ class _HlasmWriter:
                 if defn._global.value > 0:
                     out.append(f"        .global g@{defn._global.value - 1}")
                 for c in defn.constructs:
-                    params = f" ({', '.join(f't@{p.value}' for p in c.params)})" if c.params else ""
+                    named = [
+                        f"t@{p.value}"
+                        + (f" {self.s(c.pnames[n].value - 1)}" if c.pnames and c.pnames[n].value > 0 else "")
+                        for n, p in enumerate(c.params)
+                    ]
+                    params = f" ({', '.join(named)})" if c.params else ""
                     out.append(f"        {self.s(c.name.value)}{params}")
             else:
                 raise ValueError(f"Can't write type t@{i} of kind {kind}")
@@ -1245,14 +1284,21 @@ class _HlasmWriter:
             name = code.full_func_name(func)
         except Exception:
             name = "<none>"
+        if name == "<none>" and (local := func.local_name(code)):
+            name = f"<local {local}>"
         comment = f"  # {name}" if name != "<none>" else ""
         out.append("")
         out.append(f".f@{func.findex.value}{comment}")
         out.append(f"    .type t@{func.type.value}")
         out.append("    .regs" + "".join(f" t@{r.value}" for r in func.regs))
+        if func.lname is not None and func.lname.value > 0:
+            out.append(f"    .lname {self.s(func.lname.value - 1)}")
         if func.has_debug and func.assigns:
             out.append("    .assigns")
-            out.extend(f"        {self.s(name.value)} {pos.value}" for name, pos in func.assigns)
+            out.extend(
+                f"        {self.s(assign[0].value)} " + " ".join(str(v.value) for v in assign[1:])
+                for assign in func.assigns
+            )
         out.append("    .ops")
 
         nops = len(func.ops)

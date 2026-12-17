@@ -271,3 +271,109 @@ def test_asm_register_operand_is_biased_by_one():
 """
     code = AsmFile(source).assemble()
     assert _fn(Bytecode.from_bytes(code.serialise()), 1).ops[0].op == "Asm"
+
+
+_V7_SOURCE = """\
+.version {version}
+
+.strings
+    "Mode"
+    "On"
+    "level"
+
+.types
+    I32                        # t@1
+    .enum "Mode"               # t@2
+        "Off"
+        "On" (t@1 "level", t@1)
+
+.f@0
+    .lname "main"
+    .returns t@0
+    .regs t@0
+    .ops
+        Ret reg0
+
+.entrypoint f@0
+"""
+
+
+def test_v7_header_enum_param_names_and_function_names_roundtrip():
+    image = AsmFile(_V7_SOURCE.format(version=7)).assemble().serialise()
+    assert image[:4] == b"HLB\x07"
+    assert int.from_bytes(image[4:8], "little") == len(image)
+
+    code = Bytecode.from_bytes(image)
+    assert code.build_id == bytes(16)
+    enum = code.types[2].definition
+    assert enum.constructs[1].param_name(code, 0) == "level"
+    assert enum.constructs[1].param_name(code, 1) is None
+    assert _fn(code, 0).lname.value - 1 == code.strings.value.index("main")
+    assert code.serialise() == image
+    assert _roundtrip(code) == image
+
+
+def test_v7_build_id_survives_serialisation():
+    code = AsmFile(_V7_SOURCE.format(version=7)).assemble()
+    code.build_id = bytes(range(16))
+    assert Bytecode.from_bytes(code.serialise()).build_id == bytes(range(16))
+
+
+def test_v6_assigns_carry_a_scope_end():
+    source = """\
+.version 6
+.debugfiles
+    "a.hx"
+.f@0
+    .returns t@0
+    .regs t@0
+    .assigns
+        "x" 0 1
+    .ops
+        Ret reg0 @0:1
+.entrypoint f@0
+"""
+    image = AsmFile(source).assemble().serialise()
+    func = _fn(Bytecode.from_bytes(image), 0)
+    assert [(a[0].value, a[1].value, a[2].value) for a in func.assigns] == [(0, 0, 1)]
+    assert Bytecode.from_bytes(image).serialise() == image
+
+
+def test_param_names_and_lname_are_rejected_before_v7():
+    with pytest.raises(AsmError, match="version 7"):
+        AsmFile(_V7_SOURCE.format(version=5)).assemble()
+
+
+def test_enum_param_names_prefer_recorded_names_and_avoid_clashes():
+    from crashlink import disasm
+
+    code = AsmFile(_V7_SOURCE.format(version=7)).assemble()
+    enum = code.types[2].definition
+    assert disasm.enum_param_names(code, enum, 1) == ["level", "arg1"]
+    assert disasm.enum_param_names(code, enum, 1, avoid={"level"}) == ["arg0", "arg1"]
+    older = AsmFile(_V7_SOURCE.format(version=7).replace(' "level"', "")).assemble()
+    assert disasm.enum_param_names(older, older.types[2].definition, 1) == ["arg0", "arg1"]
+
+
+def test_local_function_names_label_closures():
+    from crashlink import disasm
+    from crashlink.core import fIndex
+    from crashlink.decomp import IRConst
+    from crashlink.pseudo.render import _temporary_name_hint
+
+    source = _V7_SOURCE.format(version=7) + """
+.f@1
+    .lname "onClick"
+    .returns t@0
+    .regs t@0
+    .ops
+        Ret reg0
+"""
+    code = AsmFile(source).assemble()
+    closure = _fn(code, 1)
+    assert code.local_func_name(closure) == "onClick"
+    assert code.local_func_name(_fn(code, 0)) == "main"
+    assert "<local onClick>" in disasm.func_header(code, closure)
+    assert "# <local onClick>" in to_hlasm(code)
+    ref = IRConst(code, IRConst.ConstType.FUN, idx=fIndex(1))
+    assert _temporary_name_hint(ref, code) == "onClick"

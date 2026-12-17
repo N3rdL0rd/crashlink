@@ -208,4 +208,15 @@ def _pattern_captures(
     params = _enum_case_params(case_block, switch_value)
     if params is None:
         return None
-    return [(f"arg{i}", name) if name in unbound else (name, None) for i, name in enumerate(params)]
+    fallbacks = [f"arg{i}" for i in range(len(params))]
+    first = case_block.statements[0]
+    enum_def = switch_value.get_type().definition
+    if isinstance(first, IRAssign) and isinstance(first.expr, IREnumField) and isinstance(enum_def, Enum):
+        cid = first.expr.constructor_index
+        if (
+            cid is not None
+            and 0 <= cid < len(enum_def.constructs)
+            and len(params) <= len(enum_def.constructs[cid].params)
+        ):
+            fallbacks = disasm.enum_param_names(first.expr.code, enum_def, cid, set(params) | unbound)[: len(params)]
+    return [(fallbacks[i], name) if name in unbound else (name, None) for i, name in enumerate(params)]
