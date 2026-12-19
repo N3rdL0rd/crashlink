@@ -560,3 +560,35 @@ def test_an_optional_argument_that_is_not_a_constant_is_not_the_omitted_one(tmp_
     omitted = build_full(tmp_path, "omit", _optional_arg_program("g()"))
     dynamic = build_full(tmp_path, "dyn", _optional_arg_program("g(p > 0)"))
     assert sig(omitted) != sig(dynamic)
+
+
+def _optional_arg_phi_program(arms: str, call: str) -> str:
+    # Both arms write `q` and have an observable side effect, so the join is a real phi that
+    # the compiler cannot fold away. `arms` holds the two assignments, `call` the g() spelling.
+    return f"""
+class Main {{
+    @:keep static var sink:Int = 0;
+    @:keep static function g(x:Bool = false, y:Int = 7):Bool {{ return x && y == 7; }}
+    static function main() {{ Sys.println(f(1)); }}
+    @:keep static function f(p:Int):Bool {{
+        var q:Int;
+        if (p > 0) {{ {arms.split("|")[0]}; sink = 1; }} else {{ {arms.split("|")[1]}; sink = 2; }}
+        var t:Bool = {call};
+        return t && q == 7;
+    }}
+}}
+"""
+
+
+def test_an_optional_argument_resolved_through_a_phi_is_the_omitted_one(tmp_path: Path) -> None:
+    # `q` is 7 on every path, so the cell holds the default however the phi resolves.
+    spelled = build_full(tmp_path, "spell", _optional_arg_phi_program("q = 7|q = 7", "g(false, q)"))
+    omitted = build_full(tmp_path, "omit", _optional_arg_phi_program("q = 7|q = 7", "g()"))
+    assert sig(spelled) == sig(omitted)
+
+
+def test_an_optional_argument_whose_phi_disagrees_is_not_the_omitted_one(tmp_path: Path) -> None:
+    # One arm writes 3: the phi is not provably the default, so nothing may be normalised.
+    spelled = build_full(tmp_path, "spell", _optional_arg_phi_program("q = 7|q = 3", "g(false, q)"))
+    omitted = build_full(tmp_path, "omit", _optional_arg_phi_program("q = 7|q = 3", "g()"))
+    assert sig(spelled) != sig(omitted)

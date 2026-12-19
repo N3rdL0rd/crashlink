@@ -307,6 +307,10 @@ class Builder:
         }
         self._opt_defaults: Dict[int, Dict[int, Optional[Tuple[str, Tuple[object, ...]]]]] = {}
         """findex -> param index -> the default value a by-ref optional parameter stands for."""
+        self.cellwrite_nodes: Dict[Tuple[int, int], Node] = {}
+        """(block, cell register) -> the cellwrite node most recently emitted for it."""
+        self.deferred_calls: List[Tuple[Node, int, int, List[int], Dict[int, object], int, Node, Node]] = []
+        """(call node, block, op index, positions, expected keys, cell register, pending node, ref node)."""
         self._normalise_optional_refs()
         self._find_cells()
         self._find_ref_reach()
@@ -547,7 +551,8 @@ class Builder:
     def flush_cell(self, r: int, b: int) -> None:
         pending = self.cell_pending.pop(r, None)
         if pending is not None:
-            self.effect(b, "cellwrite", (self.cells[r],), pending)
+            node = self.effect(b, "cellwrite", (self.cells[r],), pending)
+            self.cellwrite_nodes[(b, r)] = node
 
     # -- optional by-ref parameters -------------------------------------------------------------
     #
@@ -703,13 +708,87 @@ class Builder:
         self._opt_defaults[findex] = result
         return result
 
-    def _pending_const(self, node: Node) -> Optional[Tuple[str, Tuple[object, ...]]]:
+    def _pending_const(self, node: Node, _seen: Optional[Set[int]] = None) -> Optional[Tuple[str, Tuple[object, ...]]]:
         node = self.g.find(node)
+        if node.kind == "phi":
+            # A phi whose operands all resolve to one constant is that constant; a phi that
+            # mentions itself (a loop) or whose operands disagree is not provable. When the SSA
+            # operands cannot be resolved yet (an unsealed block), fall back to a raw
+            # constant-propagation over the lifted ops.
+            seen = _seen if _seen is not None else set()
+            if node.id in seen:
+                return None
+            seen.add(node.id)
+            keys = [self._pending_const(a, set(seen)) for a in node.args] if node.args else []
+            if keys and not any(k is None for k in keys):
+                distinct = {k for k in keys if k is not None}
+                if len(distinct) == 1:
+                    return keys[0]
+            return self._phi_reg_const(node, seen)
         if node.args or node.kind not in ("int", "float", "str", "null"):
             return None
         if node.kind == "int" and not (len(node.attrs) == 2 and isinstance(node.attrs[1], int)):
             return None
         return node.kind, node.attrs
+
+    def _phi_reg_const(self, phi: Node, seen: Set[int]) -> Optional[Tuple[str, Tuple[object, ...]]]:
+        """Constant value of a phi's register on entry to its block, by raw-op constant
+        propagation. The phi merges the values at the end of its predecessors, so only the
+        predecessor join applies: a write to the register inside the phi's own block comes
+        after the phi and says nothing about it."""
+        return (
+            self._reg_const_at(phi.var, phi.block, seen, at_entry=True)
+            if isinstance(phi.var, int)
+            else None
+        )
+
+    def _reg_const_at(
+        self,
+        var,
+        block: int,
+        seen: Set[Tuple[str, int, int]],
+        upto: Optional[int] = None,
+        at_entry: bool = False,
+    ) -> Optional[Tuple[str, Tuple[object, ...]]]:
+        """Constant value of `var` at the end of `block` (or just before op `upto`), by raw-op
+        constant propagation: the last write (a constant or a `Mov` chain), or a join of
+        predecessor values that all agree. `at_entry` asks for the value on entry to `block`,
+        which is the join of the predecessors and ignores the block's own writes. Anything
+        else is not a provable constant."""
+        if not isinstance(var, int) or block < 0 or block >= len(self.preds):
+            return None
+        key = ("reg", block, var, upto, at_entry)
+        if key in seen:
+            return None
+        seen = set(seen)
+        seen.add(key)
+        ops = self.lifted.blocks[block].ops
+        if at_entry:
+            indices: range = range(-1)
+        elif upto is None:
+            indices = range(len(ops) - 1, -1, -1)
+        else:
+            indices = range(min(upto, len(ops)) - 1, -1, -1)
+        for j in indices:
+            op = ops[j]
+            _uses, defs = uses_defs(op)
+            if var not in defs:
+                continue
+            if op.op in _DEFAULT_CONST_OPS and "dst" in op.df and op.df["dst"].value == var:
+                return self._const_key_of(op, self.func.regs)
+            if op.op == "Mov" and "dst" in op.df and op.df["dst"].value == var:
+                return self._reg_const_at(op.df["src"].value, block, seen, j)
+            return None
+        preds = self.preds[block]
+        if not preds or any(p < 0 for p in preds):
+            return None
+        keys = [self._reg_const_at(var, p, seen) for p in preds]
+        if not keys or any(k is None for k in keys):
+            return None
+        distinct = {k for k in keys if k is not None}
+        if len(distinct) != 1:
+            return None
+        return keys[0]
 
     def _reaches(self, node: Node, target: Node, depth: int = 12) -> bool:
         """Whether `target` occurs in `node`'s argument tree (phis included, bounded)."""
@@ -761,16 +840,21 @@ class Builder:
 
     def _normalise_optional_args(
         self, b: int, op_index: int, findex: int, args: List[Node], arg_regs: List[int]
-    ) -> List[Node]:
+    ) -> Tuple[List[Node], List[Tuple[List[int], Dict[int, object], int, Node, Node]]]:
         """Replace `ref` arguments that pass exactly a callee's defaulted optional parameter by the
-        `null` an omitted argument produces, and drop cell writes nothing can observe."""
+        `null` an omitted argument produces, and drop cell writes nothing can observe.
+
+        Returns the (possibly rewritten) arguments and a list of deferred candidates: cells whose
+        pending write could not be proven constant yet (an unsealed phi). Those are revisited by
+        `finish_optional_args` once every block has been built and all phis resolved."""
+        deferred: List[Tuple[List[int], Dict[int, object], int, Node, Node]] = []
         if not arg_regs or len(arg_regs) != len(args):
-            return args
+            return args, deferred
         defaults = self._optional_defaults(findex)
         if not defaults:
-            return args
-        # cell index -> (register, ref node, pending node, positions)
-        cells: Dict[int, Tuple[int, Node, Node, List[int]]] = {}
+            return args, deferred
+        # cell index -> [register, ref node, pending node, positions, {position: expected key}]
+        cells: Dict[int, List] = {}
         for k, (arg, reg) in enumerate(zip(args, arg_regs)):
             if k not in defaults:
                 continue
@@ -785,19 +869,20 @@ class Builder:
             if pending is None:
                 continue
             expected = defaults.get(k)
-            actual = self._pending_const(pending)
-            if expected is None or actual != expected:
+            if expected is None:
                 continue
+            actual = self._pending_const(pending)
             entry = cells.get(cell)
             if entry is None:
-                cells[cell] = (cell_reg, found, self.g.find(pending), [k])
+                cells[cell] = [cell_reg, found, pending, [k], {k: expected}]
             else:
                 entry[3].append(k)
+                entry[4][k] = expected
         if not cells:
-            return args
+            return args, deferred
         out = list(args)
         null_node = self.g.pure("null", ())
-        for cell, (cell_reg, ref_node, pending_node, positions) in cells.items():
+        for cell, (cell_reg, ref_node, pending_node, positions, expected_keys) in cells.items():
             # Every argument position that references this cell must qualify, or the reference
             # still flows into the call and the write must stay.
             all_positions = [
@@ -805,11 +890,71 @@ class Builder:
             ]
             if sorted(all_positions) != sorted(positions):
                 continue
+            if any(self._pending_const(pending_node) != expected_keys[k] for k in positions):
+                # Not provably the default yet: revisit after the whole function is built.
+                deferred.append((positions, expected_keys, cell_reg, pending_node, ref_node))
+                continue
             for k in positions:
                 out[k] = null_node
             if self._cell_dead_after(b, op_index, ref_node, cell_reg):
                 self.cell_pending.pop(cell_reg, None)
-        return out
+        return out, deferred
+
+    def _defer_optional_args(self, call_node: Node, b: int, op_index: int, deferred: list) -> None:
+        for positions, expected_keys, cell_reg, pending_node, ref_node in deferred:
+            self.deferred_calls.append((call_node, b, op_index, positions, expected_keys, cell_reg, pending_node, ref_node))
+
+    def finish_optional_args(self) -> None:
+        """Second chance for optional-argument normalisation whose cell value was an unsealed phi
+        at the call site: with every block built, phis are resolved, so the pending write's value
+        can be compared to the callee's default for real. Rewrites the call argument to `null`
+        and splices the cell write out of the memory chain when nothing observes the cell."""
+        if not self.deferred_calls:
+            return
+        null_node = self.g.pure("null", ())
+        for call_node, b, _op_index, positions, expected_keys, cell_reg, pending_node, ref_node in self.deferred_calls:
+            actual = self._pending_const(pending_node)
+            if actual is None or any(actual != expected_keys[k] for k in positions):
+                continue
+            cell = cast(int, self.g.find(ref_node).attrs[0])
+            write = self.cellwrite_nodes.get((b, cell_reg))
+            if write is None:
+                continue
+            write = self.g.find(write)
+            if write.kind != "cellwrite" or self.g.find(write.args[1]) is not self.g.find(pending_node):
+                continue
+            # The cell must have no other observer: no cellread of it anywhere, and the
+            # reference node may feed only this call's argument positions.
+            if any(
+                n.kind == "cellread" and n.attrs and n.attrs[0] == cell
+                for n in self.g.nodes
+            ):
+                continue
+            ref_found = self.g.find(ref_node)
+            users = [n for n in self.g.nodes if any(self.g.find(a) is ref_found for a in n.args)]
+            if len(users) != 1 or users[0] is not call_node:
+                continue
+            # Rewrite the argument positions (args[0] is the memory chain).
+            for k in positions:
+                call_node.args[1 + k] = null_node
+            # Splice the cell write out of the memory chain: everywhere the write node is
+            # referenced, the memory before the write takes its place.
+            mem_in = write.args[0]
+            for n in self.g.nodes:
+                for i, a in enumerate(n.args):
+                    if self.g.find(a) is write:
+                        n.args[i] = mem_in
+            self.exit_mem = [
+                mem_in if m is not None and self.g.find(m) is write else m for m in self.exit_mem
+            ]
+            self.term_nodes = [
+                [mem_in if self.g.find(nd) is write else nd for nd in nodes]
+                for nodes in self.term_nodes
+            ]
+            for trap_id, mems in self.trap_mems.items():
+                self.trap_mems[trap_id] = [
+                    mem_in if self.g.find(m) is write else m for m in mems
+                ]
 
     def known_nonnull(self, node: Node) -> bool:
         node = self.g.find(node)
@@ -1338,7 +1483,9 @@ class Builder:
         elif name in ("Call0", "Call1", "Call2", "Call3", "Call4", "CallN"):
             args = self._call_args(df, b)
             callee = self.namer.function(df["fun"].value)
-            args = self._normalise_optional_args(b, op_index, df["fun"].value, args, self._call_arg_regs(df))
+            args, deferred = self._normalise_optional_args(
+                b, op_index, df["fun"].value, args, self._call_arg_regs(df)
+            )
             out = self.g.find(args[1]) if len(args) == 2 else None
             if callee in OUT_ONLY and out is not None and out.kind == "ref":
                 # The number-to-text natives only write through the reference (the length of the text
@@ -1387,9 +1534,13 @@ class Builder:
                         )
                     )
                 else:
-                    set_dst(self.effect(b, "call", (callee,), *args, ty=dst_desc()))
+                    node = self.effect(b, "call", (callee,), *args, ty=dst_desc())
+                    self._defer_optional_args(node, b, op_index, deferred)
+                    set_dst(node)
             else:
-                set_dst(self.effect(b, "call", (callee,), *args, ty=dst_desc()))
+                node = self.effect(b, "call", (callee,), *args, ty=dst_desc())
+                self._defer_optional_args(node, b, op_index, deferred)
+                set_dst(node)
         elif name in ("CallMethod", "CallThis"):
             args = self._call_args(df, b)
             if name == "CallThis":
@@ -1657,6 +1808,7 @@ def build(
         for b in processing_order(lifted, order):
             builder.process(b)
         g.simplify_phis()
+        builder.finish_optional_args()
         built = Built(g, lifted)
         built.exit_mem = [m for m in builder.exit_mem if m is not None]
         built.term_nodes = builder.term_nodes
