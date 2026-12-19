@@ -361,28 +361,26 @@ class Builder:
                 if op.op == "Ref":
                     here[i].add(self.cells[op.df["src"].value])
         reach = [set(s) for s in here]
-        # Worklist fixpoint: `reach[s]` only grows, and a block's set only changes when a
-        # predecessor's does, so re-examining predecessors of changed blocks reaches the same
-        # least fixed point as rescanning every block until quiet, without the quadratic
-        # rescan on long acyclic chains.
-        preds_of: List[List[int]] = [[] for _ in range(self.nblocks)]
-        for i, block in enumerate(self.lifted.blocks):
-            for s in set(block.term.succs):
-                preds_of[s].append(i)
+        # Worklist fixpoint: `reach[i]` flows forward along edges i -> s (a block's set is
+        # the cells taken in it or in any block that reaches it), sets only grow, and a
+        # block's outgoing propagation is stale only when its own set grew — so a changed
+        # successor is re-enqueued to push its new cells onward. Reaches the same least
+        # fixed point as rescanning every block until quiet, without the quadratic rescan
+        # on long acyclic chains.
         worklist = [i for i in range(self.nblocks) if here[i]]
         in_work = [bool(here[i]) for i in range(self.nblocks)]
         while worklist:
             i = worklist.pop()
             in_work[i] = False
             ri = reach[i]
+            if not ri:
+                continue
             for s in self.lifted.blocks[i].term.succs:
                 before = len(reach[s])
                 reach[s] |= ri
-                if len(reach[s]) != before:
-                    for p in preds_of[s]:
-                        if not in_work[p]:
-                            in_work[p] = True
-                            worklist.append(p)
+                if len(reach[s]) != before and not in_work[s]:
+                    in_work[s] = True
+                    worklist.append(s)
         self.ref_reach = reach
         self.cell_reg = {cell: reg for reg, cell in self.cells.items()}
 
