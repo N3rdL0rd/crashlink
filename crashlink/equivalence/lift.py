@@ -73,26 +73,49 @@ class Lifted:
     """By the id of the block that ends in the `Trap`."""
 
 
+# Compiled per-opcode-name plans for `uses_defs`: (field_name, kind, role) where role is
+# "use", "def", or "use_def". The opcode schema is static, so the field walk is done once.
+_USES_DEFS_PLANS: Dict[str, List[Tuple[str, str, str]]] = {}
+
+
+def _uses_defs_plan(name: str) -> List[Tuple[str, str, str]]:
+    plan = _USES_DEFS_PLANS.get(name)
+    if plan is None:
+        plan = []
+        for field_name, kind in OPCODE_SCHEMA[name].items():
+            if kind == "Reg":
+                if field_name == "dst":
+                    if name in ("Incr", "Decr"):
+                        plan.append((field_name, kind, "use_def"))
+                    elif name == "Setref":
+                        plan.append((field_name, kind, "use"))  # `dst` is the reference written through
+                    else:
+                        plan.append((field_name, kind, "def"))
+                else:
+                    plan.append((field_name, kind, "use"))
+            elif kind == "Regs":
+                plan.append((field_name, kind, "use"))
+        _USES_DEFS_PLANS[name] = plan
+    return plan
+
+
 def uses_defs(op: Opcode) -> Tuple[List[int], List[int]]:
     """Registers an opcode reads and writes."""
     name = op.op
     assert name is not None
     uses: List[int] = []
     defs: List[int] = []
-    for field_name, kind in OPCODE_SCHEMA[name].items():
+    for field_name, kind, role in _uses_defs_plan(name):
         value = op.df[field_name]
         if kind == "Reg":
-            if field_name == "dst":
-                if name in ("Incr", "Decr"):
-                    uses.append(value.value)
-                    defs.append(value.value)
-                elif name == "Setref":
-                    uses.append(value.value)  # `dst` is the reference written through
-                else:
-                    defs.append(value.value)
+            if role == "use":
+                uses.append(value.value)
+            elif role == "def":
+                defs.append(value.value)
             else:
                 uses.append(value.value)
-        elif kind == "Regs":
+                defs.append(value.value)
+        else:  # "Regs"
             uses.extend(r.value for r in value.value)
     return uses, defs
 
@@ -425,6 +448,18 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                 stack.append(s)
         return order, preds
 
+    # Opcode objects are immutable for the whole lift (only block op lists change), so their
+    # serialised bytes can be cached by identity for the twin-detection keys below.
+    _op_bytes: Dict[int, bytes] = {}
+
+    def op_bytes(op: Opcode) -> bytes:
+        key = id(op)
+        data = _op_bytes.get(key)
+        if data is None:
+            data = bytes(op.serialise())
+            _op_bytes[key] = data
+        return data
+
     def merge_blocks() -> None:
         """Merge straight-line chains, then blocks that are copies of each other."""
         changed = True
@@ -456,7 +491,7 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                 block = raw[start]
                 term = block.term
                 key = (
-                    tuple(bytes(op.serialise()) for op in block.ops),
+                    tuple(op_bytes(op) for op in block.ops),
                     term.kind,
                     term.regs,
                     term.pred,
@@ -628,18 +663,30 @@ def liveness(lifted: Lifted) -> Tuple[List[Set[int]], List[Set[int]], List[Set[i
         use[i].update(r for r in block.term.regs if r not in defs[i])
     live_in: List[Set[int]] = [set() for _ in range(n)]
     live_out: List[Set[int]] = [set() for _ in range(n)]
-    changed = True
-    while changed:
-        changed = False
-        for i in reversed(range(n)):
-            out: Set[int] = set()
-            for s in blocks[i].term.succs:
-                out |= live_in[s]
-            new = use[i] | (out - defs[i])
-            live_out[i] = out
-            if new != live_in[i]:
-                live_in[i] = new
-                changed = True
+    # Backward may-analysis worklist: live_in[i] only grows, and a block's inputs only
+    # change when a successor's do, so re-examining predecessors of changed blocks reaches
+    # the same least fixed point as rescanning every block until quiet, without the
+    # quadratic rescan on long chains.
+    preds_of: List[List[int]] = [[] for _ in range(n)]
+    for i, block in enumerate(blocks):
+        for s in set(block.term.succs):
+            preds_of[s].append(i)
+    worklist = list(range(n))
+    in_work = [True] * n
+    while worklist:
+        i = worklist.pop()
+        in_work[i] = False
+        out: Set[int] = set()
+        for s in blocks[i].term.succs:
+            out |= live_in[s]
+        new = use[i] | (out - defs[i])
+        live_out[i] = out
+        if new != live_in[i]:
+            live_in[i] = new
+            for p in preds_of[i]:
+                if not in_work[p]:
+                    in_work[p] = True
+                    worklist.append(p)
     return live_in, live_out, defs
 
 

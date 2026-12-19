@@ -61,16 +61,25 @@ class Namer:
         self._children: Optional[Dict[int, List[Obj]]] = None
         self.unstable = False
         """Set when a name had to fall back to a raw index."""
-        self._type_names: Set[str] = set()
-        for typ in code.types:
-            defn = typ.definition
-            if isinstance(defn, (Obj, Enum, Abstract)):
-                try:
-                    raw = defn.name.resolve(code)
-                except Exception:
-                    continue
-                self._type_names.add(raw)
-                self._type_names.add(_destatic(raw))
+        # The set of type names is a property of the image, not of the function being
+        # named, and a `signature()` call builds a fresh Namer per function: cache it on
+        # the image (as `_signers` does) so scoring an image does not re-resolve every
+        # type name once per function.
+        cached = code.__dict__.get("_type_names")
+        if cached is None:
+            names: Set[str] = set()
+            for typ in code.types:
+                defn = typ.definition
+                if isinstance(defn, (Obj, Enum, Abstract)):
+                    try:
+                        raw = defn.name.resolve(code)
+                    except Exception:
+                        continue
+                    names.add(raw)
+                    names.add(_destatic(raw))
+            code.__dict__["_type_names"] = names
+            cached = names
+        self._type_names: Set[str] = cached
 
     def canonical_type(self, name: str) -> str:
         """A type name with a private module segment dropped, when that is provably
@@ -165,12 +174,20 @@ class Namer:
                 if isinstance(t.definition, Obj) and t.definition.super.value >= 0:
                     self._children.setdefault(t.definition.super.value, []).append(t.definition)
             self._index_of = index_of
-        out: List[Obj] = []
-        stack = list(self._children.get(self._index_of.get(id(defn), -1), []))
-        while stack:
-            sub = stack.pop()
-            out.append(sub)
-            stack.extend(self._children.get(self._index_of.get(id(sub), -1), []))
+        # The subclass sets are a property of the image: `devirtualise` asks for the same
+        # receiver types over and over (once per call site, in every function signed), so
+        # memoise each walk on the image itself.
+        memo = code.__dict__.setdefault("_subclass_memo", {})
+        key = id(defn)
+        out = memo.get(key)
+        if out is None:
+            out = []
+            stack = list(self._children.get(self._index_of.get(key, -1), []))
+            while stack:
+                sub = stack.pop()
+                out.append(sub)
+                stack.extend(self._children.get(self._index_of.get(id(sub), -1), []))
+            memo[key] = out
         return out
 
     def devirtualise(self, obj_type: Type, field: int) -> Optional[Tuple[str, ...]]:

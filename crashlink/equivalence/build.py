@@ -118,26 +118,52 @@ class Graph:
         """Replace phis whose operands all come down to one other value."""
         phis = [n for n in self.nodes if n.kind == "phi"]
         while True:
-            external: Dict[int, Optional[set]] = {}
-            # `external[p]` = the non-phi values reachable through chains of phi operands
-            sets: Dict[int, set] = {p.id: set() for p in phis}
-            changed = True
-            while changed:
-                changed = False
-                for p in phis:
-                    if p.id in self._alias:
+            # Resolve every phi's operands once per outer pass: `_alias` is constant while
+            # the source sets below are computed, so `find` cannot change its answer inside
+            # the fixpoint. `direct[p]` are the non-phi operand ids, `via[p]` the phi operand
+            # ids whose source sets p absorbs.
+            direct: Dict[int, Set[int]] = {}
+            via: Dict[int, List[int]] = {}
+            users: Dict[int, List[int]] = {}
+            for p in phis:
+                if p.id in self._alias:
+                    continue
+                d: Set[int] = set()
+                v: List[int] = []
+                for operand in p.args:
+                    operand = self.find(operand)
+                    if operand.kind == "phi":
+                        v.append(operand.id)
+                    else:
+                        d.add(operand.id)
+                direct[p.id] = d
+                via[p.id] = v
+                for src in v:
+                    users.setdefault(src, []).append(p.id)
+            # `sets[p]` = the non-phi values reachable through chains of phi operands. Sets
+            # only grow; a phi's set can only change when one of its phi operands' sets did,
+            # so a worklist over `users` reaches the same fixpoint as rescanning every phi
+            # until quiet.
+            sets: Dict[int, set] = {pid: set(d) for pid, d in direct.items()}
+            # Every phi with phi-users must push its (initially direct) set once: a phi
+            # whose own operands are all non-phi still has a set others absorb.
+            worklist = [pid for pid in sets if users.get(pid)]
+            in_work = {pid: bool(users.get(pid)) for pid in sets}
+            while worklist:
+                src = worklist.pop()
+                in_work[src] = False
+                add = sets[src]
+                if not add:
+                    continue
+                for pid in users.get(src, ()):
+                    if pid in self._alias or pid not in sets:
                         continue
-                    acc = sets[p.id]
+                    acc = sets[pid]
                     before = len(acc)
-                    for operand in p.args:
-                        operand = self.find(operand)
-                        if operand.kind == "phi":
-                            acc |= sets[operand.id]
-                        else:
-                            acc.add(operand.id)
-                    if len(acc) != before:
-                        changed = True
-            del external
+                    acc |= add
+                    if len(acc) != before and not in_work[pid]:
+                        in_work[pid] = True
+                        worklist.append(pid)
             done = True
             for p in phis:
                 if p.id in self._alias:
@@ -343,6 +369,15 @@ class Builder:
         }
         self._opt_defaults: Dict[int, Dict[int, Optional[Tuple[str, Tuple[object, ...]]]]] = {}
         """findex -> param index -> the default value a by-ref optional parameter stands for."""
+        self._const_cache: Dict[Tuple[object, ...], Optional[Tuple[str, Tuple[object, ...]]]] = {}
+        """Memoised `_reg_const_at` results, keyed by (var, block, upto, at_entry).
+
+        The propagation is a pure function of the lifted ops, so entries stay valid for the
+        whole build; `None` results are cached too."""
+        self._last_write_idx: List[Dict[int, List[Tuple[int, int]]]] = self._build_const_index()
+        """Per (block, reg): ops that define `reg` with a constant or `Mov`, as
+        (op index, src reg for Mov, -1 for a plain constant). Other defs of a register are
+        not indexed; `_reg_const_at_inner` checks for them on the fly."""
         self.cellwrite_nodes: Dict[Tuple[int, int], Node] = {}
         """(block, cell register) -> the cellwrite node most recently emitted for it."""
         self.deferred_calls: List[Tuple[Node, int, int, List[int], Dict[int, object], int, Node, Node]] = []
@@ -353,6 +388,22 @@ class Builder:
         self._find_handlers()
 
     # -- setup -------------------------------------------------------------------------------
+
+    def _build_const_index(self) -> List[Dict[int, List[Tuple[int, int]]]]:
+        """Index, per block and register, the ops that can produce a constant or move value
+        for it, so `_reg_const_at` does not rescan every op of a block for every query.
+        Entries are `(op index, src)` where `src` is the `Mov` source register, or `-1` for a
+        plain constant opcode."""
+        out: List[Dict[int, List[Tuple[int, int]]]] = []
+        for block in self.lifted.blocks:
+            m: Dict[int, List[Tuple[int, int]]] = {}
+            for j, op in enumerate(block.ops):
+                if op.op in _DEFAULT_CONST_OPS and "dst" in op.df:
+                    m.setdefault(op.df["dst"].value, []).append((j, -1))
+                elif op.op == "Mov" and "dst" in op.df and "src" in op.df:
+                    m.setdefault(op.df["dst"].value, []).append((j, op.df["src"].value))
+            out.append(m)
+        return out
 
     def _find_cells(self) -> None:
         """Registers whose address is taken live in memory, not in SSA values."""
@@ -372,14 +423,26 @@ class Builder:
                 if op.op == "Ref":
                     here[i].add(self.cells[op.df["src"].value])
         reach = [set(s) for s in here]
-        changed = True
-        while changed:
-            changed = False
-            for i, block in enumerate(self.lifted.blocks):
-                for s in block.term.succs:
-                    if not reach[i] <= reach[s]:
-                        reach[s] |= reach[i]
-                        changed = True
+        # Worklist fixpoint: `reach[i]` flows forward along edges i -> s (a block's set is
+        # the cells taken in it or in any block that reaches it), sets only grow, and a
+        # block's outgoing propagation is stale only when its own set grew — so a changed
+        # successor is re-enqueued to push its new cells onward. Reaches the same least
+        # fixed point as rescanning every block until quiet, without the quadratic rescan
+        # on long acyclic chains.
+        worklist = [i for i in range(self.nblocks) if here[i]]
+        in_work = [bool(here[i]) for i in range(self.nblocks)]
+        while worklist:
+            i = worklist.pop()
+            in_work[i] = False
+            ri = reach[i]
+            if not ri:
+                continue
+            for s in self.lifted.blocks[i].term.succs:
+                before = len(reach[s])
+                reach[s] |= ri
+                if len(reach[s]) != before and not in_work[s]:
+                    in_work[s] = True
+                    worklist.append(s)
         self.ref_reach = reach
         self.cell_reg = {cell: reg for reg, cell in self.cells.items()}
 
@@ -790,31 +853,89 @@ class Builder:
         constant propagation: the last write (a constant or a `Mov` chain), or a join of
         predecessor values that all agree. `at_entry` asks for the value on entry to `block`,
         which is the join of the predecessors and ignores the block's own writes. Anything
-        else is not a provable constant."""
+        else is not a provable constant.
+
+        Results are memoised in `_const_cache` (the propagation is a pure function of the
+        lifted ops), and the per-block op scan uses `_last_write_idx`, so repeated queries
+        over the same function are cheap. `seen` is shared down the recursion: it only
+        guards against re-entering the same (var, block, upto) key, which a cache hit
+        already covers."""
         if not isinstance(var, int) or block < 0 or block >= len(self.preds):
             return None
-        key = ("reg", block, var, upto, at_entry)
-        if key in seen:
+        ck = (var, block, upto, at_entry)
+        hit = self._const_cache.get(ck)
+        if hit is not None or ck in self._const_cache:
+            return hit
+        skey = ("reg", block, var, upto, at_entry)
+        if skey in seen:
             return None
         seen = set(seen)
-        seen.add(key)
+        seen.add(skey)
+        result = self._reg_const_at_inner(var, block, seen, upto, at_entry)
+        self._const_cache[ck] = result
+        return result
+
+    def _reg_const_at_inner(
+        self,
+        var: int,
+        block: int,
+        seen: Set[Tuple[str, int, int]],
+        upto: Optional[int],
+        at_entry: bool,
+    ) -> Optional[Tuple[str, Tuple[object, ...]]]:
+        """Uncached body of `_reg_const_at`; see it for semantics."""
         ops = self.lifted.blocks[block].ops
         if at_entry:
-            indices: range = range(-1)
-        elif upto is None:
-            indices = range(len(ops) - 1, -1, -1)
-        else:
-            indices = range(min(upto, len(ops)) - 1, -1, -1)
-        for j in indices:
-            op = ops[j]
-            _uses, defs = uses_defs(op)
-            if var not in defs:
+            # Value on entry to `block`: the join of the predecessors, ignoring
+            # this block's own writes.
+            return self._reg_const_at_preds(var, block, seen)
+        # Scan candidate writes newest-first via the index: only constant-producing
+        # ops and Movs can satisfy the query; any other def of `var` ends the scan
+        # as `None`, exactly like the old full scan.
+        writes = self._last_write_idx[block].get(var)
+        if writes is None:
+            # No constant/Mov def exists; but another op may still define `var`
+            # (a call result, etc.), which the old scan would hit and return None
+            # for — falling through to the predecessor join instead would change
+            # the result. Check for any other def.
+            if any(var in uses_defs(op)[1] for op in ops):
+                return None
+            return self._reg_const_at_preds(var, block, seen)
+        for j, src in reversed(writes):
+            if upto is not None and j >= upto:
                 continue
-            if op.op in _DEFAULT_CONST_OPS and "dst" in op.df and op.df["dst"].value == var:
-                return self._const_key_of(op, self.func.regs)
-            if op.op == "Mov" and "dst" in op.df and op.df["dst"].value == var:
-                return self._reg_const_at(op.df["src"].value, block, seen, j)
+            if src < 0:
+                return self._const_key_of(ops[j], self.func.regs)
+            return self._reg_const_at(src, block, seen, j)
+        # No indexed write is visible before `upto` (or none exists at all): every
+        # indexed def of `var` sits at or after `upto`. A non-indexed def of `var`
+        # before `upto` — e.g. a call result — makes the value non-constant, exactly
+        # like the old full scan's `return None`.
+        if upto is not None and any(
+            j < upto
+            and var in uses_defs(ops[j])[1]
+            and not (
+                ops[j].op in _DEFAULT_CONST_OPS
+                and "dst" in ops[j].df
+                and ops[j].df["dst"].value == var
+            )
+            and not (
+                ops[j].op == "Mov"
+                and "dst" in ops[j].df
+                and ops[j].df["dst"].value == var
+            )
+            for j in range(len(ops))
+        ):
             return None
+        return self._reg_const_at_preds(var, block, seen)
+
+    def _reg_const_at_preds(
+        self,
+        var: int,
+        block: int,
+        seen: Set[Tuple[str, int, int]],
+    ) -> Optional[Tuple[str, Tuple[object, ...]]]:
+        """Predecessor join for `_reg_const_at_inner` when no local write applies."""
         preds = self.preds[block]
         if not preds or any(p < 0 for p in preds):
             return None
