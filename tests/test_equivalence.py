@@ -529,3 +529,34 @@ def test_a_dead_read_of_this_is_not_an_observable_null_check(tmp_path: Path) -> 
 
     assert method("a", "var dead = w; return p;") == method("b", "return p;")
     assert method("c", "var dead = o.v; return p;") != method("d", "return p;")
+
+
+def _optional_arg_program(call: str) -> str:
+    return f"""
+class Main {{
+    @:keep static function g(x:Bool = false, y:Int = 7):Bool {{ return x && y == 7; }}
+    static function main() {{ Sys.println(f(1)); }}
+    @:keep static function f(p:Int):Bool {{ return {call}; }}
+}}
+"""
+
+
+def test_an_optional_by_ref_argument_spelled_as_its_default_is_the_omitted_one(tmp_path: Path) -> None:
+    # A parameter with a default is passed as a Ref cell: omitting it passes Null, writing the
+    # literal default passes a fresh cell holding the constant. Both leave the same value.
+    omitted = build_full(tmp_path, "omit", _optional_arg_program("g()"))
+    spelled = build_full(tmp_path, "spell", _optional_arg_program("g(false, 7)"))
+    assert sig(omitted) == sig(spelled)
+
+
+def test_an_optional_argument_spelled_as_another_constant_is_not_the_omitted_one(tmp_path: Path) -> None:
+    omitted = build_full(tmp_path, "omit", _optional_arg_program("g()"))
+    spelled = build_full(tmp_path, "spell", _optional_arg_program("g(true)"))
+    assert sig(omitted) != sig(spelled)
+
+
+def test_an_optional_argument_that_is_not_a_constant_is_not_the_omitted_one(tmp_path: Path) -> None:
+    # The cell's content is computed, not the default constant: nothing proves it equals it.
+    omitted = build_full(tmp_path, "omit", _optional_arg_program("g()"))
+    dynamic = build_full(tmp_path, "dyn", _optional_arg_program("g(p > 0)"))
+    assert sig(omitted) != sig(dynamic)

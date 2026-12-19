@@ -6,8 +6,8 @@ import struct
 import sys
 from typing import Dict, List, Optional, Set, Tuple, Union, cast
 
-from ..core import Bytecode, Enum, Fun, Function, Type
-from .lift import Block, Lifted, Unsupported, liveness
+from ..core import Bytecode, Enum, Fun, Function, Opcode, Ref, Type
+from .lift import Block, Lifted, Unsupported, liveness, uses_defs
 from .names import FLOAT_KINDS, INT_KINDS, VOID_KIND, Namer, is_closure_ctx_name
 
 # ============================================================================
@@ -159,6 +159,29 @@ WIDTH = {3: 32, 4: 64}
 """Integer kinds whose arithmetic is folded, by bit width."""
 OUT_ONLY = {("native", "std.itos"), ("native", "std.ftos")}
 """Natives whose second argument is an out-parameter."""
+
+_DEFAULT_CONST_OPS = ("Bool", "Int", "Float", "Null", "String")
+"""The constant opcodes a defaulted by-ref parameter's prologue can materialise."""
+
+
+def _default_value_key(op, code: Bytecode, namer: Namer, regs: List[Type]) -> Optional[Tuple[str, Tuple[object, ...]]]:
+    """The value-graph node `(kind, attrs)` the constant op produces, or None for other ops."""
+    name = op.op
+    df = op.df
+    dst = df["dst"].value
+    desc = namer.type_index(regs[dst].value)
+    if name == "Bool":
+        return "int", (desc, int(df["value"].value))
+    if name == "Int":
+        value = df["ptr"].resolve(code).value
+        return "int", (desc, _normal_int(int(value), namer.kind_of(regs[dst].value)))
+    if name == "Float":
+        return "float", (desc, repr(float(df["ptr"].resolve(code).value)))
+    if name == "Null":
+        return "null", ()
+    if name == "String":
+        return "str", (df["ptr"].resolve(code),)
+    return None
 COMMUTES = {"Add", "Mul", "And", "Or", "Xor"}
 ARITH = {"Add", "Sub", "Mul", "SDiv", "UDiv", "SMod", "UMod", "Shl", "SShr", "UShr", "And", "Or", "Xor"}
 ARRAY_LENGTH_FIELDS = ("obj:hl.types.ArrayObj",)
@@ -282,6 +305,9 @@ class Builder:
             for trap_id, block in enumerate(lifted.blocks)
             if block.term.kind == "trap"
         }
+        self._opt_defaults: Dict[int, Dict[int, Optional[Tuple[str, Tuple[object, ...]]]]] = {}
+        """findex -> param index -> the default value a by-ref optional parameter stands for."""
+        self._normalise_optional_refs()
         self._find_cells()
         self._find_ref_reach()
         self._find_handlers()
@@ -522,6 +548,268 @@ class Builder:
         pending = self.cell_pending.pop(r, None)
         if pending is not None:
             self.effect(b, "cellwrite", (self.cells[r],), pending)
+
+    # -- optional by-ref parameters -------------------------------------------------------------
+    #
+    # A parameter declared with a default (`x:Bool = false`) is passed as a `Ref` cell: a caller
+    # that omits it passes `Null`, one that passes the literal default passes a fresh cell holding
+    # the constant. The callee's prologue is `JNotNull rP,+2; <const> rX; JAlways +1; Unref rX,rP`.
+    # When the incoming reference is read nowhere else, both spellings leave the same value in the
+    # callee's value register, so passing `Null` is equivalent to passing a reference to a cell
+    # holding exactly the default.
+    #
+    # Two normalisations apply that fact, both conservative:
+    #
+    # - `_normalise_optional_refs` rewrites, before cells are traced, a `Ref` whose destination is
+    #   used only as the argument of one direct call into a `Null`, when the cell's last write is
+    #   the callee's default. The reference register then holds null and the source register is no
+    #   longer address-taken, so both spellings build the same graph.
+    # - `_normalise_optional_args` does the same at build time for references whose cell write is
+    #   still pending, replacing the argument node by `null` and dropping the write when nothing
+    #   can observe the cell.
+
+    def _const_key_of(self, op, regs: List[Type]) -> Optional[Tuple[str, Tuple[object, ...]]]:
+        return _default_value_key(op, self.code, self.namer, regs)
+
+    def _normalise_optional_refs(self) -> None:
+        """Rewrite `Ref dst=rR, src=rC` to `Null dst=rR` when `rR` is used only as arguments of one
+        direct call whose every position it fills is a defaulted optional parameter equal to the
+        constant last written to `rC`. Runs before `_find_cells`, so a source register left with no
+        references stays an ordinary SSA register."""
+        lifted = self.lifted
+        # Every definition and use of every register, for the single-def/single-use checks.
+        defs_of: Dict[int, List[Tuple[int, int]]] = {}
+        uses_of: Dict[int, List[Tuple[int, int, int]]] = {}
+        for b, block in enumerate(lifted.blocks):
+            for j, op in enumerate(block.ops):
+                u, d = uses_defs(op)
+                for r in d:
+                    defs_of.setdefault(r, []).append((b, j))
+                for r in u:
+                    uses_of.setdefault(r, []).append((b, j, -1))
+            for r in block.term.regs:
+                uses_of.setdefault(r, []).append((b, -1, -1))
+        for b, block in enumerate(lifted.blocks):
+            for j, op in enumerate(block.ops):
+                if op.op != "Ref" or "dst" not in op.df or "src" not in op.df:
+                    continue
+                rR, rC = op.df["dst"].value, op.df["src"].value
+                if rR == rC or len(defs_of.get(rR, ())) != 1:
+                    continue
+                # The reference must be consumed by exactly one call in this block.
+                call_pos: List[Tuple[int, int]] = []  # (op index, arg position)
+                ok = True
+                for bu, ju, _ in uses_of.get(rR, ()):
+                    if bu != b or ju < 0:
+                        ok = False
+                        break
+                    cop = lifted.blocks[b].ops[ju]
+                    if cop.op not in ("Call0", "Call1", "Call2", "Call3", "Call4", "CallN"):
+                        ok = False
+                        break
+                    regs = self._call_arg_regs(cop.df)
+                    positions = [k for k, r in enumerate(regs) if r == rR]
+                    if not positions:
+                        ok = False
+                        break
+                    call_pos.extend((ju, k) for k in positions)
+                if not ok or len({ju for ju, _ in call_pos}) != 1:
+                    continue
+                ju, _ = call_pos[0]
+                call_op = lifted.blocks[b].ops[ju]
+                if ju <= j:
+                    continue
+                findex = call_op.df["fun"].value
+                defaults = self._optional_defaults(findex)
+                if not defaults:
+                    continue
+                positions = sorted(k for cj, k in call_pos if cj == ju)
+                if any(k not in defaults for k in positions):
+                    continue
+                # The cell's content is the last write to rC before the Ref, in this block.
+                const_op = None
+                for jj in range(j - 1, -1, -1):
+                    _u, d = uses_defs(lifted.blocks[b].ops[jj])
+                    if rC in d:
+                        const_op = lifted.blocks[b].ops[jj]
+                        break
+                if const_op is None or const_op.op not in _DEFAULT_CONST_OPS or "dst" not in const_op.df:
+                    continue
+                if const_op.df["dst"].value != rC:
+                    continue
+                key = self._const_key_of(const_op, self.func.regs)
+                if key is None or any(defaults[k] != key for k in positions):
+                    continue
+                # Every use of the reference register is an argument of this call; rewrite the
+                # reference into a null so the call spells the omitted argument.
+                new_op = Opcode()
+                new_op.op = "Null"
+                new_op.df = {"dst": op.df["dst"]}
+                block.ops[j] = new_op
+
+    def _optional_defaults(self, findex: int) -> Dict[int, Optional[Tuple[str, Tuple[object, ...]]]]:
+        """Per parameter index, the `(kind, attrs)` of the default constant, when the callee's
+        prologue for it is exactly the optional-argument shape and the ref register is used nowhere
+        else. Memoized per callee."""
+        cached = self._opt_defaults.get(findex)
+        if cached is not None:
+            return cached
+        result: Dict[int, Optional[Tuple[str, Tuple[object, ...]]]] = {}
+        target = self.code.get_findex_map().get(findex)
+        if isinstance(target, Function):
+            ops = target.ops
+            signature = target.type.resolve(self.code).definition
+            nparams = len(signature.args) if isinstance(signature, Fun) else 0
+            regs = target.regs
+            op_uses: List[Tuple[List[int], List[int]]] = [uses_defs(op) for op in ops]
+            for k in range(nparams):
+                if k >= len(regs):
+                    break
+                ty = regs[k].resolve(self.code).definition
+                if not isinstance(ty, Ref):
+                    continue
+                for i in range(len(ops) - 3):
+                    jn, const, ja, un = ops[i], ops[i + 1], ops[i + 2], ops[i + 3]
+                    if not (
+                        jn.op == "JNotNull"
+                        and jn.df["reg"].value == k
+                        and jn.df["offset"].value == 2
+                        and const.op in _DEFAULT_CONST_OPS
+                        and "dst" in const.df
+                        and ja.op == "JAlways"
+                        and ja.df["offset"].value == 1
+                        and un.op == "Unref"
+                        and un.df["src"].value == k
+                        and un.df["dst"].value == const.df["dst"].value
+                    ):
+                        continue
+                    # The incoming reference may be read only by the guard and the unref. A later
+                    # definition of the register kills the parameter (the compiler reuses it, e.g.
+                    # to pass a fresh reference on), after which its uses are of the new value.
+                    live = True
+                    sound = True
+                    for j, (uses, defs) in enumerate(op_uses):
+                        if live and k in uses and j not in (i, i + 3):
+                            sound = False
+                            break
+                        if k in defs:
+                            if j <= i + 3:
+                                sound = False  # the prologue registers must be distinct from the ref
+                                break
+                            live = False
+                    if sound:
+                        result[k] = _default_value_key(const, self.code, self.namer, regs)
+                    break
+        self._opt_defaults[findex] = result
+        return result
+
+    def _pending_const(self, node: Node) -> Optional[Tuple[str, Tuple[object, ...]]]:
+        node = self.g.find(node)
+        if node.args or node.kind not in ("int", "float", "str", "null"):
+            return None
+        if node.kind == "int" and not (len(node.attrs) == 2 and isinstance(node.attrs[1], int)):
+            return None
+        return node.kind, node.attrs
+
+    def _reaches(self, node: Node, target: Node, depth: int = 12) -> bool:
+        """Whether `target` occurs in `node`'s argument tree (phis included, bounded)."""
+        node = self.g.find(node)
+        if node is target:
+            return True
+        seen = {node.id}
+        stack = [(node, depth)]
+        while stack:
+            n, d = stack.pop()
+            if d <= 0:
+                continue
+            for a in n.args:
+                a = self.g.find(a)
+                if a is target:
+                    return True
+                if a.id not in seen:
+                    seen.add(a.id)
+                    stack.append((a, d - 1))
+        return False
+
+    def _cell_dead_after(self, b: int, op_index: int, ref_node: Node, cell_reg: int) -> bool:
+        """Whether nothing after `op_index` in block `b` can observe the cell behind `ref_node`:
+        no register that can still carry the reference is read, live out, or returned, the cell
+        register itself is not read again, and the block is not inside a trap region."""
+        if self.enclosing.get(b):
+            return False
+        block = self.lifted.blocks[b]
+        danger: Set[int] = set(self.live_out[b]) | set(block.term.regs)
+        for op in block.ops[op_index + 1 :]:
+            uses, _ = uses_defs(op)
+            danger.update(uses)
+        for r in danger:
+            if r == cell_reg:
+                return False
+            if r in self.cells:
+                pending = self.cell_pending.get(r)
+                if pending is not None and self._reaches(pending, ref_node):
+                    return False
+                continue
+            if self._reaches(self.read(r, b), ref_node):
+                return False
+        return True
+
+    def _call_arg_regs(self, df) -> List[int]:
+        if "args" in df:
+            return [r.value for r in df["args"].value]
+        return [df[f"arg{i}"].value for i in range(5) if f"arg{i}" in df]
+
+    def _normalise_optional_args(
+        self, b: int, op_index: int, findex: int, args: List[Node], arg_regs: List[int]
+    ) -> List[Node]:
+        """Replace `ref` arguments that pass exactly a callee's defaulted optional parameter by the
+        `null` an omitted argument produces, and drop cell writes nothing can observe."""
+        if not arg_regs or len(arg_regs) != len(args):
+            return args
+        defaults = self._optional_defaults(findex)
+        if not defaults:
+            return args
+        # cell index -> (register, ref node, pending node, positions)
+        cells: Dict[int, Tuple[int, Node, Node, List[int]]] = {}
+        for k, (arg, reg) in enumerate(zip(args, arg_regs)):
+            if k not in defaults:
+                continue
+            found = self.g.find(arg)
+            if found.kind != "ref":
+                continue
+            cell = cast(int, found.attrs[0])
+            cell_reg = self.cell_reg.get(cell)
+            if cell_reg is None:
+                continue
+            pending = self.cell_pending.get(cell_reg)
+            if pending is None:
+                continue
+            expected = defaults.get(k)
+            actual = self._pending_const(pending)
+            if expected is None or actual != expected:
+                continue
+            entry = cells.get(cell)
+            if entry is None:
+                cells[cell] = (cell_reg, found, self.g.find(pending), [k])
+            else:
+                entry[3].append(k)
+        if not cells:
+            return args
+        out = list(args)
+        null_node = self.g.pure("null", ())
+        for cell, (cell_reg, ref_node, pending_node, positions) in cells.items():
+            # Every argument position that references this cell must qualify, or the reference
+            # still flows into the call and the write must stay.
+            all_positions = [
+                k for k, (arg, _) in enumerate(zip(args, arg_regs)) if self.g.find(arg) is ref_node
+            ]
+            if sorted(all_positions) != sorted(positions):
+                continue
+            for k in positions:
+                out[k] = null_node
+            if self._cell_dead_after(b, op_index, ref_node, cell_reg):
+                self.cell_pending.pop(cell_reg, None)
+        return out
 
     def known_nonnull(self, node: Node) -> bool:
         node = self.g.find(node)
@@ -798,7 +1086,7 @@ class Builder:
 
     # -- one opcode ------------------------------------------------------------------------------
 
-    def run_op(self, op, b: int) -> None:  # noqa: C901 - one case per opcode family
+    def run_op(self, op, b: int, op_index: int = -1) -> None:  # noqa: C901 - one case per opcode family
         g = self.g
         name = op.op
         df = op.df
@@ -1050,6 +1338,7 @@ class Builder:
         elif name in ("Call0", "Call1", "Call2", "Call3", "Call4", "CallN"):
             args = self._call_args(df, b)
             callee = self.namer.function(df["fun"].value)
+            args = self._normalise_optional_args(b, op_index, df["fun"].value, args, self._call_arg_regs(df))
             out = self.g.find(args[1]) if len(args) == 2 else None
             if callee in OUT_ONLY and out is not None and out.kind == "ref":
                 # The number-to-text natives only write through the reference (the length of the text
@@ -1217,8 +1506,8 @@ class Builder:
             for r in sorted(self.cells, key=lambda reg: self.cells[reg]):
                 if r in start:
                     self.cell_pending[r] = start[r]
-        for op in block.ops:
-            self.run_op(op, b)
+        for op_index, op in enumerate(block.ops):
+            self.run_op(op, b, op_index)
         term = block.term
         nodes: List[Node] = []
         if term.kind in ("ret", "throw", "rethrow"):
