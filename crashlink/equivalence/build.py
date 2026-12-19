@@ -101,26 +101,52 @@ class Graph:
         """Replace phis whose operands all come down to one other value."""
         phis = [n for n in self.nodes if n.kind == "phi"]
         while True:
-            external: Dict[int, Optional[set]] = {}
-            # `external[p]` = the non-phi values reachable through chains of phi operands
-            sets: Dict[int, set] = {p.id: set() for p in phis}
-            changed = True
-            while changed:
-                changed = False
-                for p in phis:
-                    if p.id in self._alias:
+            # Resolve every phi's operands once per outer pass: `_alias` is constant while
+            # the source sets below are computed, so `find` cannot change its answer inside
+            # the fixpoint. `direct[p]` are the non-phi operand ids, `via[p]` the phi operand
+            # ids whose source sets p absorbs.
+            direct: Dict[int, Set[int]] = {}
+            via: Dict[int, List[int]] = {}
+            users: Dict[int, List[int]] = {}
+            for p in phis:
+                if p.id in self._alias:
+                    continue
+                d: Set[int] = set()
+                v: List[int] = []
+                for operand in p.args:
+                    operand = self.find(operand)
+                    if operand.kind == "phi":
+                        v.append(operand.id)
+                    else:
+                        d.add(operand.id)
+                direct[p.id] = d
+                via[p.id] = v
+                for src in v:
+                    users.setdefault(src, []).append(p.id)
+            # `sets[p]` = the non-phi values reachable through chains of phi operands. Sets
+            # only grow; a phi's set can only change when one of its phi operands' sets did,
+            # so a worklist over `users` reaches the same fixpoint as rescanning every phi
+            # until quiet.
+            sets: Dict[int, set] = {pid: set(d) for pid, d in direct.items()}
+            # Every phi with phi-users must push its (initially direct) set once: a phi
+            # whose own operands are all non-phi still has a set others absorb.
+            worklist = [pid for pid in sets if users.get(pid)]
+            in_work = {pid: bool(users.get(pid)) for pid in sets}
+            while worklist:
+                src = worklist.pop()
+                in_work[src] = False
+                add = sets[src]
+                if not add:
+                    continue
+                for pid in users.get(src, ()):
+                    if pid in self._alias or pid not in sets:
                         continue
-                    acc = sets[p.id]
+                    acc = sets[pid]
                     before = len(acc)
-                    for operand in p.args:
-                        operand = self.find(operand)
-                        if operand.kind == "phi":
-                            acc |= sets[operand.id]
-                        else:
-                            acc.add(operand.id)
-                    if len(acc) != before:
-                        changed = True
-            del external
+                    acc |= add
+                    if len(acc) != before and not in_work[pid]:
+                        in_work[pid] = True
+                        worklist.append(pid)
             done = True
             for p in phis:
                 if p.id in self._alias:
