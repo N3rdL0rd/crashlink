@@ -448,6 +448,18 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                 stack.append(s)
         return order, preds
 
+    # Opcode objects are immutable for the whole lift (only block op lists change), so their
+    # serialised bytes can be cached by identity for the twin-detection keys below.
+    _op_bytes: Dict[int, bytes] = {}
+
+    def op_bytes(op: Opcode) -> bytes:
+        key = id(op)
+        data = _op_bytes.get(key)
+        if data is None:
+            data = bytes(op.serialise())
+            _op_bytes[key] = data
+        return data
+
     def merge_blocks() -> None:
         """Merge straight-line chains, then blocks that are copies of each other."""
         changed = True
@@ -479,7 +491,7 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                 block = raw[start]
                 term = block.term
                 key = (
-                    tuple(bytes(op.serialise()) for op in block.ops),
+                    tuple(op_bytes(op) for op in block.ops),
                     term.kind,
                     term.regs,
                     term.pred,
