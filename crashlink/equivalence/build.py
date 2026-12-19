@@ -847,11 +847,21 @@ class Builder:
         Returns the (possibly rewritten) arguments and a list of deferred candidates: cells whose
         pending write could not be proven constant yet (an unsealed phi). Those are revisited by
         `finish_optional_args` once every block has been built and all phis resolved."""
+        return self._normalise_optional_args_with(b, op_index, args, arg_regs, self._optional_defaults(findex))
+
+    def _normalise_optional_args_with(
+        self,
+        b: int,
+        op_index: int,
+        args: List[Node],
+        arg_regs: List[int],
+        defaults: Dict[int, object],
+    ) -> Tuple[List[Node], List[Tuple[List[int], Dict[int, object], int, Node, Node]]]:
+        """`_normalise_optional_args` against an already-resolved defaults map
+        (argument position -> default constant key), so virtual calls can pass the merge of
+        every implementation's prologue."""
         deferred: List[Tuple[List[int], Dict[int, object], int, Node, Node]] = []
-        if not arg_regs or len(arg_regs) != len(args):
-            return args, deferred
-        defaults = self._optional_defaults(findex)
-        if not defaults:
+        if not arg_regs or len(arg_regs) != len(args) or not defaults:
             return args, deferred
         # cell index -> [register, ref node, pending node, positions, {position: expected key}]
         cells: Dict[int, List] = {}
@@ -955,6 +965,192 @@ class Builder:
                 self.trap_mems[trap_id] = [
                     mem_in if self.g.find(m) is write else m for m in mems
                 ]
+
+    # -- dead cell writes -----------------------------------------------------------------
+    #
+    # A `cellwrite` is observable only through a later read of the same cell: a `cellread`,
+    # an `Unref` load, or a `ref` handed to a call (the callee may read the cell). For every
+    # observer, the first write of its cell on each memory path is what it sees; a write no
+    # observer can see is spliced out of the memory chain, and a `cellread`/`Unref` load
+    # whose every path sees one single write reads that write's value directly — the same
+    # value a function that kept the cell in a register produces.
+    #
+    # A `ref` node used by anything but a call-like effect (`call`, `callmethod`,
+    # `callclosure`) or an `Unref` load escapes the cell — stored into an object, returned,
+    # merged by a phi, written through by `Setref` — and keeps every write of that cell.
+    # Writes are only dropped, never reordered, and reads are only aliased when the written
+    # value is a real (materialised) node.
+
+    def _first_cell_writes(self, mem: Node, writes: Set[int]) -> Tuple[Set[int], bool]:
+        """The cell writes a read at `mem` can observe: walk the memory chain backwards,
+        stopping at the first member of `writes` on each path. Returns the found write node
+        ids plus whether a history root can be reached before any write (the read may see
+        the cell's initial content). Each node is visited once: the first-write set of a
+        node is a pure function of the node, and a cycle contributes nothing new."""
+        found: Set[int] = set()
+        initial = False
+        seen: Set[int] = set()
+        stack = [mem]
+        while stack:
+            f = self.g.find(stack.pop())
+            if f.id in seen:
+                continue
+            seen.add(f.id)
+            if f.id in writes:
+                found.add(f.id)
+                continue
+            if f.kind in ("entrymem", "excmem", "catchmem", "undef"):
+                initial = True
+            elif f.kind == "phi":
+                if f.var == MEM:
+                    stack.extend(f.args)
+                else:
+                    initial = True
+            elif not f.args:
+                initial = True
+            else:
+                stack.append(f.args[0])
+        return found, initial
+
+    def _splice_mem_nodes(self, drops: Dict[int, Node]) -> None:
+        """Splice memory-chain nodes out: everywhere `drops` maps a node to the memory
+        before it, that memory takes its place. A dropped node's own input may be another
+        dropped node, so inputs are chased first."""
+        if not drops:
+            return
+        final_mem: Dict[int, Node] = {}
+        for w, mem_in in drops.items():
+            write = self.g.nodes[w]
+            m = self.g.find(write.args[0]) if write.args else mem_in
+            guard = 0
+            while m.id in drops and guard <= len(drops):
+                prev = self.g.nodes[m.id]
+                m = self.g.find(prev.args[0]) if prev.args else m
+                guard += 1
+            final_mem[w] = m
+        for n in self.g.nodes:
+            for i, a in enumerate(n.args):
+                fa = self.g.find(a)
+                if fa.id in final_mem:
+                    n.args[i] = final_mem[fa.id]
+        self.exit_mem = [
+            final_mem[self.g.find(m).id] if m is not None and self.g.find(m).id in final_mem else m
+            for m in self.exit_mem
+        ]
+        self.term_nodes = [
+            [final_mem[self.g.find(nd).id] if self.g.find(nd).id in final_mem else nd for nd in nodes]
+            for nodes in self.term_nodes
+        ]
+        for trap_id, mems in self.trap_mems.items():
+            self.trap_mems[trap_id] = [
+                final_mem[self.g.find(m).id] if self.g.find(m).id in final_mem else m for m in mems
+            ]
+
+    def normalise_dead_cells(self) -> None:
+        g = self.g
+        # Pass 1: index writes, reads, refs and unref loads per cell.
+        writes: Dict[int, List[int]] = {}
+        cell_reads: Dict[int, List[Tuple[int, Node]]] = {}
+        unref_loads: List[Tuple[int, int, Node]] = []  # (node id, cell, mem)
+        ref_cells: Dict[int, int] = {}  # ref node id -> cell
+        for n in g.nodes:
+            if n.kind in ("cellwrite", "cellread", "ref") and n.attrs:
+                cell = n.attrs[0]
+                if not isinstance(cell, int):
+                    continue
+                if n.kind == "cellwrite":
+                    writes.setdefault(cell, []).append(n.id)
+                elif n.kind == "cellread":
+                    cell_reads.setdefault(cell, []).append((n.id, n.args[0] if n.args else None))
+                else:
+                    ref_cells[n.id] = cell
+            elif n.kind == "load" and len(n.args) >= 2 and n.attrs and n.attrs[0] == "Unref":
+                rv = g.find(n.args[0])
+                if rv.kind == "ref" and rv.attrs and isinstance(rv.attrs[0], int):
+                    unref_loads.append((n.id, rv.attrs[0], n.args[1]))
+        if not writes:
+            return
+        # Pass 2: users of each `ref` node. Call-like users observe the cell at
+        # their memory input; anything else escapes the cell entirely.
+        unref_set = {nid for nid, _, _ in unref_loads}
+        ref_users: Dict[int, List[int]] = {}
+        ref_in_roots: Set[int] = set()
+        for n in g.nodes:
+            for a in n.args:
+                fa = g.find(a)
+                if fa.id in ref_cells:
+                    ref_users.setdefault(fa.id, []).append(n.id)
+        for m in self.exit_mem:
+            if m is not None and g.find(m).id in ref_cells:
+                ref_in_roots.add(g.find(m).id)
+        for nodes in self.term_nodes:
+            for nd in nodes:
+                if g.find(nd).id in ref_cells:
+                    ref_in_roots.add(g.find(nd).id)
+        for mems in self.trap_mems.values():
+            for m in mems:
+                if g.find(m).id in ref_cells:
+                    ref_in_roots.add(g.find(m).id)
+        call_obs: Dict[int, List[Node]] = {}
+        escape: Set[int] = set()
+        for rn, cell in ref_cells.items():
+            if rn in ref_in_roots:
+                escape.add(cell)
+                continue
+            for u in ref_users.get(rn, ()):
+                if u in unref_set:
+                    continue  # handled as an Unref observer below
+                un = g.nodes[u]
+                if un.kind in ("call", "callmethod", "callclosure") and un.args:
+                    call_obs.setdefault(cell, []).append(un.args[0])
+                else:
+                    escape.add(cell)
+        # Pass 3: per cell, find dead writes and collapsible reads.
+        aliases: List[Tuple[int, Node]] = []
+        drops: Dict[int, Node] = {}
+        pending = self.pending
+        for cell, wlist in writes.items():
+            if cell in escape:
+                continue
+            wc = set(wlist)
+            alive: Set[int] = set()
+
+            def usable(w: int) -> Optional[Node]:
+                v = g.find(g.nodes[w].args[1])
+                return None if v.id in pending else v
+
+            for rnode, mem in cell_reads.get(cell, ()):
+                if mem is None:
+                    continue
+                found, initial = self._first_cell_writes(mem, wc)
+                if not initial and len(found) == 1:
+                    w = next(iter(found))
+                    v = usable(w)
+                    if v is not None:
+                        aliases.append((rnode, v))
+                        continue
+                alive |= found
+            for unode, c, mem in unref_loads:
+                if c != cell:
+                    continue
+                found, initial = self._first_cell_writes(mem, wc)
+                if not initial and len(found) == 1:
+                    w = next(iter(found))
+                    v = usable(w)
+                    if v is not None:
+                        aliases.append((unode, v))
+                        continue
+                alive |= found
+            for m in call_obs.get(cell, ()):
+                found, _ = self._first_cell_writes(m, wc)
+                alive |= found
+            for w in wlist:
+                if w not in alive:
+                    write = g.nodes[w]
+                    drops[w] = write.args[0] if write.args else g.pure("entrymem", ())
+        for rnode, v in aliases:
+            g.alias(g.nodes[rnode], v)
+        self._splice_mem_nodes(drops)
 
     def known_nonnull(self, node: Node) -> bool:
         node = self.g.find(node)
@@ -1543,17 +1739,40 @@ class Builder:
                 set_dst(node)
         elif name in ("CallMethod", "CallThis"):
             args = self._call_args(df, b)
+            arg_regs = [r.value for r in df["args"].value] if "args" in df else [
+                df[f"arg{i}"].value for i in range(5) if f"arg{i}" in df
+            ]
             if name == "CallThis":
                 args = [self.reg(0, b)] + args
+                arg_regs = [0] + arg_regs
             obj_reg = df["args"].value[0].value if name == "CallMethod" else 0
             if name == "CallMethod":
                 self.guard(b, args[0])
-            direct = self.namer.devirtualise(type_of(obj_reg), df["field"].value)
+            oty = type_of(obj_reg)
+            direct = self.namer.devirtualise(oty, df["field"].value)
+            # Parameter index == argument position for both spellings: CallMethod's args
+            # already include the receiver as argument 0 (parameter `this`), CallThis's
+            # prepend it.
+            deferred: List = []
             if direct is not None:
-                set_dst(self.effect(b, "call", (direct,), *args, ty=dst_desc()))
+                impls = self.namer.method_impls(oty, df["field"].value)
+                if impls:
+                    defaults = self._optional_defaults(impls[0])
+                    args, deferred = self._normalise_optional_args_with(
+                        b, op_index, args, arg_regs, defaults
+                    )
+                node = self.effect(b, "call", (direct,), *args, ty=dst_desc())
+                self._defer_optional_args(node, b, op_index, deferred)
+                set_dst(node)
             else:
-                method = self.namer.method(type_of(obj_reg), df["field"].value)
-                set_dst(self.effect(b, "callmethod", (method, self.reg_desc[obj_reg]), *args, ty=dst_desc()))
+                merged = self._virtual_optional_defaults(oty, df["field"].value, name == "CallThis")
+                args, deferred = self._normalise_optional_args_with(
+                    b, op_index, args, arg_regs, merged
+                )
+                method = self.namer.method(oty, df["field"].value)
+                node = self.effect(b, "callmethod", (method, self.reg_desc[obj_reg]), *args, ty=dst_desc())
+                self._defer_optional_args(node, b, op_index, deferred)
+                set_dst(node)
         elif name == "CallClosure":
             fun = R("fun")
             args = [self.reg(r.value, b) for r in df["args"].value]
@@ -1587,6 +1806,20 @@ class Builder:
             raise Unsupported(f"terminator {name} inside a block")
         else:
             raise Unsupported(f"opcode {name}")
+
+    def _virtual_optional_defaults(self, oty: Type, field: int, _is_this: bool) -> Dict[int, object]:
+        """Merged optional-arg defaults for a virtual call: every implementation the
+        receiver's dynamic type can have must guard the parameter identically. Parameter
+        indices are already argument positions (CallMethod args include the receiver)."""
+        maps = [self._optional_defaults(fi) for fi in self.namer.method_impls(oty, field)]
+        if not maps:
+            return {}
+        out: Dict[int, object] = {}
+        for k in set().union(*maps):
+            vals = [m.get(k) for m in maps]
+            if vals[0] is not None and all(v == vals[0] for v in vals):
+                out[k] = vals[0]
+        return out
 
     def _call_args(self, df, b: int) -> List[Node]:
         if "args" in df:
@@ -1809,6 +2042,7 @@ def build(
             builder.process(b)
         g.simplify_phis()
         builder.finish_optional_args()
+        builder.normalise_dead_cells()
         built = Built(g, lifted)
         built.exit_mem = [m for m in builder.exit_mem if m is not None]
         built.term_nodes = builder.term_nodes

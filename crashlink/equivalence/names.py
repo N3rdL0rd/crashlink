@@ -189,6 +189,23 @@ class Namer:
                     return None
         return self.function(proto.findex.value)
 
+    def method_impls(self, obj_type: Type, field: int) -> List[int]:
+        """Every findex a method call on `obj_type` could run: the proto resolved on
+        `obj_type` itself and on every class below it. Empty for non-object receivers."""
+        defn = obj_type.definition
+        if not isinstance(defn, Obj):
+            return []
+        out: List[int] = []
+        seen = set()
+        stack = [defn] + self._subclasses(defn)
+        while stack:
+            sub = stack.pop()
+            proto = self.code.proto_by_pindex(sub, field)
+            if proto is not None and proto.findex.value not in seen:
+                seen.add(proto.findex.value)
+                out.append(proto.findex.value)
+        return out
+
     def method(self, obj_type: Type, field: int) -> str:
         """The name a CallMethod/CallThis `field` operand addresses on a receiver of `obj_type`."""
         defn = obj_type.definition

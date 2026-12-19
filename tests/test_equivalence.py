@@ -592,3 +592,29 @@ def test_an_optional_argument_whose_phi_disagrees_is_not_the_omitted_one(tmp_pat
     spelled = build_full(tmp_path, "spell", _optional_arg_phi_program("q = 7|q = 3", "g(false, q)"))
     omitted = build_full(tmp_path, "omit", _optional_arg_phi_program("q = 7|q = 3", "g()"))
     assert sig(spelled) != sig(omitted)
+
+
+def _virtual_optional_arg_program(call: str) -> str:
+    # `Sub` overrides `g`, so the call stays a CallMethod: the optional-argument
+    # default must be proven against *every* implementation's prologue.
+    return f"""
+class Base {{
+    public function new() {{}}
+    @:keep public function g(x:Bool = false):Int {{ return x ? 1 : 0; }}
+}}
+class Sub extends Base {{
+    override public function g(x:Bool = false):Int {{ return x ? 2 : 3; }}
+}}
+class Main {{
+    static function main() {{ var b = new Base(); Sys.println(f(b)); }}
+    @:keep static function f(b:Base):Int {{ return {call}; }}
+}}
+"""
+
+
+def test_a_virtual_optional_argument_spelled_as_its_default_is_the_omitted_one(tmp_path: Path) -> None:
+    spelled = build_full(tmp_path, "spell", _virtual_optional_arg_program("b.g(false)"))
+    omitted = build_full(tmp_path, "omit", _virtual_optional_arg_program("b.g()"))
+    other = build_full(tmp_path, "other", _virtual_optional_arg_program("b.g(true)"))
+    assert sig(spelled) == sig(omitted)
+    assert sig(other) != sig(omitted)
