@@ -59,6 +59,22 @@ class Graph:
         self.nodes: List[Node] = []
         self._consed: Dict[Tuple[object, ...], Node] = {}
         self._alias: Dict[int, Node] = {}
+        self._pure_kinds: set[str] = set()
+
+    def strip_nullchecks_from_pure(self) -> None:
+        """Replace, inside every pure node's argument list, references to
+        `nullcheck`/`nullchecks` effect nodes by the memory chain those effects
+        were appended to. Null checks are not memory effects: a pure node's
+        memory argument only orders it against stores and calls, so which side
+        of a pending check it was built on carries no behaviour."""
+        for node in self.nodes:
+            if node.kind != "phi" and node.kind not in self._pure_kinds:
+                continue
+            for j, arg in enumerate(node.args):
+                a = self.find(arg)
+                while a.kind in ("nullcheck", "nullchecks"):
+                    a = self.find(a.args[0])
+                node.args[j] = a
 
     def _new(self, kind: str, attrs: Tuple[object, ...], args: List[Node], nonnull: bool, ty: str) -> Node:
         node = Node(len(self.nodes), kind, attrs, args, nonnull, ty)
@@ -72,6 +88,7 @@ class Graph:
         found = self._consed.get(key)
         if found is not None:
             return found
+        self._pure_kinds.add(kind)
         node = self._new(kind, attrs, list(args), nonnull, ty)
         self._consed[key] = node
         return node
@@ -208,6 +225,25 @@ def _is_pos_infos(desc: str) -> bool:
 
 
 _POS_FIELDS = frozenset({"fileName", "lineNumber", "className", "methodName"})
+
+_DYNAMIC_KINDS = frozenset({9, 10, 11, 12, 15, 16, 17, 18, 19})
+"""Kinds `hl_is_dynamic` accepts (plus `HNULL`, kind 19): pointer/vdynamic values for
+which a null check short-circuits before any type test."""
+
+_NUM_DESCS = frozenset({"I32", "I64", "U8", "U16", "F32", "F64", "Bool"})
+
+
+def _is_dynamic_kind(kind: int) -> bool:
+    return kind in _DYNAMIC_KINDS
+
+
+def _null_num_to_num(sdesc: str, dst_kind: int) -> bool:
+    """`sdesc` is `Null(<num>)` and `dst_kind` is numeric: the `SafeCast` cannot throw."""
+    if dst_kind not in INT_KINDS and dst_kind not in FLOAT_KINDS:
+        return False
+    if not (sdesc.startswith("Null(") and sdesc.endswith(")")):
+        return False
+    return sdesc[5:-1] in _NUM_DESCS
 
 
 def _is_dynamic_pos_infos(fields: Dict[Tuple[str, object], Node]) -> bool:
@@ -956,6 +992,61 @@ class Builder:
                     mem_in if self.g.find(m) is write else m for m in mems
                 ]
 
+    def merge_nullcheck_runs(self) -> None:
+        """Merge each maximal run of consecutive `nullcheck` effects on a block's
+        memory chain into one `nullchecks` effect.
+
+        Every check only throws the same null-access error and has no other
+        effect, so a run throws iff any checked value is null, regardless of
+        order; the digest ignores the operand order of `nullchecks`. Runs must
+        be truly adjacent on the chain — an effect between two checks keeps
+        them apart, because that effect may observe or throw first.
+
+        Must run after `strip_nullchecks_from_pure`, so the only remaining
+        references to the run's nodes are the chain itself, `exit_mem` and
+        `trap_mems`.
+        """
+        g = self.g
+        for b in range(self.nblocks):
+            tail = self.exit_mem[b]
+            if tail is None:
+                continue
+            chain: List[Node] = []
+            cur = tail
+            while True:
+                node = g.find(cur)
+                chain.append(node)
+                kind = node.kind
+                if kind in ("entrymem", "phi") or kind in g._pure_kinds or not node.args:
+                    break
+                cur = node.args[0]
+            chain.reverse()
+            i = 0
+            while i < len(chain):
+                if chain[i].kind != "nullcheck":
+                    i += 1
+                    continue
+                j = i
+                while j < len(chain) and chain[j].kind == "nullcheck":
+                    j += 1
+                if j - i > 1:
+                    run = chain[i:j]
+                    pre = run[0].args[0]
+                    margs: List[Node] = [pre]
+                    for n in run:
+                        margs.extend(n.args[1:])
+                    merged = g.effect("nullchecks", (), *margs)
+                    if j < len(chain):
+                        succ = chain[j]
+                        succ.args = [merged if g.find(a) is run[-1] else a for a in succ.args]
+                    else:
+                        self.exit_mem[b] = merged
+                    for mems in self.trap_mems.values():
+                        for k, m in enumerate(mems):
+                            if g.find(m) is run[-1]:
+                                mems[k] = merged
+                i = j
+
     def known_nonnull(self, node: Node) -> bool:
         node = self.g.find(node)
         if node.nonnull or node.id in self.facts:
@@ -1321,11 +1412,30 @@ class Builder:
             src_reg = df["src"].value
             src, sdesc, ddesc = R("src"), self.reg_desc[src_reg], dst_desc()
             inner = g.find(src)
-            if sdesc == ddesc:
+            if name == "UnsafeCast":
+                # `UnsafeCast` compiles to a bare register move in the JIT
+                # (`case OUnsafeCast: op_mov`): it never checks and never
+                # converts, so the destination register holds the source
+                # value unchanged.
+                set_dst(src)
+            elif sdesc == ddesc:
                 set_dst(src)
             elif inner.kind == "ToDyn" and inner.attrs[0] == ddesc:
                 set_dst(inner.args[0])  # boxed and unboxed again
-            elif name == "UnsafeCast" or not self.strict:
+            elif inner.kind == "null" and _is_dynamic_kind(self.reg_kind[src_reg]) and _is_dynamic_kind(
+                self.reg_kind[df["dst"].value]
+            ):
+                # `SafeCast` of the null constant yields null for every
+                # (dynamic) source and target type: `hl_dyn_cast*` returns
+                # the null result before any type check.
+                set_dst(src)
+            elif name == "SafeCast" and _null_num_to_num(sdesc, self.reg_kind[df["dst"].value]):
+                # `SafeCast` from `Null(<num>)` to a numeric type cannot
+                # throw: `hl_dyn_cast*` recurse on the static nullable
+                # payload type and never reach `invalid_cast`. Pure and
+                # consed, so two spellings of the same check merge.
+                set_dst(g.pure("safecast", (sdesc, ddesc), src, ty=ddesc))
+            elif not self.strict:
                 set_dst(g.pure("cast", (name, sdesc, ddesc), src, ty=ddesc))
             else:
                 set_dst(self.effect(b, "safecast", (sdesc, ddesc), src, ty=ddesc))
@@ -1809,6 +1919,8 @@ def build(
             builder.process(b)
         g.simplify_phis()
         builder.finish_optional_args()
+        g.strip_nullchecks_from_pure()
+        builder.merge_nullcheck_runs()
         built = Built(g, lifted)
         built.exit_mem = [m for m in builder.exit_mem if m is not None]
         built.term_nodes = builder.term_nodes

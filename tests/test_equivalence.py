@@ -592,3 +592,56 @@ def test_an_optional_argument_whose_phi_disagrees_is_not_the_omitted_one(tmp_pat
     spelled = build_full(tmp_path, "spell", _optional_arg_phi_program("q = 7|q = 3", "g(false, q)"))
     omitted = build_full(tmp_path, "omit", _optional_arg_phi_program("q = 7|q = 3", "g()"))
     assert sig(spelled) != sig(omitted)
+
+
+_CASTS_PROGRAM = """
+class Box {{ public var v:Int; public function new(v:Int) {{ this.v = v; }} }}
+class Main {{
+    static var log:Array<Int> = [];
+    @:keep static function a(x:Int):Int {{ log.push(x); return x; }}
+    @:keep static function {name}({params}):Int {{ {body} }}
+    static function main() {{ Sys.println(1); }}
+}}
+"""
+
+
+def _casts_sig(tmp_path: Path, name: str, params: str, body: str) -> str:
+    code = build_full(tmp_path, name, _CASTS_PROGRAM.format(name=name, params=params, body=body))
+    return sig_named(code, f"$Main.{name}")
+
+
+def test_a_safecast_of_null_ignores_the_static_source_type(tmp_path: Path) -> None:
+    # `SafeCast` of the null constant is null for every (dynamic) source and
+    # target type: `hl_dyn_cast*` returns the null result before any type
+    # check, so spellings whose only difference is the cast's static source
+    # type must agree.
+    a = _casts_sig(
+        tmp_path,
+        "f",
+        "p:Int",
+        "var e:Array<Dynamic> = cast (p > 100 ? null : null); return e == null ? a(1) : a(2);",
+    )
+    b = _casts_sig(
+        tmp_path,
+        "g",
+        "p:Int",
+        "var s:Array<Box> = p > 100 ? null : null; var e:Array<Dynamic> = cast s;"
+        " return e == null ? a(1) : a(2);",
+    )
+    assert a == b
+
+
+def test_a_safecast_of_a_live_value_still_checks(tmp_path: Path) -> None:
+    # The same normalisation must not fire for a non-null value: an
+    # `Array<Box>` and a `Dynamic` source are different runtime checks.
+    a = _casts_sig(tmp_path, "f", "b:Box", "var s:Array<Box> = [b]; var e:Array<Dynamic> = cast s; return e.length + a(1);")
+    b = _casts_sig(tmp_path, "g", "d:Dynamic", "var e:Array<Dynamic> = cast d; return e.length + a(1);")
+    assert a != b
+
+
+def test_consecutive_null_checks_commute(tmp_path: Path) -> None:
+    # Each null check only throws the same null-access error and has no other
+    # effect, so two field reads checked in the opposite order must agree.
+    a = _casts_sig(tmp_path, "f", "x:Box,y:Box", "return x.v + y.v + a(0);")
+    b = _casts_sig(tmp_path, "g", "x:Box,y:Box", "return y.v + x.v + a(0);")
+    assert a == b

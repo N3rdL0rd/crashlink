@@ -59,6 +59,11 @@ class _Digester:
                     children = sorted(zip(children[0::2], children[1::2]))  # type: ignore[assignment]
                 elif node.kind == "predbool" and node.attrs[0] == "eq":
                     children.sort()
+                elif node.kind == "nullchecks":
+                    # args[0] is the memory chain; the merged null checks
+                    # commute (each only throws the same null-access error).
+                    if len(children) > 2:
+                        children[1:] = sorted(children[1:])
                 elif node.kind in _DIGEST_COMMUTATIVE:
                     children.sort()
                 self.memo[node.id] = _h((node.kind, node.attrs, tuple(children)))
