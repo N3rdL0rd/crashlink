@@ -810,6 +810,20 @@ def project_main(argv: List[str]) -> None:
         metavar="MAJOR.MINOR",
         help="The Haxe version the project has to compile with; older ones lack `??` (4.3) and Std.isOfType (4.2)",
     )
+    parser.add_argument(
+        "--lib",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Link a Haxe library the build needs (`-lib NAME` in build.hxml); repeatable",
+    )
+    parser.add_argument(
+        "--exclude-package",
+        action="append",
+        default=[],
+        metavar="PKG",
+        help="Don't export types of this package (and below); for packages a --lib provides. Repeatable",
+    )
     args = parser.parse_args(argv)
     try:
         major, minor = (int(part) for part in args.haxe_version.split(".")[:2])
@@ -838,7 +852,13 @@ def project_main(argv: List[str]) -> None:
         except ImportError:
             pass
     files = project.export(
-        code, stubs=args.stubs, progress=progress, haxe_version=(major, minor), jobs=max(1, args.jobs)
+        code,
+        stubs=args.stubs,
+        progress=progress,
+        haxe_version=(major, minor),
+        jobs=max(1, args.jobs),
+        exclude_packages=args.exclude_package,
+        libs=args.lib,
     )
     if bar is not None:
         bar.close()
