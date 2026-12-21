@@ -1198,6 +1198,10 @@ class IRBoundClosure(IRExpression):
         # The values of an anonymous capture context this closure was bound to, once the
         # renderer has taken the context apart (see pseudo._hoist_closure_contexts).
         self.captures: Optional[List[IRExpression]] = None
+        # Set when the closure is the unwrapped inner value of a Dynamic-typed
+        # function adapter (see opt.dynclosures): an arrow lambda would infer its
+        # types from the adapted signature, so it renders as `function` instead.
+        self.prefer_function_form: bool = False
 
     def get_type(self) -> Type:
         return self.fun.type.resolve(self.code)
