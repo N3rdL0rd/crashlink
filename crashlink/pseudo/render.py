@@ -701,6 +701,18 @@ _ENUM_ABSTRACT_PARAMS: Dict[str, Tuple[int, ...]] = {
 def _is_null_const(expr: IRExpression) -> bool:
     return isinstance(expr, IRConst) and expr.const_type == IRConst.ConstType.NULL
 
+class _TypedNull:
+    """A `(null : Null<T>)` argument of a constructor call being re-rendered
+    through a synthetic `IRCall`: carries the parameter type's annotation."""
+
+    def __init__(self, code: Bytecode, typ: Type) -> None:
+        self.code = code
+        self.typ = typ
+        resolved = typ.definition
+        inner = resolved.type.resolve(code) if isinstance(resolved, Ref) else None
+        self.annotation = disasm._haxe_annotation(code, inner) if inner is not None else "Dynamic"
+
+
 
 def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], skip: int = 0) -> List[str]:
     """Rendered arguments of a call. HL passes an optional basic argument as an
@@ -887,15 +899,32 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             rendered[i] = f"{rendered[i]}.get()"
     # A method read through Dynamic and called on the spot has no signature to fill an omitted argument.
     through_dynamic = isinstance(expr.target, IRField) and expr.target.dynamic
+    typed_positions = {k - skip for k in getattr(expr, "typed_null_args", set())}
     while rendered and not through_dynamic:
-        last = call_args[len(rendered) - 1]
+        last_index = len(rendered) - 1
+        if last_index in typed_positions:
+            break
+        last = call_args[last_index]
         if not (
             isinstance(last, IRConst)
             and last.const_type == IRConst.ConstType.NULL
-            and isinstance(params[len(rendered) - 1], Ref)
+            and isinstance(params[last_index], Ref)
         ):
             break
         rendered.pop()
+
+    # An argument the program wrote `(null : Null<T>)` keeps that spelling: a bare
+    # `null` is not accepted for the basic parameter it binds to. Positions are
+    # into `expr.args`; `call_args`/`rendered` start at `skip`.
+    typed_nulls = typed_positions
+    for k in typed_nulls:
+        if 0 <= k < len(rendered) and k < len(params):
+            param = params[k]
+            inner = param.type.resolve(code) if isinstance(param, Ref) else None
+            if inner is not None:
+                rendered[k] = f"(null : Null<{disasm._haxe_annotation(code, inner)}>)"
+        elif 0 <= k < len(rendered) and isinstance(call_args[k], _TypedNull):
+            rendered[k] = f"(null : Null<{call_args[k].annotation}>)"
 
     # An omitted optional basic argument that later arguments follow: the callee's own default stands in
     # for it, since `null` is not accepted for a basic type.
@@ -905,6 +934,8 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         }
         callee_defaults.update(default_arg_regs(code, expr.target.value))
         for k in range(len(rendered)):
+            if k in typed_nulls:
+                continue
             if not (_is_null_const(call_args[k]) and k < len(params) and isinstance(params[k], Ref)):
                 continue
             entry = callee_defaults.get(skip + k)
@@ -922,6 +953,7 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         arg = call_args[i]
         if (
             not through_dynamic
+            and i not in typed_nulls
             and isinstance(arg, IRConst)
             and arg.const_type == IRConst.ConstType.NULL
             and isinstance(params[i], Ref)
@@ -2172,11 +2204,15 @@ def _render_expression(
                 # Optional basic parameters arrive as references, as for any call.
                 index = fIndex()
                 index.value = ctor.findex.value
+                ctor_args_expr = list(expr.constructor_args)
+                for k in getattr(expr, "typed_null_args", set()):
+                    if k < len(ctor_args_expr):
+                        ctor_args_expr[k] = _TypedNull(code, ctor_sig.args[k + 1].resolve(code))
                 ctor_call = IRCall(
                     code,
                     IRCall.CallType.FUNC,
                     IRConst(code, IRConst.ConstType.FUN, idx=index),
-                    [IRConst(code, IRConst.ConstType.NULL), *expr.constructor_args],
+                    [IRConst(code, IRConst.ConstType.NULL), *ctor_args_expr],
                 )
                 # Trailing optional arguments the program left out are not in the list: the parameters still line up.
                 setattr(ctor_call, "omitted_trailing", len(ctor_sig.args) - 1 - len(expr.constructor_args))
