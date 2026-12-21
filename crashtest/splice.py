@@ -332,7 +332,28 @@ def add_parser(subparsers) -> None:
     p.add_argument("--original", default=os.environ.get("SPLICE_ORIGINAL"))
     p.add_argument("--dc-root", default=os.environ.get("SPLICE_DC_ROOT"))
     p.add_argument("--dc-tools", default=None)
-    p.add_argument("--backend", choices=["dc", "haxe"], default="dc")
+    p.add_argument("--backend", choices=["dc", "haxe", "dc-full"], default="dc")
+    p.add_argument(
+        "--dc-full-a",
+        default=os.environ.get("SPLICE_DC_FULL_A"),
+        help="backend=dc-full: full curated-project copy for variant A (contains deadcells/)",
+    )
+    p.add_argument(
+        "--dc-full-b",
+        default=os.environ.get("SPLICE_DC_FULL_B"),
+        help="backend=dc-full: full curated-project copy for variant B",
+    )
+    p.add_argument(
+        "--dc-full-haxe-guard",
+        default=os.path.expanduser("~/code/DeadCellsDecomp/tools/haxe_guard.sh"),
+        help="backend=dc-full: path to the shared haxe slot guard script",
+    )
+    p.add_argument(
+        "--dc-full-max-reverts",
+        type=int,
+        default=12,
+        help="backend=dc-full: max compile-error revert iterations per variant",
+    )
     p.add_argument("--project", default=None, help="backend=haxe: curated toy project dir (contains src/)")
     p.add_argument("--main", default="Main", help="backend=haxe: -main class")
     p.add_argument("--haxe-home", default=os.environ.get("HAXE_HOME", DEFAULT_HAXE_HOME))
@@ -361,8 +382,11 @@ def run_cli(args) -> int:
     if not args.original:
         print("error: --original (or SPLICE_ORIGINAL) is required", file=sys.stderr)
         return 2
-    if args.backend == "dc" and not args.dc_root:
-        print("error: --dc-root (or SPLICE_DC_ROOT) is required for backend=dc", file=sys.stderr)
+    if args.backend in ("dc", "dc-full") and not args.dc_root:
+        print(f"error: --dc-root (or SPLICE_DC_ROOT) is required for backend={args.backend}", file=sys.stderr)
+        return 2
+    if args.backend == "dc-full" and (not args.dc_full_a or not args.dc_full_b):
+        print("error: --dc-full-a and --dc-full-b project copies are required for backend=dc-full", file=sys.stderr)
         return 2
     if args.backend == "haxe" and not args.project:
         print("error: --project is required for backend=haxe", file=sys.stderr)
@@ -383,7 +407,7 @@ def run_cli(args) -> int:
     eprint(f"variant A: {vid_a}\nvariant B: {vid_b}\nscorer:    {scorer_vid}")
 
     # -- source scan ---------------------------------------------------------
-    if args.backend == "dc":
+    if args.backend in ("dc", "dc-full"):
         dc_root = Path(args.dc_root)
         sources: dict[str, dict] = {}
         for sub in ("game", "vendor"):
@@ -455,6 +479,9 @@ def run(args, sources, decomp_workers, scorer, workdir, vid_a, vid_b, scorer_vid
         pseudo[vid] = decompile_all(args, decomp_workers[side], workdir, vid, jobs, tree)
         eprint(f"[{side}] decompile done ({time.time() - t0:.0f}s)")
 
+    if args.backend == "dc-full":
+        return run_dc_full(args, jobs, pseudo, scorer, workdir, vid_a, vid_b, scorer_vid, t0)
+
     # ---- phase 2: splice + build + score, per variant ------------------------
     fn_results: dict[str, dict] = {}
     class_rows = []
@@ -484,6 +511,238 @@ def run(args, sources, decomp_workers, scorer, workdir, vid_a, vid_b, scorer_vid
             except Exception:
                 pass
 
+    return {
+        "classes": class_rows,
+        "functions": fn_results,
+        "regressions": regressions,
+        "meta": {
+            "tree_a": vid_a,
+            "tree_b": vid_b,
+            "scorer": scorer_vid,
+            "original": args.original,
+            "backend": args.backend,
+            "sample": args.sample,
+            "seed": args.seed,
+            "n": len(jobs),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# backend=dc-full: splice into two full project copies, iterate `haxe build`
+# reverting functions whose pseudo text breaks compilation, then score the
+# resulting hlboot.dat images.
+# ---------------------------------------------------------------------------
+
+HAXE_ERR_RE = re.compile(r"^([^\s:]+\.hx):(\d+):")
+FUNC_DECL_RE = re.compile(
+    r"^\s*(?:(?:public|private|static|override|inline|final|macro|@:.*)\s+)*"
+    r"function\s+(\w+)\s*\("
+)
+
+
+def dc_full_env(haxe_home: str) -> dict:
+    env = dict(os.environ)
+    env["HAXE_STD_PATH"] = str(Path(haxe_home) / "std")
+    env["PATH"] = str(Path(haxe_home)) + os.pathsep + env.get("PATH", "")
+    env.setdefault("HAXE_GUARD_SLOTS", "4")
+    return env
+
+
+def dc_full_build(project: Path, haxe_home: str, guard: str, timeout: float) -> tuple[bool, str]:
+    """Run the full Dead Cells build inside `project` (a repo copy containing
+    deadcells/). Returns (ok, combined output)."""
+    env = dc_full_env(haxe_home)
+    cmd = [guard, "haxe", "build.opengl.hxml"] if Path(guard).is_file() else ["haxe", "build.opengl.hxml"]
+    try:
+        r = subprocess.run(
+            cmd,
+            cwd=project / "deadcells",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "haxe build timed out"
+    return r.returncode == 0, (r.stdout or "") + (r.stderr or "")
+
+
+def job_src_rel(dc_root: Path, job: dict) -> Path:
+    """Job source path relative to deadcells/src/ (includes the game/vendor
+    subdirectory, since scan_sources ran per-sub)."""
+    curated = Path(job["path"])
+    return curated.relative_to(dc_root / "deadcells" / "src")
+
+
+def job_dest(project: Path, dc_root: Path, job: dict) -> Path:
+    return project / "deadcells" / "src" / job_src_rel(dc_root, job)
+
+
+def splice_job_content(curated: str, job: dict, pseudo_map: dict, skip: set[str]) -> tuple[str, list[str]]:
+    """Splice all of `job`'s functions that have pseudo text and are not in
+    `skip` (already reverted). Returns (content, applied_names)."""
+    content = curated
+    applied = []
+    for name in job["funcs"]:
+        if name in skip:
+            continue
+        owner, method = parse_target_name(name)
+        src = pseudo_map.get(name)
+        meth_text = extract_method_text(src, owner, method) if src else None
+        if meth_text is None:
+            continue
+        short = owner.split(".")[-1].lstrip("$")
+        if short.startswith("_"):
+            short = short[1:]
+        meth = "new" if method == "__constructor__" else method
+        span = find_function_span(content, short, meth)
+        if span is None:
+            continue
+        content = splice_method(content, span, meth_text)
+        applied.append(name)
+    return content, applied
+
+
+def func_at_line(text: str, lineno: int) -> str | None:
+    """Name of the `function` whose body contains 1-based `lineno`, found by
+    scanning backwards for the nearest function declaration line."""
+    lines = text.splitlines()
+    if lineno < 1 or lineno > len(lines):
+        return None
+    for i in range(lineno - 1, -1, -1):
+        m = FUNC_DECL_RE.match(lines[i])
+        if m:
+            return m.group(1)
+    return None
+
+
+def bytecode_names_for_method(job: dict, haxe_name: str) -> list[str]:
+    out = []
+    for n in job["funcs"]:
+        meth = n.rpartition(".")[2]
+        if meth == haxe_name or (haxe_name == "new" and meth == "__constructor__"):
+            out.append(n)
+    return out
+
+
+def run_dc_full(args, jobs, pseudo, scorer, workdir, vid_a, vid_b, scorer_vid, t0) -> dict:
+    """Full-build backend: for each variant, splice all wanted functions into
+    a project copy, build, revert-on-error, score the image."""
+    dc_root = Path(args.dc_root)
+    projects = {"A": Path(args.dc_full_a), "B": Path(args.dc_full_b)}
+    fn_results: dict[str, dict] = {}
+    class_rows = []
+    all_names = sorted({n for job in jobs for n in job["funcs"]})
+    # job lookup by src-rel path (as haxe reports it, minus src/ prefix)
+    rel_to_job = {job_src_rel(dc_root, j).as_posix(): j for j in jobs}
+
+    for side, vid in (("A", vid_a), ("B", vid_b)):
+        project = projects[side]
+        pseudo_map = pseudo[vid]
+        reverted: dict[str, str] = {}  # func -> first error line
+        applied_map: dict[str, list[str]] = {}  # rel -> applied func names
+
+        # initial splice of every job file
+        for job in jobs:
+            curated = Path(job["path"]).read_text(encoding="utf-8", errors="ignore")
+            content, applied = splice_job_content(curated, job, pseudo_map, set())
+            applied_map[job_src_rel(dc_root, job).as_posix()] = applied
+            dest = job_dest(project, dc_root, job)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+        eprint(f"[{side}] spliced {sum(len(v) for v in applied_map.values())} functions into {len(jobs)} files")
+
+        ok, output = dc_full_build(project, args.haxe_home, args.dc_full_haxe_guard, max(args.timeout * 4, 600))
+        it = 0
+        while not ok and it < args.dc_full_max_reverts:
+            it += 1
+            errlocs = []
+            for ln in output.splitlines():
+                m = HAXE_ERR_RE.match(ln)
+                if m:
+                    errlocs.append((m.group(1), int(m.group(2)), ln.strip()))
+            if not errlocs:
+                eprint(f"[{side}] iter {it}: build failed, no parseable file:line errors")
+                break
+            reverted_any = False
+            for rel_path, lineno, errline in errlocs:
+                rel_hx = rel_path[4:] if rel_path.startswith("src/") else rel_path
+                job = rel_to_job.get(rel_hx)
+                if job is None:
+                    eprint(f"[{side}] iter {it}: error in unmapped file {rel_path}")
+                    continue
+                written = job_dest(project, dc_root, job)
+                text = written.read_text(encoding="utf-8", errors="ignore")
+                hname = func_at_line(text, lineno)
+                if hname is None:
+                    eprint(f"[{side}] iter {it}: no enclosing function at {rel_path}:{lineno}")
+                    continue
+                cands = [n for n in bytecode_names_for_method(job, hname) if n in applied_map.get(rel_hx, [])]
+                if not cands:
+                    # error inside a function we did not splice (or already
+                    # reverted): nothing to attribute; skip
+                    continue
+                name = cands[0]
+                if name in reverted:
+                    continue
+                # rebuild this file without `name`
+                curated = Path(job["path"]).read_text(encoding="utf-8", errors="ignore")
+                content, applied = splice_job_content(curated, job, pseudo_map, set(reverted) | {name})
+                written.write_text(content, encoding="utf-8")
+                applied_map[rel_hx] = applied
+                reverted[name] = errline[:200]
+                reverted_any = True
+                eprint(f"[{side}] iter {it}: reverted {name} <- {errline[:140]}")
+            if not reverted_any:
+                eprint(f"[{side}] iter {it}: no attributable errors left; stopping reverts")
+                break
+            ok, output = dc_full_build(project, args.haxe_home, args.dc_full_haxe_guard, max(args.timeout * 4, 600))
+            eprint(f"[{side}] rebuild after iter {it}: ok={ok}")
+
+        hl = project / "deadcells" / "bin" / "hlboot.dat"
+        class_rows.append(
+            {
+                "rel": "<dc-full>",
+                "variant": side,
+                "funcs": len(all_names),
+                "applied": sum(len(v) for v in applied_map.values()),
+                "reverted": len(reverted),
+                "mode": "dc-full",
+                "compile_errors": sorted(reverted),
+            }
+        )
+        if not ok or not hl.is_file():
+            eprint(f"[{side}] build failed after {it} revert iterations; marking all compile-error")
+            for n in all_names:
+                fn_results.setdefault(n, {})[side] = {
+                    "status": "compile-error",
+                    "score": 0.0,
+                    "hl": None,
+                    "variant": side,
+                    "reverted": n in reverted,
+                }
+            continue
+        score_class(scorer, workdir, scorer_vid, str(hl), all_names, fn_results, vid, side)
+        for n, reason in reverted.items():
+            ent = fn_results.get(n, {}).get(side)
+            if ent is not None:
+                ent["status"] = "compile-error"
+                ent["reverted"] = True
+                ent["revert_reason"] = reason
+        eprint(f"[{side}] scored {len(all_names)} functions ({time.time() - t0:.0f}s), reverted={len(reverted)}")
+
+    regressions = find_regressions(fn_results)
+    for reg in regressions:
+        b = reg["B"]
+        if "diff" not in b and b.get("hl"):
+            try:
+                resp = scorer.request({"op": "score", "hl": b["hl"], "names": [reg["name"]], "diff": True})
+                for r in resp["results"]:
+                    if r.get("diff"):
+                        b["first_hunk"] = first_diff_hunk(r["diff"])
+            except Exception:
+                pass
     return {
         "classes": class_rows,
         "functions": fn_results,
@@ -745,7 +1004,7 @@ def pick_jobs(args, sources, func_set) -> list[dict]:
             hit_owners = [o for o in job["owners"] if o in wanted]
             if not hit_owners:
                 continue
-            if args.backend == "dc":
+            if args.backend in ("dc", "dc-full"):
                 job = dict(job)
                 job["funcs"] = [n for n in job["funcs"] if owner_key(n) in wanted]
                 if not job["funcs"]:
