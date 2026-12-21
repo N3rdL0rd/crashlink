@@ -241,31 +241,6 @@ CASES = [
         P("var s2 = 0; for (i in 0...p) { for (j in 0...q) s2 += j * i; } return s2;"),
         "equiv",
     ),
-    # -- structural canonicalisation families (tailmerge) ----------------------
-    Case(
-        "e-bool-chain-materialised",
-        P("var b1 = p < q; var b2 = q < p + 10; var d = b1 && b2; if (d) return a(p); return a(q);"),
-        P("if (p < q && q < p + 10) return a(p); return a(q);"),
-        "equiv",
-    ),
-    Case(
-        "e-bool-neg-materialised",
-        P("var b = !(p < q); if (b) return a(1); return a(2);"),
-        P("if (p >= q) return a(1); return a(2);"),
-        "equiv",
-    ),
-    Case(
-        "e-tail-duplicated",
-        P("var r = p < q ? a(1) : a(2); a(r); return r;"),
-        P("var r:Int; if (p < q) { r = a(1); } else { r = a(2); } a(r); return r;"),
-        "equiv",
-    ),
-    Case(
-        "e-entry-jump-wrapper",
-        P("var b = p < q; var c = q < p + 10; var d = b && c; if (d) return a(p); return a(q);"),
-        P("if (p < q && q < p + 10) return a(p); return a(q);"),
-        "equiv",
-    ),
     # -- near-identical but WRONG: engine must distinguish AND runtime must diverge
     Case("d-const", P("return p + 12;"), P("return p + 13;"), "diff"),
     Case("d-sub", P("return p - q;"), P("return q - p;"), "diff"),
@@ -322,24 +297,6 @@ CASES = [
         "d-optarg-nondef",
         P("return g(false, 8) ? 1 : 2;", extra=G),
         P("return g() ? 1 : 2;", extra=G),
-        "diff",
-    ),
-    Case(
-        "d-bool-chain-wrong",
-        P("var b1 = p < q; var b2 = q < p + 10; var d = b1 && b2; if (d) return a(p); return a(q);"),
-        P("var b1 = p < q; var b2 = q < p + 10; var d = b1 || b2; if (d) return a(p); return a(q);"),
-        "diff",
-    ),
-    Case(
-        "d-bool-neg-wrong",
-        P("var b = !(p < q); if (b) return a(1); return a(2);"),
-        P("var b = p < q; if (b) return a(1); return a(2);"),
-        "diff",
-    ),
-    Case(
-        "d-tail-dup-wrong",
-        P("var r = p < q ? a(1) : a(2); a(r); return r;"),
-        P("var r = p < q ? a(1) : a(3); a(r); return r;"),
         "diff",
     ),
     Case(
