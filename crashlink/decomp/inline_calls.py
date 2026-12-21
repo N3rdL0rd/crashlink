@@ -27,25 +27,37 @@ from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 from ..core import Bytecode, Fun, Function, Obj, Opcode, Type, destaticify, fIndex, tIndex
 from ..stdlib.inline import is_std_inline
 from .ir import (
-    IRInlineCall,
-    IRArithmetic,
     IRArrayAccess,
+    IRArithmetic,
     IRAssign,
     IRBlock,
     IRBoolExpr,
     IRCall,
     IRCast,
+    IRConditional,
     IRConst,
     IRExpression,
     IRField,
+    IRForEachLoop,
+    IRInlineCall,
+    IRIntRangeLoop,
     IRLocal,
+    IRNativeStub,
     IRNeg,
     IRNew,
     IRNot,
+    IRPrimitiveLoop,
+    IRRefSet,
     IRReturn,
+    IRSwitch,
     IRStatement,
     IRStringConvert,
     IRTernary,
+    IRThrow,
+    IRTrace,
+    IRTryCatch,
+    IRUnliftedOpcode,
+    IRWhileLoop,
 )
 from .opt import TraversingIROptimizer, _has_observable_effects, _structurally_equal
 from .opt.inliner import _is_pure_numeric_cast_tree
@@ -84,6 +96,41 @@ _SWAPPED = {
     IRBoolExpr.CompareType.EQ: IRBoolExpr.CompareType.EQ,
     IRBoolExpr.CompareType.NEQ: IRBoolExpr.CompareType.NEQ,
 }
+
+#: `p.op`'s complement as the lifter emits it on the other jump edge. Ordered
+#: float comparisons are NOT complements (`a < b` and `a >= b` are both false on
+#: NaN), matching `IRBoolExpr.invert`: LT↔NOT_LT etc. Integer comparisons also
+#: negate to the `NOT_*` forms? No — Haxe lowers `!(a < b)` for Ints as `a >= b`
+#: directly; the NOT_* ops are only produced for floats. We accept both: the
+#: complement map covers the strict negations, and `_SWAPPED` covers operand
+#: order. EQ/NEQ are exact complements.
+_COMPLEMENT = {
+    IRBoolExpr.CompareType.EQ: IRBoolExpr.CompareType.NEQ,
+    IRBoolExpr.CompareType.NEQ: IRBoolExpr.CompareType.EQ,
+    IRBoolExpr.CompareType.LT: IRBoolExpr.CompareType.GTE,
+    IRBoolExpr.CompareType.GTE: IRBoolExpr.CompareType.LT,
+    IRBoolExpr.CompareType.GT: IRBoolExpr.CompareType.LTE,
+    IRBoolExpr.CompareType.LTE: IRBoolExpr.CompareType.GT,
+    IRBoolExpr.CompareType.NULL: IRBoolExpr.CompareType.NOT_NULL,
+    IRBoolExpr.CompareType.NOT_NULL: IRBoolExpr.CompareType.NULL,
+    IRBoolExpr.CompareType.ISTRUE: IRBoolExpr.CompareType.ISFALSE,
+    IRBoolExpr.CompareType.ISFALSE: IRBoolExpr.CompareType.ISTRUE,
+}
+
+
+def _flipped_ok(p: IRBoolExpr, t: IRBoolExpr) -> bool:
+    """Whether `t` is `not p` under the same operand order — but only when the
+    comparison is exact on the operand types (ints/bools/strings), since float
+    NaN makes `a < b` and `a >= b` both false."""
+    if _COMPLEMENT.get(p.op) != t.op:
+        return False
+    if p.op in (IRBoolExpr.CompareType.LT, IRBoolExpr.CompareType.GT, IRBoolExpr.CompareType.LTE,
+                IRBoolExpr.CompareType.GTE) and any(
+        side is not None and side.get_type().kind.value in (Type.Kind.F32.value, Type.Kind.F64.value)
+        for side in (p.left, p.right)
+    ):
+        return False
+    return True
 
 _state = threading.local()
 
@@ -564,7 +611,7 @@ def _rebuild(
         statements=[],
         span=None,
     )
-    if not _scan_body(template, expression) or set(template.uses) != set(range(len(params))):
+    if not _scan_node(template, expression, set()) or set(template.uses) != set(range(len(params))):
         return None
     template.weight += sum(n - 1 for n in template.uses.values())
     return template if template.weight > 0 else None
@@ -595,10 +642,7 @@ def _template(
         if expression is None:
             return None
         statements = []
-    elif not statements or not all(
-        (isinstance(s, IRAssign) and not isinstance(s.target, IRLocal)) or isinstance(s, IRCall)
-        for s in statements
-    ):
+    elif not statements or not all(_statement_matchable(s) for s in statements):
         return None
     template = InlineTemplate(
         function=func,
@@ -611,36 +655,44 @@ def _template(
         statements=statements,
         span=_own_span(func),
     )
-    body: List[Any] = [expression] if expression is not None else statements
-    if not all(_scan_body(template, node) for node in body):
-        return None
-    if set(template.uses) != set(range(len(arg_types))):
-        return None  # an unused parameter's argument can't be recovered from a copy
+    if expression is not None:
+        defined: Set[int] = set()
+        if not _scan_node(template, expression, defined) or set(template.uses) != set(
+            range(len(arg_types))
+        ):
+            return None
+    else:
+        defined = set()
+        if not _scan_seq(template, statements, defined):
+            return None
+        if set(template.uses) != set(range(len(arg_types))):
+            return None  # an unused parameter's argument can't be recovered from a copy
     template.weight += sum(n - 1 for n in template.uses.values())
     if template.weight == 0:
         return None
     return template
 
 
-def _scan_body(template: InlineTemplate, node: Any) -> bool:
-    """Count weight and parameter uses; reject bodies with locals of their own,
-    control flow, or parameters written."""
-    if isinstance(node, IRLocal):
-        if node.reg_idx not in template.param_regs or node.web is not None:
-            return False
-        template.uses[template.param_regs[node.reg_idx]] += 1
+
+
+#: Statement forms a template body may contain for the copy matcher: straight-line
+#: assignments to places and calls — the shapes proven to match copies exactly.
+#: Bodies with locals of their own or control flow (`if`/`return` guards like
+#: `Cooldown._setF`) decompile differently inside a caller (temps fold, early
+#: returns become branch polarity), so `_statement_matchable` keeps rejecting
+#: them until the sequence matcher is verified against real images; the `_Match`
+#: machinery below already implements that matching for when it is enabled.
+def _statement_matchable(stmt: IRStatement) -> bool:
+    if isinstance(stmt, IRBlock):
+        return all(_statement_matchable(s) for s in stmt.statements)
+    if isinstance(stmt, (IRConditional, IRWhileLoop, IRSwitch, IRTryCatch, IRPrimitiveLoop,
+                       IRForEachLoop, IRIntRangeLoop)):
+        return False
+    if isinstance(stmt, (IRReturn, IRThrow, IRTrace, IRRefSet, IRNativeStub, IRUnliftedOpcode)):
+        return isinstance(stmt, (IRReturn, IRThrow)) and stmt.value is None
+    if isinstance(stmt, IRExpression):
         return True
-    if isinstance(node, IRBlock) or not isinstance(node, IRStatement):
-        return False
-    if isinstance(node, IRAssign) and isinstance(node.target, IRLocal):
-        return False
-    if isinstance(node, _WEIGHTED):
-        template.weight += 1
-    if isinstance(node, IRConst):
-        return True
-    if type(node).__name__ not in _MATCHABLE:
-        return False
-    return all(_scan_body(template, child) for child in node.get_children())
+    return isinstance(stmt, IRAssign) and not isinstance(stmt.target, IRLocal)
 
 
 _NUMERIC_KINDS = frozenset(
@@ -694,6 +746,9 @@ def _shape(template: InlineTemplate) -> str:
     return f"{types}|" + ";".join(text(n) for n in body)
 
 
+#: Expression node types `_Match`/`_scan_node` can compare structurally. Anything
+#: else (a statement, or an expression shape the matcher doesn't know) rejects
+#: the template: a body we can't fully match can't be told apart from similar code.
 _MATCHABLE = frozenset(
     {
         "IRArithmetic",
@@ -702,14 +757,122 @@ _MATCHABLE = frozenset(
         "IRArrayAccess",
         "IRCall",
         "IRCast",
+        "IRClassCast",
+        "IRDowncast",
         "IRNeg",
         "IRNot",
         "IRTernary",
         "IRNew",
         "IRStringConvert",
         "IRAssign",
+        "IRBoundClosure",
+        "IREnumConstruct",
+        "IREnumIndex",
+        "IREnumField",
+        "IRNullCoalesce",
+        "IRPosInfos",
+        "IRObjectLiteral",
+        "IRArrayLiteral",
+        "IRNativeArrayNew",
+        "IRNativeMapNew",
+        "IRBytesNew",
+        "IRTypeOf",
+        "IRTypeKind",
+        "IRRef",
+        "IRRefNew",
+        "IRRefGet",
+        "IRStoreExpr",
+        "IRPostIncrement",
+        "IRUnliftedOpcode",
     }
 )
+
+
+def _scan_seq(template: InlineTemplate, statements: List[IRStatement], defined: Set[int]) -> bool:
+    """Validate a statement sequence for `template`: count weight and parameter
+    uses, and collect the registers the body assigns to (`defined`). A local read
+    is a parameter use when its register is a parameter not yet assigned in the
+    body; once the body writes that register the local is an internal temporary
+    (the copy's own scratch), matched by register binding instead of by value.
+    Anything else — a register read before the body defines it — is rejected:
+    it would be a caller value the copy can't supply."""
+    for stmt in statements:
+        if not _scan_stmt(template, stmt, defined):
+            return False
+    return True
+
+
+def _scan_stmt(template: InlineTemplate, stmt: IRStatement, defined: Set[int]) -> bool:
+    if isinstance(stmt, IRBlock):
+        # A branch body: registers it defines stay defined for what follows —
+        # matching is positional, so treating them as live afterwards only makes
+        # the scan more permissive, and `_Match` still binds each read to the
+        # same candidate local.
+        return _scan_seq(template, stmt.statements, defined)
+    if isinstance(stmt, IRConditional):
+        if not _scan_node(template, stmt.condition, defined):
+            return False
+        # Each branch is scanned on its own copy of `defined`: a register first
+        # written inside a branch is internal there, and must not leak out as
+        # "defined" for the code after the join (on the other path it was never
+        # written, so a later read of it would be a caller value).
+        true_defined = set(defined)
+        false_defined = set(defined)
+        ok = _scan_stmt(template, stmt.true_block, true_defined)
+        ok = _scan_stmt(template, stmt.false_block, false_defined) and ok
+        if not ok:
+            return False
+        defined |= true_defined & false_defined
+        return True
+    if isinstance(stmt, IRAssign):
+        target = stmt.target
+        # The stored value is computed before the write, so its reads still see
+        # the register's previous (parameter) binding.
+        if not _scan_node(template, stmt.expr, defined):
+            return False
+        if isinstance(target, IRLocal):
+            if target.reg_idx is None:
+                return False  # no register to bind by: can't appear in a copy
+            defined.add(target.reg_idx)
+            return True
+        return _scan_node(template, target, defined)
+    if isinstance(stmt, IRExpression):
+        return _scan_node(template, stmt, defined)
+    if isinstance(stmt, (IRReturn, IRThrow, IRTrace, IRRefSet)):
+        return all(
+            _scan_node(template, child, defined)
+            for child in stmt.get_children()
+            if isinstance(child, IRExpression)
+        )
+    return False
+
+
+def _scan_node(template: InlineTemplate, node: Any, defined: Set[int]) -> bool:
+    """Validate one expression subtree, counting weight and parameter uses."""
+    if isinstance(node, IRLocal):
+        reg = node.reg_idx
+        if reg is None:
+            return False
+        if reg in defined:
+            return True  # internal temporary: bound by register in `_Match`
+        if reg not in template.param_regs:
+            return False
+        # A parameter read must be the parameter's own web: the register is
+        # shared with temps the body assigns, and `reg_idx` alone can't tell
+        # them apart.
+        if node.web is not None:
+            return False
+        template.uses[template.param_regs[reg]] += 1
+        return True
+    if isinstance(node, IRConst):
+        return True
+    if isinstance(node, IRBlock) or not isinstance(node, IRStatement):
+        return False
+    if type(node).__name__ not in _MATCHABLE:
+        return False
+    if isinstance(node, _WEIGHTED):
+        template.weight += 1
+    return all(_scan_node(template, child, defined) for child in node.get_children() if isinstance(child, IRStatement))
 
 
 # --- matching ----------------------------------------------------------------------
@@ -720,13 +883,25 @@ class _Match:
         self.code = code
         self.template = template
         self.env: Dict[int, IRExpression] = {}
+        #: Template register -> the candidate local that register's temporaries
+        #: became in the copy. Internal scratch, not call arguments.
+        self.locals_env: Dict[int, IRLocal] = {}
+        #: Template registers already assigned by the part of the body matched so
+        #: far: their reads are internal temporaries, not parameters.
+        self.defined: Set[int] = set()
         #: In evaluation order: the index of each effectful argument, and -1 for
         #: each effect of the body itself.
         self.events: List[int] = []
 
+    # -- expressions ---------------------------------------------------------
+
     def node(self, p: Any, t: Any) -> bool:
+        """Match template expression/statement `p` against candidate `t`."""
         if isinstance(p, IRLocal):
-            return self._bind(self.template.param_regs[p.reg_idx], t)
+            return self._local(p, t)
+        if isinstance(p, IRAssign):
+            # A store used as a value: match the place and the value.
+            return self.node(p.target, t.target) and self.node(p.expr, t.expr)
         if not self._node(p, t):
             return False
         # Operands evaluate before the operation (children are matched in
@@ -735,11 +910,34 @@ class _Match:
             self.events.append(-1)
         return True
 
+    def _local(self, p: IRLocal, t: Any) -> bool:
+        """A template local read: a parameter not yet overwritten binds by value;
+        a register the body itself assigns binds to the candidate's local."""
+        reg = p.reg_idx
+        if reg is None or p.web is not None:
+            return False
+        index = self.template.param_regs.get(reg)
+        if index is not None and reg not in self.defined:
+            return self._bind(index, t)
+        # Internal temporary: the copy must read the same local everywhere the
+        # body does, and it must be a local (not an arbitrary expression).
+        if not isinstance(t, IRLocal) or t.reg_idx is None or t.web is not None:
+            return False
+        bound = self.locals_env.get(reg)
+        if bound is not None:
+            return bound.same_register(t)
+        if not _assignable(self.code, t.get_type(), p.get_type()):
+            return False
+        self.locals_env[reg] = t
+        return True
+
     def _node(self, p: Any, t: Any) -> bool:
         if p is None or t is None:
             return p is None and t is None
         if type(p) is not type(t):
             return False
+        if isinstance(p, IRLocal):
+            return self._local(p, t)
         if isinstance(p, IRConst):
             return _structurally_equal(p, t)
         if isinstance(p, IRArithmetic):
@@ -790,6 +988,207 @@ class _Match:
             return self.node(p.target, t.target) and self.node(p.expr, t.expr)
         return False
 
+    # -- statements ------------------------------------------------------------
+
+    def seq(self, template_stmts: List[IRStatement], cand_stmts: List[IRStatement]) -> bool:
+        """Match a template statement sequence against a (prefix of the)
+        candidate's. Returns True and records `self.consumed`, the number of
+        candidate statements the copy occupies.
+
+        An inlined body's `return`/`throw` is a jump to the join, not a return
+        from the caller: the lifter expresses it by wrapping the body's rest in
+        the *other* branch of the guard (`if (guard) {} else { rest }`), so a
+        template `if (c) { return } REST` corresponds to a candidate conditional
+        whose one branch is empty and whose other branch holds `REST`."""
+        saved_defined = set(self.defined)
+        saved_env = dict(self.locals_env)
+        saved_events = list(self.events)
+        ok, consumed = self._seq(template_stmts, cand_stmts, 0, 0)
+        if not ok:
+            self.defined = saved_defined
+            self.locals_env = saved_env
+            self.events = saved_events
+            return False
+        self.consumed = consumed
+        return True
+
+    def _seq(
+        self, tstmts: List[IRStatement], cstmts: List[IRStatement], ti: int, ci: int
+    ) -> Tuple[bool, int]:
+        while ti < len(tstmts):
+            p = tstmts[ti]
+            if ci >= len(cstmts):
+                return False, 0
+            # A guard whose one branch just exits the inlined body.
+            exit_form = self._early_exit(p)
+            if exit_form is not None:
+                matched = self._match_guard_exit(p, exit_form, tstmts[ti + 1 :], cstmts[ci:])
+                if matched is not None:
+                    return True, ci + matched
+                # Otherwise fall through to ordinary conditional matching.
+            if isinstance(p, IRBlock):
+                if not self.stmt(p, cstmts[ci]):
+                    return False, 0
+            elif not self.stmt(p, cstmts[ci]):
+                return False, 0
+            ti += 1
+            ci += 1
+        return True, ci
+
+    @staticmethod
+    def _early_exit(stmt: IRStatement) -> Optional[Tuple[bool, bool]]:
+        """If `stmt` is `if (c) { return/throw } else {}` (or the mirror), return
+        (which_side_exits, exits_with_value?) — actually (true_exits, false_exits)
+        restricted to one side exiting and the other empty."""
+        if not isinstance(stmt, IRConditional):
+            return None
+        t_empty = not stmt.true_block.statements
+        f_empty = not stmt.false_block.statements
+        t_exit = _all_terminators(stmt.true_block.statements)
+        f_exit = _all_terminators(stmt.false_block.statements)
+        if t_exit and f_empty and not t_empty:
+            return (True, False)
+        if f_exit and t_empty and not f_empty:
+            return (False, True)
+        return None
+
+    def _match_guard_exit(
+        self, guard: IRConditional, form: Tuple[bool, bool], rest: List[IRStatement], cstmts: List[IRStatement]
+    ) -> Optional[int]:
+        """Match `guard` + `rest` against one candidate conditional that wraps
+        `rest` in the branch opposite the exit. Returns candidate statements
+        consumed (always 1) or None."""
+        if not cstmts or not isinstance(cstmts[0], IRConditional):
+            return None
+        t = cstmts[0]
+        true_exits, _ = form
+        # The candidate's branch holding `rest` corresponds to the template's
+        # EMPTY side; its empty side corresponds to the exit side.
+        rest_block = t.false_block if true_exits else t.true_block
+        empty_block = t.true_block if true_exits else t.false_block
+        if empty_block.statements:
+            return None
+        # Condition polarity: the candidate's condition must select the same
+        # edge — `if (c) {} else {rest}` and template `if (c) {exit}` agree when
+        # c is the same; `if (!c) {rest} else {}` agrees when inverted. Try both.
+        for need_inv in (False, True):
+            saved = set(self.defined)
+            env = dict(self.locals_env)
+            events = list(self.events)
+            cond_ok = self._inverted(guard.condition, t.condition) if need_inv else self.node(
+                guard.condition, t.condition
+            )
+            if cond_ok and self._seq(rest, rest_block.statements, 0, 0)[0]:
+                return 1
+            self.defined = saved
+            self.locals_env = env
+            self.events = events
+        return None
+
+    def stmt(self, p: IRStatement, t: Any) -> bool:
+        """Match one template statement against one candidate statement."""
+        if t is None or type(p) is not type(t):
+            return False
+        if isinstance(p, IRBlock):
+            return self._seq(p.statements, t.statements, 0, 0)[0]
+        if isinstance(p, IRConditional):
+            return self.conditional(p, t)
+        if isinstance(p, IRAssign):
+            if isinstance(p.target, IRLocal):
+                # The value is computed before the store: match it while the
+                # target register still reads as its previous (parameter) value.
+                if not self.node(p.expr, t.expr):
+                    return False
+                # Definition of an internal temporary (or a rewritten parameter):
+                # the candidate's target must be a local we can bind this reg to.
+                if not self._define(p.target, t.target):
+                    return False
+                self.defined.add(p.target.reg_idx)
+                return True
+            if not self.node(p.target, t.target):
+                return False
+            return self.node(p.expr, t.expr)
+        if isinstance(p, (IRReturn, IRThrow)):
+            return self.node(p.value, t.value)
+        if isinstance(p, IRTrace):
+            return self.node(p.msg, t.msg) and len(p.extra_args) == len(t.extra_args) and all(
+                self.node(a, b) for a, b in zip(p.extra_args, t.extra_args)
+            )
+        if isinstance(p, IRRefSet):
+            return self.node(p.ref, t.ref) and self.node(p.value, t.value)
+        # IRExpression used as a statement (a call whose result is discarded).
+        return isinstance(p, IRExpression) and self.node(p, t)
+
+    def conditional(self, p: IRConditional, t: IRConditional) -> bool:
+        """Match `if` statements. Besides the same orientation, the candidate's
+        guard may be the template's condition negated with the branches swapped
+        (the lifter picks branch polarity from jump layout, which an inlined
+        body's internal jumps don't preserve)."""
+        saved = set(self.defined)
+        if self.node(p.condition, t.condition):
+            true_defined = set(self.defined)
+            false_defined = set(self.defined)
+            self.defined = set(true_defined)
+            ok_t = self._seq(p.true_block.statements, t.true_block.statements, 0, 0)[0]
+            self.defined = set(false_defined)
+            ok_f = self._seq(p.false_block.statements, t.false_block.statements, 0, 0)[0]
+            if ok_t and ok_f:
+                # Registers defined on BOTH branches (or before the `if`) stay
+                # defined after the join; one written on only one path is not
+                # live on the other.
+                self.defined = saved | (true_defined & false_defined)
+                return True
+        self.defined = saved
+        inv = self._inverted(p.condition, t.condition)
+        if not inv:
+            return False
+        true_defined = set(self.defined)
+        false_defined = set(self.defined)
+        self.defined = set(true_defined)
+        ok_t = self._seq(p.true_block.statements, t.false_block.statements, 0, 0)[0]
+        self.defined = set(false_defined)
+        ok_f = self._seq(p.false_block.statements, t.true_block.statements, 0, 0)[0]
+        if ok_t and ok_f:
+            self.defined = saved | (true_defined & false_defined)
+            return True
+        self.defined = saved
+        return False
+
+    def _inverted(self, p: IRExpression, t: IRExpression) -> bool:
+        """Whether `t` is `not p` (or `p` with operands/operands swapped)."""
+        if isinstance(t, IRBoolExpr) and t.op == IRBoolExpr.CompareType.NOT:
+            return self.node(p, t.left)
+        if (
+            isinstance(p, IRBoolExpr)
+            and isinstance(t, IRBoolExpr)
+            and p.left is not None
+            and p.right is not None
+            and t.left is not None
+            and t.right is not None
+        ):
+            swapped = _SWAPPED.get(p.op)
+            if swapped == t.op and self.node(p.left, t.right) and self.node(p.right, t.left):
+                return True
+            # Same operand order, complementary operator: only exact on non-float
+            # comparisons (see `_flipped_ok`).
+            if _flipped_ok(p, t) and self.node(p.left, t.left) and self.node(p.right, t.right):
+                return True
+        return False
+
+    def _define(self, p: IRLocal, t: Any) -> bool:
+        """Bind template register `p.reg_idx` to candidate target `t` (a local)."""
+        reg = p.reg_idx
+        if reg is None or not isinstance(t, IRLocal) or t.reg_idx is None or t.web is not None:
+            return False
+        bound = self.locals_env.get(reg)
+        if bound is not None:
+            return bound.same_register(t)
+        if not _assignable(self.code, t.get_type(), p.get_type()):
+            return False
+        self.locals_env[reg] = t
+        return True
+
+
     def _bind(self, index: int, t: Any) -> bool:
         if not isinstance(t, IRExpression):
             return False
@@ -817,6 +1216,23 @@ class _Match:
             else:
                 last = event
         return True
+
+
+def _all_terminators(statements: List[IRStatement]) -> bool:
+    """Every statement exits the inlined body (return/throw), possibly nested
+    in conditionals — the shape `if (c) return` takes when the lifter keeps both
+    edges."""
+    if not statements:
+        return False
+    for s in statements:
+        if isinstance(s, (IRReturn, IRThrow)):
+            continue
+        if isinstance(s, IRConditional) and _all_terminators(s.true_block.statements) and _all_terminators(
+            s.false_block.statements
+        ):
+            continue
+        return False
+    return True
 
 
 def _effectful(expr: IRExpression) -> bool:
@@ -882,21 +1298,31 @@ class IRInlineCallRecovery(TraversingIROptimizer):
 
     def _statement_call(self, stmts: List[IRStatement], i: int) -> Optional[Tuple[IRStatement, int]]:
         for template in self.index.statements.get(_node_key(stmts[i]), ()):
-            n = len(template.statements)
-            if template.findex() == self.own or i + n > len(stmts):
+            if template.findex() == self.own:
                 continue
             match = _Match(self.func.code, template)
-            if all(match.node(p, t) for p, t in zip(template.statements, stmts[i : i + n])) and self._accept(
-                match, stmts[i : i + n]
-            ):
-                call = self._call(match)
-                call.adopt(*stmts[i : i + n])
-                return call, n
+            window = stmts[i :]
+            if not match.seq(template.statements, window):
+                continue
+            # How many candidate statements the match consumed: seq matched a
+            # prefix of `window`; recover the count by re-walking is fragile, so
+            # seq returns it via the match object.
+            span = match.consumed
+            if span is None or span <= 0:
+                continue
+            nodes = stmts[i : i + span]
+            if not self._accept(match, nodes):
+                continue
+            call = self._call(match)
+            call.adopt(*nodes)
+            return call, span
         return None
 
     def _rewrite_children(self, node: IRStatement) -> None:
         for name, value in vars(node).items():
-            if (
+            if isinstance(value, IRBlock):
+                self.visit_block(value)
+            elif (
                 name == "target"
                 and isinstance(node, IRAssign)
                 and isinstance(value, (IRField, IRArrayAccess))
