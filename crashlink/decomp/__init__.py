@@ -138,6 +138,7 @@ from .opt.strings import (
 from .opt.arrays import (
     IRNativeArrayAllocOptimizer,
     IRArrayObjWrapperOptimizer,
+    IRNativeArrayLiteralOptimizer,
     IRNativeMapAllocOptimizer,
     IRArrayPatternOptimizer,
 )
@@ -175,6 +176,7 @@ __all__ = [
     "IRArrayLiteral",
     "IRArrayObjWrapperOptimizer",
     "IRArrayPatternOptimizer",
+    "IRNativeArrayLiteralOptimizer",
     "IRBlock",
     "IRBlockFlattener",
     "IRBoolExpr",

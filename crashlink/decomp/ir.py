@@ -1171,6 +1171,11 @@ class IRField(IRExpression):
         # Set when this field access is a method closure lifted from a
         # VirtualClosure opcode; see IRFunction._lift_ops_into_block.
         self.virtual_dispatch_fun: Optional["Function"] = None
+        # For a CallMethod/CallThis target: the function the method-table slot
+        # resolves to. Its declaring class is the receiver type that keeps the
+        # call virtual on recompile (a subclass-typed receiver would devirtualise
+        # a method the subclass does not override into a direct Call).
+        self.call_method_fun: Optional["Function"] = None
         # Set for a DynGet/DynSet: the compiler saw the receiver as Dynamic, whatever type its
         # register has (`var d:Dynamic = this` reads through `this` itself).
         self.dynamic = False
@@ -1383,6 +1388,11 @@ class IRCast(IRExpression):
         self.untyped = False
         # An UnsafeCast (not a SafeCast): the compiler read a Dynamic<T> as T, unchecked.
         self.unsafe = False
+        # A ToDyn/ToVirtual/ToInt/ToSFloat/ToUFloat conversion: a register move the
+        # compiler emits for a value it already knows has the target shape, never a
+        # runtime-checked SafeCast. Set by the IR builder; optimizers may rely on it
+        # being unable to throw.
+        self.coercion = False
         # The value type recovered for a map this casts out of Dynamic (see `recovery.typeargs`).
         self.map_value: Optional[str] = None
         # Set when this cast is a `ToUFloat` (unsigned int -> float): HL has no
