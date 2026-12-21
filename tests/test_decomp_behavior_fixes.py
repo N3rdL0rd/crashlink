@@ -267,3 +267,83 @@ class SwitchLoopNested {
         "SwitchLoopNested",
         tmp_path,
     )
+
+
+# --- bug 3: switch inside a while whose arms share a post-switch tail ---
+# `continue` inside a switch jumps to the loop header, bypassing the latch the
+# other arms merge at; the convergence search only inspected the first two
+# targets and found nothing, so each fall-through arm lifted the shared tail
+# (increment + println) into itself.
+
+
+def test_switch_in_while_tail(tmp_path):
+    _roundtrip(
+        """
+class SwitchWhileTail {
+    static function main() {
+        var i = 0;
+        var r = 0;
+        while (i < 6) {
+            switch (i % 3) {
+                case 0: r += 1;
+                case 1: r += 2;
+                default: r += 3;
+            }
+            i++;
+            Sys.println(r);
+        }
+    }
+}
+""",
+        "SwitchWhileTail",
+        tmp_path,
+    )
+
+
+def test_switch_in_while_continue(tmp_path):
+    _roundtrip(
+        """
+class SwitchWhileContinue {
+    static function main() {
+        var i = 0;
+        var r = 0;
+        while (i < 9) {
+            switch (i % 3) {
+                case 0: r += 1; i += 3; continue;
+                case 1: r += 2;
+                default: r += 3;
+            }
+            i++;
+            Sys.println(i + ":" + r);
+        }
+    }
+}
+""",
+        "SwitchWhileContinue",
+        tmp_path,
+    )
+
+
+def test_switch_in_while_break(tmp_path):
+    _roundtrip(
+        """
+class SwitchWhileBreak {
+    static function main() {
+        var i = 0;
+        var r = 0;
+        while (i < 6) {
+            switch (i % 3) {
+                case 0: if (r > 4) { break; }
+                case 1: r += 2;
+                default: r += 3;
+            }
+            i++;
+            Sys.println(r);
+        }
+        Sys.println("end " + r);
+    }
+}
+""",
+        "SwitchWhileBreak",
+        tmp_path,
+    )

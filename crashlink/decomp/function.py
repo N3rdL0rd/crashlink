@@ -3160,6 +3160,65 @@ class IRFunction:
             return branch_block
         return None
 
+    def _switch_loop_merge(self, node: CFNode, loop_ctx: _LoopContext) -> Optional[CFNode]:
+        """Post-switch continuation for a `Switch` lifted inside a loop.
+
+        A `continue` arm jumps straight to the loop header and never passes the node
+        the other arms merge at (the loop latch in a `while`, the increment block in a
+        `for`), so the ordinary two-target convergence search finds nothing and each
+        arm that does fall through lifts the shared tail for itself. The merge is the
+        node most arms can still reach before the header; arms that cannot reach it
+        end their iteration on their own (continue/break/return) and are lifted past
+        it safely because `_lift_loop_edge`/the bounded-region rule terminate them.
+        """
+        assert self.cfg is not None
+        header = loop_ctx.header
+        # Nodes each arm can reach before the header, and the top of the arm's
+        # loop-post-dominator chain: where that arm's iteration flow leaves the loop.
+        arm_reach: List[Tuple[CFNode, Dict[CFNode, int]]] = []
+        tops: Set[CFNode] = set()
+        lpdoms = self._loop_post_dominators(loop_ctx)
+        for target, _ in node.branches:
+            reach = self._shortest_distances(target, loop_ctx.nodes, {header})
+            arm_reach.append((target, reach))
+            top: Optional[CFNode] = target
+            seen: Set[CFNode] = set()
+            current = lpdoms.immediate(target)
+            while current is not None and current not in seen:
+                seen.add(current)
+                top = current
+                current = lpdoms.immediate(current)
+            # A trivial chain (the arm's only post-dominator is itself) means the arm
+            # leaves the iteration right after its own region: continue, break or return.
+            if top is not target and top in loop_ctx.nodes and top is not header:
+                tops.add(top)
+        # Candidates: every arm's exit top, plus nodes several arms reach (a merge the
+        # tops alone would miss when arms diverge again before the header).
+        reach_count: Dict[CFNode, int] = {}
+        for _, reach in arm_reach:
+            for reached in reach:
+                reach_count[reached] = reach_count.get(reached, 0) + 1
+        candidates = {
+            candidate
+            for candidate, count in reach_count.items()
+            if count > 1 or candidate in tops
+        }
+        candidates.discard(header)
+        candidates.discard(node)
+        best: Optional[CFNode] = None
+        best_key: Optional[Tuple[int, int, int]] = None
+        for candidate in candidates:
+            covered = [
+                (target, reach[candidate]) for target, reach in arm_reach if candidate in reach
+            ]
+            if not covered:
+                continue
+            # Prefer the merge more arms pass through, then the one nearest the arms.
+            key = (len(covered), -sum(dist for _, dist in covered), -candidate.base_offset)
+            if best_key is None or key > best_key:
+                best_key = key
+                best = candidate
+        return best
     def _only_returns(self, start: CFNode, loop_nodes: Set[CFNode]) -> bool:
         """Whether every path from `start` ends in a return or throw without re-entering `loop_nodes`:
         a branch out of a loop that is only a return, however many blocks it takes. Only a region
@@ -3499,6 +3558,14 @@ class IRFunction:
             # Merge where every case goes when there is such a node, and never past the
             # enclosing boundary.
             case_targets = tuple(target for target, _ in node.branches)
+            if loop_ctx is not None:
+                # Arms that `continue`/`break`/`return` bypass the merge the
+                # fall-through arms share; `_find_convergence_node` only sees the
+                # first two targets and finds nothing. `_switch_loop_merge` picks
+                # the node most arms still reach before the header.
+                merge = self._switch_loop_merge(node, loop_ctx)
+                if merge is not None:
+                    convergence_node = merge
             if loop_ctx is None:
                 post_dominator = cfg.immediate_post_dominators.get(node)
                 if post_dominator is not None and (
