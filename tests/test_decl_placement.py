@@ -4,7 +4,6 @@ that mentions it, inside the smallest braced scope holding all of its uses —
 not hoisted to the top of the method (which shifts every later register)."""
 
 import shutil
-from pathlib import Path
 
 import pytest
 

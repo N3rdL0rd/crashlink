@@ -1798,7 +1798,6 @@ def _sunk_child_scopes(stmt: IRStatement) -> List[Tuple[IRBlock, bool]]:
     if isinstance(stmt, IRConditional):
         out: List[Tuple[IRBlock, bool]] = []
         true_stmts = stmt.true_block.statements if stmt.true_block else []
-        false_stmts = stmt.false_block.statements if stmt.false_block else []
         # The renderer drops the `else` when the true branch always exits, and
         # renders the false statements at the *enclosing* level in that case —
         # so the false block is only a scope when it stays inside `else { }`.
