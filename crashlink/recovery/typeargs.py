@@ -531,7 +531,27 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                 r = parent[r]
             return r
 
+        def union(dst: int, src: int) -> None:
+            rd, rs = find(dst), find(src)
+            if rd == rs:
+                return
+            parent[rd] = rs
+            ad, as_ = alloc_elems.pop(rd, None), alloc_elems.pop(rs, None)
+            if ad is not None and as_ is not None:
+                if code.type_index_of(ad.definition) == code.type_index_of(as_.definition):
+                    alloc_elems[rs] = ad
+            elif ad is not None or as_ is not None:
+                alloc_elems[rs] = ad if ad is not None else as_
+
         evidence: Dict[int, Set[str]] = {}
+        # The Type each evidence name was read from, where the read kept one (a `Null<T>` boxed
+        # basic has none): the allocation's element type is authoritative only over subtypes.
+        evidence_types: Dict[int, Set[Type]] = {}
+        # The element type each array register's `alloc_array(T, n)` recorded, by union-find root:
+        # `[]`'s `T` is the declared element type (pushes only ever prove subtypes of it).
+        alloc_elems: Dict[int, Type] = {}
+        type_regs: Dict[int, Type] = {}
+        pending_alloc: Dict[int, Type] = {}
         nested: List[Tuple[int, int]] = []
         backing: Dict[int, int] = {}
         poisoned: Set[int] = set()
@@ -568,7 +588,7 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                     return ops[earlier]
             return None
 
-        def stored_name(reg: int, at: int) -> Optional[str]:
+        def stored_name(reg: int, at: int) -> Optional[Tuple[str, Optional[Type]]]:
             typ = func.regs[reg].resolve(code)
             annotation = element_name(typ)
             if annotation is not None:
@@ -577,7 +597,7 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                     trusted = writer is not None and writer.op == "UnsafeCast"
                     if typ.definition.super.value >= 0 and not trusted:
                         return None
-                return annotation
+                return annotation, typ
             if typ.kind.value == Type.Kind.DYN.value:
                 writer = last_writer(reg, at)
                 if writer is not None and writer.op == "ToDyn" and writer.df.get("src") is not None:
@@ -588,8 +608,19 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                         Type.Kind.F64.value,
                         Type.Kind.BOOL.value,
                     ):
-                        return "Null\u003c" + disasm._haxe_annotation(code, source) + "\u003e"
+                        return "Null\u003c" + disasm._haxe_annotation(code, source) + "\u003e", None
             return None
+
+        def add_evidence(reg: int, found: Tuple[str, Optional[Type]]) -> None:
+            name, typ = found
+            evidence.setdefault(reg, set()).add(name)
+            if typ is not None:
+                evidence_types.setdefault(reg, set()).add(typ)
+
+        def read_evidence(reg: int, at: int) -> None:
+            found = stored_name(reg, at)
+            if found is not None:
+                add_evidence(reg, found)
 
         def followed_conversion(at: int, reg: int) -> Optional[Opcode]:
             current = reg
@@ -621,13 +652,27 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                 # it, which names no element type: a declaration naming one would not accept it.
                 if not _from_std_array_code(code, op):
                     poisoned.add(written.value)
-            if name == "Mov":
+            if name == "Type":
+                type_regs[df["dst"].value] = df["ty"].resolve(code)
+            elif name == "Mov":
                 if (
                     regs[df["dst"].value] in array_types
                     and regs[df["src"].value] in array_types
                     and df["dst"].value not in reused
                 ):
-                    parent[find(df["dst"].value)] = find(df["src"].value)
+                    union(df["dst"].value, df["src"].value)
+            elif (
+                name == "Call2"
+                and "fun" in df
+                and isinstance(code.fn(df["fun"].value), Native)
+                and code.fn(df["fun"].value).name.resolve(code) == "alloc_array"
+                and df["arg0"].value in type_regs
+            ):
+                pending_alloc[df["dst"].value] = type_regs[df["arg0"].value]
+            elif name == "Call1" and df.get("arg0") is not None and df["arg0"].value in pending_alloc:
+                elem = pending_alloc.pop(df["arg0"].value)
+                if regs[df["dst"].value] in array_types:
+                    alloc_elems[df["dst"].value] = elem
             elif name == "Field" and regs[df["obj"].value] in array_types:
                 owner = code.types[regs[df["obj"].value]].definition
                 if isinstance(owner, Obj) and _field_name(code, owner, df["field"].value) == "array":
@@ -648,7 +693,7 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
             elif name == "SetArray" and df["array"].value in backing:
                 stored = stored_name(df["src"].value, index)
                 if stored is not None:
-                    evidence.setdefault(backing[df["array"].value], set()).add(stored)
+                    add_evidence(backing[df["array"].value], stored)
             elif name is not None and name.startswith("Call") and "fun" in df:
                 args = _call_args(op)
                 if args and regs[args[0]] in array_types:
@@ -662,7 +707,7 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                     if value_at is not None:
                         stored = stored_name(value_at, index)
                         if stored is not None:
-                            evidence.setdefault(args[0], set()).add(stored)
+                            add_evidence(args[0], stored)
                     elif cname in ("hl.types.ArrayObj.pop", "hl.types.ArrayObj.shift") and "dst" in df:
                         follow = followed_conversion(index, df["dst"].value)
                         if follow is not None and follow.op != "SafeCast":
@@ -687,14 +732,63 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                 if names is not None and len(names) == 1:
                     evidence.setdefault(outer, set()).add(f"Array<{next(iter(names))}>")
             solved = solve()
-        for reg in list(parent):
-            names_here: Optional[Set[str]] = solved.get(find(reg))
-            if (
-                names_here is not None
-                and len(names_here) == 1
-                and regs[reg] in array_types
-                and find(reg) not in unrefinable
+
+        def alloc_annotation(elem: Type) -> Optional[str]:
+            """The element type `alloc_array(T, n)` recorded, as an annotation, when it names one."""
+            if elem.kind.value in (Type.Kind.DYN.value, Type.Kind.VOID.value):
+                return None
+            if isinstance(elem.definition, Obj) and elem.definition.name.resolve(code) in (
+                "hl.types.ArrayObj",
+                "hl.types.ArrayDyn",
             ):
+                return None
+            annotation = disasm._haxe_annotation(code, elem)
+            return None if annotation == "Dynamic" else annotation
+
+        def is_subtype(sub: Type, sup: Type) -> bool:
+            """`sub`'s class chain contains `sup` (pushes only ever prove subtypes of the declared element)."""
+            sub_def, sup_def = sub.definition, sup.definition
+            if not (isinstance(sub_def, Obj) and isinstance(sup_def, Obj)):
+                return sub_def is sup_def
+            seen: Set[int] = set()
+            current: Optional[Obj] = sub_def
+            while current is not None and id(current) not in seen:
+                if current is sup_def:
+                    return True
+                seen.add(id(current))
+                sup_ref = current.super
+                nxt = sup_ref.resolve(code).definition if sup_ref.value >= 0 else None
+                current = nxt if isinstance(nxt, Obj) else None
+            return False
+
+        for reg in list(parent):
+            root = find(reg)
+            if regs[reg] not in array_types or root in unrefinable:
+                continue
+            alloc = alloc_elems.get(root)
+            alloc_ann = alloc_annotation(alloc) if alloc is not None else None
+            names_here = solved.get(root)
+            if alloc_ann is not None:
+                # `alloc_array(T, n)`'s `T` is the declared element type: every pushed or stored
+                # value is a subtype of it, so it is authoritative whenever the evidence agrees
+                # (or is silent). Evidence that is not a subtype of it contradicts and wins.
+                items: Set[Tuple[str, Optional[Type]]] = set()
+                for member, names in evidence.items():
+                    if find(member) == root:
+                        types_here = evidence_types.get(member, set())
+                        for name in names:
+                            items.add((name, next(iter(types_here)) if len(types_here) == 1 else None))
+                if alloc is not None and all(
+                    name == alloc_ann
+                    or (
+                        typ is not None
+                        and (is_subtype(typ, alloc) or alloc_annotation(typ) == alloc_ann)
+                    )
+                    for name, typ in items
+                ):
+                    result[(func.findex.value, reg)] = alloc_ann
+                    continue
+            if names_here is not None and len(names_here) == 1:
                 result[(func.findex.value, reg)] = next(iter(names_here))
     return result
 

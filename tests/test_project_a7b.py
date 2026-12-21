@@ -39,3 +39,106 @@ def test_unshadow_captures_keeps_type_annotation_names() -> None:
     assert "var duration: Null<Float>" in out
     # The shadowing local and its reads are renamed; the member access is not.
     assert "var duration_:Int" in out or "var duration_ :Int" in out or "duration_" in out
+
+
+# --- empty-array literal ascription -------------------------------------------
+
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Dict, Tuple
+
+from crashtest.behavior import resolve_hl_runtime
+from .test_arrays2 import roundtrip
+
+
+def _program_output(text: str) -> str:
+    """Program output without the hlmod runtime's plumbing lines (timings, hashes)."""
+    return "\n".join(
+        line for line in text.splitlines() if not line.startswith("[hlmod]") and "SHA256:" not in line
+    )
+
+
+ARRAY_SOURCE = """
+class Werewolf extends en.Entity {
+    public function new() { super.new(); }
+}
+class en_Entity {}
+class Main {
+    static function main() {
+        var xs:Array<Werewolf> = [];
+        for (e in [new Werewolf()]) xs.push(e);
+        Sys.println(xs.length);
+    }
+}
+"""
+
+
+def test_alloc_array_type_argument_is_the_declared_element_type(tmp_path: Path) -> None:
+    """`var a:Array<Base> = []; a.push(new Sub())`: the `alloc_array(Base, 0)` names the
+    declared element type; the pushes only prove subtypes, so the declaration (and the
+    `[]` ascription) must say `Base`, not `Sub`."""
+    sources, original, rebuilt = roundtrip(
+        tmp_path,
+        """
+class Base { public function new() {} }
+class Sub extends Base { public function new() { super(); } }
+class Main {
+    static function main() {
+        var a:Array<Base> = [];
+        a.push(new Sub());
+        a.push(new Base());
+        Sys.println(a.length);
+    }
+}
+""",
+    )
+    assert _program_output(original) == _program_output(rebuilt)
+    text = "\n".join(sources.values())
+    assert "Array<Base>" in text
+    # The allocation's own type must survive: the recompiled image allocates `Base` too.
+    folder = tmp_path / "project"
+    rebuilt_image = folder / "out.hl"
+    from crashlink import Bytecode as _BC
+
+    code = _BC.from_path(str(rebuilt_image))
+    code.map_statics()
+    found = False
+    for func in code.functions:
+        for op in func.ops:
+            if op.op == "Call2" and "fun" in op.df:
+                try:
+                    fun = op.df["fun"].resolve(code)
+                except Exception:
+                    continue
+                if type(fun).__name__ == "Native" and fun.name.resolve(code) == "alloc_array":
+                    for earlier in reversed(func.ops[: func.ops.index(op)]):
+                        d = earlier.df.get("dst")
+                        if d is not None and d.value == op.df["arg0"].value and earlier.op == "Type":
+                            ty = earlier.df["ty"].resolve(code)
+                            name = getattr(ty.definition, "name", None)
+                            if name is not None and name.value and name.resolve(code) == "Base":
+                                found = True
+    assert found
+
+
+def test_sub_typed_array_keeps_sub_element_type(tmp_path: Path) -> None:
+    """`var a:Array<Sub> = []` with only `Sub` evidence stays `Array<Sub>`: the alloc
+    argument is `Sub` itself, not a supertype."""
+    sources, original, rebuilt = roundtrip(
+        tmp_path,
+        """
+class Base { public function new() {} }
+class Sub extends Base { public function new() { super(); } }
+class Main {
+    static function main() {
+        var a:Array<Sub> = [];
+        a.push(new Sub());
+        Sys.println(a.length);
+    }
+}
+""",
+    )
+    assert _program_output(original) == _program_output(rebuilt)
+    text = "\n".join(sources.values())
+    assert "Array<Sub>" in text
