@@ -2336,8 +2336,11 @@ class IRNativeArrayLiteralOptimizer(TraversingIROptimizer):
             # evaluated in order, so hoisting it into the literal is safe.
             return any(IRNativeArrayLiteralOptimizer._has_side_effects(a) for a in expr.args)
         if isinstance(expr, IRCast):
-            # Upcasts/unchecked casts and ToXxx coercions are free; a checked
-            # SafeCast can throw.
+            # Upcasts/unchecked casts and ToXxx coercions are free as casts, but
+            # the wrapped expression is still evaluated; a checked SafeCast can
+            # throw on top of that.
+            if IRNativeArrayLiteralOptimizer._has_side_effects(expr.expr):
+                return True
             if expr.unsafe or expr.coercion:
                 return False
             return expr.expr.get_type().kind.value != expr.get_type().kind.value
