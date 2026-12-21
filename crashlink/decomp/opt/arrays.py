@@ -2290,7 +2290,7 @@ class IRNativeArrayLiteralOptimizer(TraversingIROptimizer):
         # local they read is rewritten in between.
         literal_values = [values[i] for i in range(size)]
         for j, val in zip(store_idx, literal_values):
-            if self._has_side_effects(val):
+            if self._has_side_effects(val) or not self._is_literal_row(val):
                 return None
             deps: Set[IRLocal] = set()
             self._collect(val, deps)
@@ -2347,6 +2347,17 @@ class IRNativeArrayLiteralOptimizer(TraversingIROptimizer):
         if isinstance(expr, (IRLocal, IRConst)):
             return False
         return True
+
+    @classmethod
+    def _is_literal_row(cls, expr: IRExpression) -> bool:
+        """A schema-table element must be a freshly built structure literal —
+        possibly wrapped in a coercion cast — not a pre-existing local, field or
+        computed value. Folding `[lit, var31]` would change the literal's element
+        type inference and the order the temps are read at, which does not
+        recompile to the original shape."""
+        while isinstance(expr, IRCast):
+            expr = expr.expr
+        return isinstance(expr, (IRObjectLiteral, IREnumConstruct))
 
     def _collect(self, expr: IRExpression, out: Set[IRLocal]) -> None:
         if isinstance(expr, IRLocal):

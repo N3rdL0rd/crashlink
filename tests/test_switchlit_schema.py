@@ -74,6 +74,30 @@ class Schema {
     assert equivalent(code, func, code2, func2)
 
 
+def test_native_array_table_with_local_element_does_not_fold(tmp_path: Path) -> None:
+    # An element that is a pre-existing local (a struct temp filled field by
+    # field) is not a literal row: folding would change element-type inference
+    # and recompile to different opcodes, so the imperative form must remain.
+    source = """
+class SchemaL {
+    static function main() {}
+    static function schema():Array<{ var name:String; var opt:Bool; var type:Int; }> {
+        var row:{ var name:String; var opt:Bool; var type:Int; } = { name: "t", opt: false, type: 0 };
+        row.type = 9;
+        var t: hl.NativeArray<{ var name:String; var opt:Bool; var type:Int; }> = new hl.NativeArray<{ var name:String; var opt:Bool; var type:Int; }>(2);
+        t[0] = { name: "a", opt: false, type: 1 };
+        t[1] = row;
+        return cast hl.types.ArrayObj.alloc(t);
+    }
+}
+"""
+    original = _compile(source, tmp_path, "SchemaL")
+    code, func = _schema_function(original, "SchemaL")
+    decompiled = pseudo(IRFunction(code, func))
+    assert "NativeArray" in decompiled
+    assert "ArrayObj.alloc" in decompiled
+
+
 def test_native_array_schema_table_with_enum_fields(tmp_path: Path) -> None:
     source = """
 enum PT { PInt; PFloat; PObj(a:Array<Dynamic>); }
