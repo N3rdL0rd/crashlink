@@ -126,6 +126,7 @@ from .opt.strings import (
 )
 from .opt.chains import IRChainAssignFolder
 from .opt.castcheck import IRCastCheckRecovery, IRDowncastRecovery
+from .opt.dynclosures import IRDynamicClosureAdapterFold
 from .opt.postinc import IRPostIncrementRecovery
 from .opt.strings import IRStringAllocInliner
 from .opt.pos import IRPosInfosFolder
@@ -472,6 +473,7 @@ class IRFunction:
                 IRPosInfosFolder(self),
                 IRPostIncrementRecovery(self),
                 IRCastCheckRecovery(self),
+                IRDynamicClosureAdapterFold(self),
                 IRTempAssignmentInliner(self, aggressive=False, move_into_reads=True, final=True),
             ]
             # Splice in plugin optimizers gated to this bytecode (see

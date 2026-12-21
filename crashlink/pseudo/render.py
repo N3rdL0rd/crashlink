@@ -1599,6 +1599,12 @@ def _render_expression(
         # A lambda reads its captured local when it runs; the closure bound the value when it was
         # made, so a later write to the local needs the `bind` form (a lambda would box the variable).
         stale = _written_after(expr, ir_function)
+        if getattr(expr, "prefer_function_form", False):
+            # An arrow would infer its types from the adapted signature and lose the Dynamic
+            # typing the adapter bridge needs; the `function` form keeps the declared types.
+            forced = _inline_block_closure(expr, obj_str, len(extra_args), code, ir_function)
+            if forced is not None:
+                return forced
         inline = None if stale else _inline_closure(expr, obj_str, len(extra_args), code, ir_function)
         if inline is not None:
             return inline

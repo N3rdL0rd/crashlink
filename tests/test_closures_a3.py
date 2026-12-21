@@ -171,3 +171,32 @@ class Main {
 """
     files, expected, actual = _roundtrip(tmp_path, source)
     assert actual == expected
+
+
+def test_dynamic_closure_adapters_fold_into_inline_functions(tmp_path: Path) -> None:
+    # `function(): Dynamic` / `function(Dynamic): Void` passed where a basic-typed
+    # function is expected arrive as a Dynamic closure plus a null-guarded adapter
+    # local each; the decompiler must fold them back so recompilation emits the
+    # same adapter pair, not a bare basic-typed closure.
+    source = """
+class Tweenie {
+    public function new() {}
+    public static function create_(tw:Tweenie, g:(Void->Float), s:((Float)->Void), ease:Int, from:Float, to:Float):Void {}
+    public static function terminate_(tw:Tweenie, g:(Void->Float), s:((Float)->Void)):Void {}
+}
+class Main {
+    public var alpha:Float = 0;
+    public var tw:Tweenie;
+    function new() { tw = new Tweenie(); }
+    function test():Void {
+        Tweenie.create_(this.tw, function(): Dynamic { return this.alpha; }, function(_setV: Dynamic): Void { this.alpha = cast(_setV, Float); }, 0, 0.0, 1.0);
+    }
+    static function main() { var m = new Main(); m.test(); }
+}
+"""
+    files, expected, actual = _roundtrip(tmp_path, source)
+    text = files["src/Main.hx"]
+    assert "Void -> Dynamic" not in text
+    assert "function(): Dynamic" in text
+    assert "function(_setV: Dynamic)" in text
+    assert actual == expected
