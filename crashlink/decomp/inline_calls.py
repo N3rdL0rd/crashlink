@@ -23,7 +23,7 @@ import weakref
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
 
 from ..core import Bytecode, Fun, Function, Obj, Opcode, Type, destaticify, fIndex, tIndex
 from ..stdlib.inline import is_std_inline
@@ -1543,6 +1543,38 @@ class _Match:
         return True
 
 
+def _stmt_exits(stmt: IRStatement) -> FrozenSet[str]:
+    """How control can leave `stmt`: "value" (return with a value), "plain"
+    (return without one), "throw", "fallthrough" (reaches the next statement)."""
+    if isinstance(stmt, IRReturn):
+        return frozenset({"value" if stmt.value is not None else "plain"})
+    if isinstance(stmt, IRThrow):
+        return frozenset({"throw"})
+    if isinstance(stmt, IRBlock):
+        return _seq_exits(stmt.statements)
+    if isinstance(stmt, IRConditional):
+        return _seq_exits(stmt.true_block.statements) | _seq_exits(stmt.false_block.statements)
+    return frozenset({"fallthrough"})
+
+
+def _seq_exits(statements: List[IRStatement]) -> FrozenSet[str]:
+    """The set of exits reachable by executing `statements` in order."""
+    exits: FrozenSet[str] = frozenset({"fallthrough"})
+    for stmt in statements:
+        if "fallthrough" not in exits:
+            break  # earlier statements already left on every path
+        exits = frozenset(e for e in exits if e != "fallthrough") | _stmt_exits(stmt)
+    return exits
+
+
+def _yields_value(statements: List[IRStatement]) -> bool:
+    """Whether every path through the body ends in `return <value>` or `throw`,
+    with at least one valued return: the recovered call's result is what the
+    copy's terminal statement produced, so the replacement must return it."""
+    exits = _seq_exits(statements)
+    return "value" in exits and exits <= {"value", "throw"}
+
+
 def _all_terminators(statements: List[IRStatement]) -> bool:
     """Every statement exits the inlined body (return/throw), possibly nested
     in conditionals — the shape `if (c) return` takes when the lifter keeps both
@@ -1640,6 +1672,14 @@ class IRInlineCallRecovery(TraversingIROptimizer):
                 continue
             call = self._call(match)
             call.adopt(*nodes)
+            if _yields_value(template.statements):
+                # The copy ended by returning the body's value (or throwing);
+                # a bare call statement would drop it. `return call` keeps
+                # both: a throw inside the callee propagates before the
+                # return completes.
+                ret = IRReturn(self.func.code, call)
+                ret.adopt(*nodes)
+                return ret, span
             return call, span
         return None
 

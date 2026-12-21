@@ -98,5 +98,58 @@ class TestRecomputeUseFolder(unittest.TestCase):
         self.assertIn("a - b < 0", body)
 
 
+CLAMP_SRC = """
+class InlineReturn {
+    // Multi-statement inline body ending in `return x`: the copy's terminal
+    // `return` must survive recovery as `return clamp(v)`, not a bare call.
+    public static inline function clamp(v:Float):Float {
+        var x:Float;
+        x = v < 0 ? 0. : (v > 1 ? 1. : v);
+        return x;
+    }
+    public static function h(v:Float):Float { return clamp(v); }
+    public static function main() { Sys.println(h(0.5) + h(3)); }
+}
+"""
+
+
+@unittest.skipUnless(_haxe_available(), "haxe not available")
+class TestInlineReturnRecovery(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="inline_return_")
+        src = Path(cls.tmp) / "InlineReturn.hx"
+        src.write_text(CLAMP_SRC)
+        hl = Path(cls.tmp) / "inline_return.hl"
+        env = dict(os.environ)
+        haxe_home = os.environ.get("HAXE_HOME")
+        if haxe_home:
+            env["HAXE_STD_PATH"] = os.path.join(haxe_home, "std")
+            env["PATH"] = os.path.join(haxe_home, env.get("PATH", ""))
+        r = subprocess.run(
+            [HAXE, "-hl", str(hl), "-main", "InlineReturn", "-cp", cls.tmp, "-dce", "no"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if r.returncode != 0 or not hl.exists():
+            raise unittest.SkipTest(f"haxe compile failed: {r.stderr[:400]}")
+        cls.code = Bytecode.from_path(str(hl))
+        cls.src = {
+            cls.code.full_func_name(f): pseudo(IRFunction(cls.code, f))
+            for f in cls.code.functions
+            if isinstance(f, Function)
+        }
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_inlined_body_return_is_preserved(self):
+        body = self.src["$InlineReturn.h"]
+        self.assertIn("return InlineReturn.clamp(v)", body)
+        self.assertNotIn("        InlineReturn.clamp(v);", body)
+
+
 if __name__ == "__main__":
     unittest.main()
