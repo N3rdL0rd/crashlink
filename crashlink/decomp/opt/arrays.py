@@ -2302,11 +2302,7 @@ class IRNativeArrayLiteralOptimizer(TraversingIROptimizer):
         # Nothing may write the array local itself after the alloc.
         for j in range(start + 1, use_j):
             s = stmts[j]
-            if (
-                isinstance(s, IRAssign)
-                and isinstance(s.target, IRLocal)
-                and s.target.name == arr.name
-            ):
+            if isinstance(s, IRAssign) and isinstance(s.target, IRLocal) and s.target.name == arr.name:
                 return None
 
         # Build the literal. Its container type is the alloc call's return so
