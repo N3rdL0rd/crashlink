@@ -2437,13 +2437,23 @@ def _render_expression(
             # then unboxed: the read is a conversion of its own, which a `T` context would skip.
             inner = _spell_dynamic_cast(boxed, inner, code)
         if target_name == "I32" and source_name in {"F32", "F64"}:
-            return f"Std.int({inner})"
+            if expr.coercion or expr.unsafe:
+                # ToInt (Std.int's conversion) or an unchecked cast: `Std.int` re-emits it.
+                return f"Std.int({inner})"
+            # SafeCast F32/F64->I32 is the run-time `cast(e, Int)`; `Std.int` would
+            # compile to ToInt (or fold a literal to an Int constant).
+            return f"cast({inner}, Int)"
         if target_name in ("F32", "F64") and source_name == "I32" and isinstance(expr.expr, IRConst):
-            # A bare integer literal stays an Int wherever it is boxed (a Dynamic parameter);
-            # the ascription makes it a Single. For a Float it is the run-time widening the
-            # compiler makes of a literal it was not told is a Float (a constant given as one
-            # is folded): `f(2)` loads the Float directly, `f(cast 2)` widens an Int (an ascription would also fix a type variable to Float).
-            return f"({inner} : Single)" if target_name == "F32" else f"cast {inner}"
+            if expr.coercion:
+                # ToSFloat/ToUFloat of an integer literal: the ascription re-emits the
+                # widening (`(3 : Float)` -> ToSFloat); `cast 3` would box the Int as-is.
+                return f"({inner} : Single)" if target_name == "F32" else f"({inner} : Float)"
+            if not expr.unsafe:
+                # SafeCast I32->F32/F64: only the typed `cast(e, T)` re-emits the SafeCast;
+                # `cast 3` compiles to a bare ToDyn of the Int and `(: Single)` to ToSFloat.
+                haxe_name = "Single" if target_name == "F32" else "Float"
+                return f"cast({inner}, {haxe_name})"
+            return f"cast {inner}"
         if target_name == "I32" and source_name == "I64":
             # `Int64.low` of an inlined std call: the cast truncates to the low 32 bits.
             return f"{inner}.toInt()" if re.fullmatch(r"\w+", strip(inner)) else f"({inner} : hl.I64).toInt()"
