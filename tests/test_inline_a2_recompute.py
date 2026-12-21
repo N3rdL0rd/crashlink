@@ -4,7 +4,6 @@ reassignment of the temp or of anything the expression reads."""
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
