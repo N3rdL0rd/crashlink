@@ -5610,6 +5610,9 @@ class IRTypedCatchOptimizer(IROptimizer):
         self._catch_all: Optional[List[IRStatement]] = None
         arms: List[Tuple[Type, IRBlock]] = []
         unwrap_arms: List[Tuple[Type, IRBlock]] = []
+        direct = self._restore_direct_checks(tc, e, stmts)
+        if direct is not None:
+            return direct
         consumed = self._parse_check_chain(stmts, 0, e, arms, unwrap_arms)
         if consumed is None or not arms:
             return []
@@ -5654,6 +5657,166 @@ class IRTypedCatchOptimizer(IROptimizer):
         tc.catch_block = first_body
         tc.extra_catches = [clause for clause in clauses[1:] if clause is not None]
         return list(stmts[consumed:])
+
+    # --- direct `BaseType.check` lowering (no ValueException unwrap) --------
+    #
+    # Older Haxe targets throw the Dynamic value itself, so the catch dispatch is
+    # just `t = BaseType.check(C, e); if (t) ARM else NEXT` per typed clause,
+    # ending in `throw e` or the `catch (e:Dynamic)` body. There is no
+    # ValueException arm to cross-check, and clause bodies read the caught value
+    # as `cast(e, C)` (the SafeCast/UnsafeCast the compiler emitted for the
+    # binding), which the clause binding replaces.
+
+    def _restore_direct_checks(
+        self, tc: IRTryCatch, e: IRLocal, stmts: List[IRStatement]
+    ) -> Optional[List[IRStatement]]:
+        """Restore `catch (e:C)` clauses from the direct-check lowering.
+        Returns the continuation statements to splice after the try/catch, or
+        None when `stmts` is not that shape."""
+        parsed = self._parse_direct_chain(stmts, e)
+        if parsed is None or not parsed[0]:
+            return None
+        clauses, catch_all, consumed = parsed
+        # The unwrap lowering also opens with native `X.check(e)` arms; its
+        # ValueException arm and isOfType sub-chain must not be mistaken for
+        # typed clauses / a catch-all body.
+        if any(
+            self._type_name(self._instance_type(typ)) in ("haxe.ValueException", "haxe.Exception")
+            for typ, _ in clauses
+        ) or (catch_all is not None and self._contains_type_dispatch(catch_all, e)):
+            return None
+        built: List[Tuple[IRLocal, IRBlock]] = []
+        for typ, body in clauses:
+            clause = self._make_direct_clause(typ, body, e)
+            if clause is None:
+                return None
+            built.append(clause)
+        if catch_all is not None:
+            # No ValueException wrapper exists in this lowering: the catch
+            # register *is* the Dynamic value the catch-all clause binds, so the
+            # clause local is `e` itself and body references stay valid.
+            dyn = next(
+                (i for i, t in enumerate(self.func.code.types) if t.kind.value == Type.Kind.DYN.value),
+                None,
+            )
+            if dyn is None:
+                return None
+            catch_all_local = IRLocal("e", tIndex(dyn), self.func.code)
+            catch_all_block = IRBlock(self.func.code)
+            catch_all_block.statements = list(catch_all)
+            built.append((catch_all_local, catch_all_block))
+        tc.catch_local = built[0][0]
+        tc.catch_block = built[0][1]
+        tc.extra_catches = built[1:]
+        return list(stmts[consumed:])
+
+    def _parse_direct_chain(
+        self, stmts: List[IRStatement], e: IRLocal
+    ) -> Optional[Tuple[List[Tuple[Type, IRBlock]], Optional[List[IRStatement]], int]]:
+        """Match `t = check(C, e); if (t) ARM else NEXT` chains. Returns
+        (clauses, catch_all_body_or_None, consumed_count)."""
+        if len(stmts) < 2:
+            return None
+        matched = self._match_check_pair(stmts[0], stmts[1], e)
+        if matched is None:
+            return None
+        typ, _tname, arm, cond = matched
+        else_stmts = cond.false_block.statements
+        if len(else_stmts) == 1 and isinstance(else_stmts[0], IRThrow) and else_stmts[0].value is e:
+            return [(typ, arm)], None, 2
+        sub = self._parse_direct_chain(else_stmts, e)
+        if sub is not None:
+            sub_clauses, sub_all, _sub_consumed = sub
+            return [(typ, arm), *sub_clauses], sub_all, 2
+        # Anything else in the else is the `catch (e:Dynamic)` body; an empty
+        # else is an empty catch-all.
+        return [(typ, arm)], list(else_stmts), 2
+
+    def _make_direct_clause(
+        self, typ: Type, body: IRBlock, e: IRLocal
+    ) -> Optional[Tuple[IRLocal, IRBlock]]:
+        """Build one restored clause: bind the caught value to a local of `typ`
+        and rewrite the body's `cast(e, typ)` reads (and stray `e` reads) to it."""
+        inst = self._instance_type(typ)
+        stmts = list(body.statements)
+        # `v = cast(e, T)` / `v = e` as the first statement binds the caught value
+        # the way `_make_clause` does for the unwrap lowering.
+        source: Optional[IRLocal] = None
+        rest = stmts
+        if stmts:
+            first = stmts[0]
+            if isinstance(first, IRAssign) and isinstance(first.target, IRLocal):
+                expr = first.expr
+                inner = expr.expr if isinstance(expr, IRCast) else expr
+                if inner is e and (expr is e or self._cast_is_type(expr, inst)):
+                    source = first.target
+                    rest = stmts[1:]
+        # Cast nodes `cast(e, T)` where T is the caught type collapse to the
+        # binding; every other read of `e` becomes the binding too (a Dyn-typed
+        # read of an `e:Int` binding is impossible in valid source, and the
+        # binding is the closest faithful value).
+        strip: Set[int] = set()
+        stack: List[Any] = list(rest)
+        while stack:
+            node = stack.pop()
+            for child in node.get_children():
+                if isinstance(child, IRCast) and child.expr is e and self._cast_is_type(child, inst):
+                    strip.add(id(child))
+                stack.append(child)
+        if source is None and not strip and not any(self._references_local(s, e) for s in rest):
+            # The body never reads the caught value: bind `e` like the native path.
+            try:
+                idx = self.func.code.types.index(inst)
+            except ValueError:
+                return None
+            return IRLocal("e", tIndex(idx), self.func.code), body
+        names = {local.name for local in self.func.all_locals}
+        base = (source.name if source is not None and not source.name.startswith("var") else "caught")
+        name, suffix = base, 1
+        while name in names:
+            name = f"{base}{suffix}"
+            suffix += 1
+        binding = IRLocal(name, tIndex(self.func.code.types.index(inst)), self.func.code)
+        memo: Dict[int, Any] = {id(self.func.code): self.func.code, id(e): binding}
+        if source is not None:
+            memo[id(source)] = binding
+        memo.update({cid: binding for cid in strip})
+        for value in [
+            *self.func.code.types,
+            *self.func.code.functions,
+            *self.func.code.natives,
+            *self.func.all_locals,
+        ]:
+            memo.setdefault(id(value), value)
+        new_block = IRBlock(self.func.code)
+        new_block.statements = self.func._clone_value(rest, memo)
+        self.func.all_locals.append(binding)
+        return binding, new_block
+
+    def _contains_type_dispatch(self, stmts: List[IRStatement], e: IRLocal) -> bool:
+        """True when `stmts` still holds catch-dispatch plumbing: a `check`/
+        `isOfType` call or a `.value` unwrap read. Such a body is the unwrap
+        lowering's sub-chain, not a catch-all clause."""
+        stack: List[Any] = list(stmts)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, IRCall):
+                target = node.target
+                if isinstance(target, IRConst) and isinstance(target.value, Function):
+                    fname = self.func.code.partial_func_name(target.value)
+                    if fname == "check" or fname.endswith(".check") or "isOfType" in fname:
+                        return True
+            if self._is_value_field(node):
+                return True
+            stack.extend(node.get_children())
+        return False
+
+    def _cast_is_type(self, expr: IRExpression, typ: Type) -> bool:
+        """True when `expr` is an IRCast whose target is `typ` (by rendered name)."""
+        return (
+            isinstance(expr, IRCast)
+            and self._type_name(expr.get_type()) == self._type_name(typ)
+        )
 
     # --- dispatch-chain walkers -------------------------------------------
     #
