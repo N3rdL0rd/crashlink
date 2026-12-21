@@ -648,8 +648,14 @@ def _plan_declarations(
         if sunk_declarations is not None:
             if sunk_scopes is None:
                 sunk_scopes = _sunk_scopes(ir_func.block)
+            # Store the bare initialiser; the renderer writes ` = init` itself.
             _sunk_declaration(
-                ir_func.block, local_name, type_str, init, sunk_declarations, sunk_scopes
+                ir_func.block,
+                local_name,
+                type_str,
+                default_init,
+                sunk_declarations,
+                sunk_scopes,
             )
         else:
             output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str}{init};")
