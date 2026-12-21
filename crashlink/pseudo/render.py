@@ -659,6 +659,43 @@ def _writes_to(name: str, root: IRStatement) -> List[IRAssign]:
     return found
 
 
+def _literal_conforms_to(literal: IRObjectLiteral, target: Virtual, code: Bytecode) -> bool:
+    """Whether `literal` written under `target`'s expected type reproduces the structure the
+    compiler built it as (`literal.allocated`).
+
+    A literal typed by the structure it converts to takes each written field's type from that
+    structure and may leave out only fields the structure defaults (the nullable ones); a literal
+    built under `cast` inferred its fields from the values instead (`1` is Int, `null` is Dynamic),
+    which is exactly what the `cast` preserves."""
+    allocated = literal.allocated
+    if not isinstance(allocated, Virtual):
+        return False
+    target_fields = {f.name.resolve(code): f for f in target.fields}
+    for f in allocated.fields:
+        name = f.name.resolve(code)
+        expected = target_fields.get(name)
+        if expected is None or expected.type.value != f.type.value:
+            return False
+    written = {name for name, _ in literal.fields}
+    for name, f in target_fields.items():
+        if name not in written and f.type.resolve(code).kind.value in disasm._BASIC_KINDS:
+            return False
+    return True
+
+
+def _array_field_elem_type(expr: IRField, code: Bytecode) -> Optional[Type]:
+    """The element type an erased array field was recovered to hold, if any."""
+    try:
+        owner = expr.target.get_type().definition
+    except Exception:
+        return None
+    if isinstance(owner, Virtual):
+        return disasm.erased_array_slots(code).get(("field", id(owner), expr.field_name))
+    if isinstance(owner, Obj):
+        return code._global_field_elem_types.get((owner.name.resolve(code), expr.field_name))
+    return None
+
+
 def _cast_pushed(expr: IRCall, rendered: str, ir_function: Optional[IRFunction], code: Bytecode) -> str:
     """The value `array.push(value)` pushes, cast where it is a structure or object of another type than
     the array's elements: the structure's own signatures carry types the class's methods do not."""
@@ -669,8 +706,23 @@ def _cast_pushed(expr: IRCall, rendered: str, ir_function: Optional[IRFunction],
     declared_types = getattr(ir_function, "_local_types", {})
     if isinstance(into, IRField) and isinstance(pushed, IRObjectLiteral):
         # A literal pushed into an array field whose structure has more fields than the literal gives.
+        # One the field's element type accounts for needs no cast: it is built as that structure.
+        elem = _array_field_elem_type(into, code)
+        if (
+            elem is not None
+            and isinstance(elem.definition, Virtual)
+            and _literal_conforms_to(pushed, elem.definition, code)
+        ):
+            return rendered
         return f"cast {rendered}"
     if not isinstance(into, IRLocal) or not isinstance(pushed.get_type().definition, (Obj, Virtual)):
+        return rendered
+    if (
+        isinstance(pushed, IRObjectLiteral)
+        and into.array_elem_type is not None
+        and isinstance(into.array_elem_type.definition, Virtual)
+        and _literal_conforms_to(pushed, into.array_elem_type.definition, code)
+    ):
         return rendered
     declared_array = declared_types.get(into.name, "")
     element = declared_array[declared_array.index("<") + 1 : -1] if "<" in declared_array else ""
@@ -2255,6 +2307,15 @@ def _render_expression(
             # a bare Int would be boxed as one.
             return f"({_expression_to_haxe(widened.expr, code, ir_function)} : Float)"
         inner = _expression_to_haxe(expr.expr, code, ir_function)
+        if (
+            expr.is_unsigned
+            and target_name in ("F32", "F64")
+            and source_name == "I32"
+            and not strip(inner).startswith(("cast ", "(cast "))
+        ):
+            # `ToUFloat`: the source used `UInt` (HL keeps it in an I32 register), which
+            # converts to Float unsigned; a bare Int operand would recompile to `ToSFloat`.
+            return f"({inner} : UInt)"
         boxed = expr.expr
         if (
             (
@@ -2334,7 +2395,12 @@ def _render_expression(
         ):
             # The compiler built the literal as a structure of exactly its own fields, then
             # converted it to the structure the context wants. A literal under an expected
-            # structure is built dynamically instead, so only `cast` leaves it typed by itself.
+            # structure is built dynamically instead, so only `cast` leaves it typed by itself —
+            # unless the structure it was built as is the one the expected type would give it
+            # anyway (every written field at the target's own type, only defaulted fields left
+            # out), where the bare literal recompiles to the same two steps.
+            if _literal_conforms_to(expr.expr, target_def, code):
+                return inner
             return f"cast {inner}"
         if isinstance(target_def, Null) != isinstance(source_def, Null) or (
             isinstance(target_def, Null) and isinstance(source_def, Null)

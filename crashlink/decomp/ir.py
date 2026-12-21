@@ -1374,6 +1374,11 @@ class IRCast(IRExpression):
         self.unsafe = False
         # The value type recovered for a map this casts out of Dynamic (see `recovery.typeargs`).
         self.map_value: Optional[str] = None
+        # Set when this cast is a `ToUFloat` (unsigned int -> float): HL has no
+        # separate UInt, so the conversion itself is the only evidence the source
+        # used `UInt`; the source local's `is_unsigned` flag does not survive
+        # inlining, this one does.
+        self.is_unsigned: bool = False
 
     def get_type(self) -> Type:
         return self.target_type_idx.resolve(self.code)
