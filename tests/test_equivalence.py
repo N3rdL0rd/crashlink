@@ -403,8 +403,8 @@ def test_array_length_spellings_are_one_load(tmp_path: Path) -> None:
         return explain(code, func)
 
     for name in ("$Main.dyn", "$Main.objs", "$Main.ints"):
-        assert "load(ArraySize, I32)" in text(name), name
-    assert "load(Field, length, obj:Foo, I32)" in text("$Main.usr")
+        assert "load('ArraySize', 'I32')" in text(name), name
+    assert "load('Field', 'length', 'obj:Foo', 'I32')" in text("$Main.usr")
 
 
 def test_a_filled_enum_allocation_is_the_constructor(tmp_path: Path) -> None:
@@ -451,7 +451,7 @@ def test_a_private_module_type_is_its_public_spelling(tmp_path: Path) -> None:
     pub = build_full(tmp_path, "b", source(False))
     assert sig_named(priv, "$Main.f") == sig_named(pub, "$Main.f")
     cap = next(f for f in priv.functions if priv.full_func_name(f) == "$Main.cap")
-    assert "enum:__ClosureCtx, Ctx" in explain(priv, cap)
+    assert "'enum:__ClosureCtx', 'Ctx'" in explain(priv, cap)
 
 
 def test_a_private_type_is_not_merged_with_a_public_one_of_the_same_name(tmp_path: Path) -> None:
