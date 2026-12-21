@@ -75,6 +75,8 @@ from ..ir import (
     IREnumField,
     IRTernary,
     IRNullCoalesce,
+    IRPostIncrement,
+    IRPreIncrement,
 )
 
 from . import (
@@ -774,11 +776,251 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
             return None
         return const, value
 
+    @staticmethod
+    def _has_local(node: IRStatement, local: IRLocal) -> bool:
+        """Whether `local` occurs anywhere below `node` (DAG-safe)."""
+        stack: List[IRStatement] = [node]
+        seen: Set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            if isinstance(cur, IRLocal) and cur == local:
+                return True
+            stack.extend(cur.get_children())
+        return False
+
+    @classmethod
+    def _subst_local(
+        cls, expr: IRExpression, local: IRLocal, replacement: IRExpression
+    ) -> Optional[IRExpression]:
+        """`expr` with the reads of `local` replaced by `replacement`.
+
+        Returns the same object when `local` does not occur, a shallow-copied
+        node along the changed spine otherwise, and None when `local` sits in a
+        node kind this folder does not model — the caller then keeps the
+        statement form rather than risk a wrong substitution.
+        """
+        if expr == local:
+            return replacement
+        if not cls._has_local(expr, local):
+            return expr
+        if isinstance(expr, IRBoolExpr):
+            node = copy.copy(expr)
+            if expr.left is not None and cls._has_local(expr.left, local):
+                node.left = cls._subst_local(expr.left, local, replacement)
+                if node.left is None:
+                    return None
+            if expr.right is not None and cls._has_local(expr.right, local):
+                node.right = cls._subst_local(expr.right, local, replacement)
+                if node.right is None:
+                    return None
+            return node
+        if isinstance(expr, IRArithmetic):
+            node = copy.copy(expr)
+            if cls._has_local(expr.left, local):
+                new_left = cls._subst_local(expr.left, local, replacement)
+                if new_left is None:
+                    return None
+                node.left = new_left
+            if cls._has_local(expr.right, local):
+                new_right = cls._subst_local(expr.right, local, replacement)
+                if new_right is None:
+                    return None
+                node.right = new_right
+            node._cached_type = None
+            return node
+        if isinstance(expr, IRCall):
+            node = copy.copy(expr)
+            node.args = list(expr.args)
+            for pos, arg in enumerate(expr.args):
+                if cls._has_local(arg, local):
+                    new_arg = cls._subst_local(arg, local, replacement)
+                    if new_arg is None:
+                        return None
+                    node.args[pos] = new_arg
+            if expr.target is not None and cls._has_local(expr.target, local):
+                new_target = cls._subst_local(expr.target, local, replacement)
+                if new_target is None or not isinstance(new_target, (IRConst, IRLocal, IRField)):
+                    return None
+                node.target = new_target
+            return node
+        if isinstance(expr, (IRCast, IRNeg, IRNot, IRTypeOf, IRTypeKind)):
+            node = copy.copy(expr)
+            new_inner = cls._subst_local(expr.expr, local, replacement)
+            if new_inner is None:
+                return None
+            node.expr = new_inner
+            return node
+        if isinstance(expr, IRField):
+            node = copy.copy(expr)
+            if cls._has_local(expr.target, local):
+                new_target = cls._subst_local(expr.target, local, replacement)
+                if new_target is None:
+                    return None
+                node.target = new_target
+            return node
+        if isinstance(expr, IRArrayAccess):
+            node = copy.copy(expr)
+            if cls._has_local(expr.array, local):
+                new_array = cls._subst_local(expr.array, local, replacement)
+                if new_array is None:
+                    return None
+                node.array = new_array
+            if cls._has_local(expr.index, local):
+                new_index = cls._subst_local(expr.index, local, replacement)
+                if new_index is None:
+                    return None
+                node.index = new_index
+            return node
+        if isinstance(expr, IRTernary):
+            node = copy.copy(expr)
+            for attr in ("condition", "then_expr", "else_expr"):
+                child = getattr(expr, attr)
+                if cls._has_local(child, local):
+                    new_child = cls._subst_local(child, local, replacement)
+                    if new_child is None:
+                        return None
+                    setattr(node, attr, new_child)
+            return node
+        if isinstance(expr, IRNullCoalesce):
+            node = copy.copy(expr)
+            for attr in ("value", "default"):
+                child = getattr(expr, attr)
+                if cls._has_local(child, local):
+                    new_child = cls._subst_local(child, local, replacement)
+                    if new_child is None:
+                        return None
+                    setattr(node, attr, new_child)
+            return node
+        if isinstance(expr, (IRPostIncrement, IRPreIncrement)):
+            return None  # the place is not a value read this folder rewrites
+        return None
+
+    @classmethod
+    def _demorgan_or(cls, expr: IRExpression) -> List[IRExpression]:
+        """The operands of `!expr` as an OR chain: an AND tree flattens to its
+        inverted conjuncts, anything else to its own inversion."""
+        if isinstance(expr, IRBoolExpr) and expr.op == IRBoolExpr.CompareType.AND:
+            left = cls._demorgan_or(expr.left) if expr.left is not None else []
+            right = cls._demorgan_or(expr.right) if expr.right is not None else []
+            return left + right
+        if isinstance(expr, IRBoolExpr):
+            inverted = copy.copy(expr)
+            try:
+                inverted.invert()
+                return [inverted]
+            except DecompError:
+                pass
+        return [IRBoolExpr(expr.code, IRBoolExpr.CompareType.NOT, expr)]
+
+    def _temp_refcount(self, temp: IRLocal) -> int:
+        """Occurrences of `temp` in the whole function IR (reads and writes)."""
+        root = getattr(self.func, "block", None)
+        if root is None:
+            return -1
+        count = 0
+        stack: List[IRStatement] = [root]
+        seen: Set[int] = set()
+        while stack:
+            node = stack.pop()
+            # A local can be the same object reached through two parents (a
+            # shared continuation); count every occurrence, dedup only the
+            # containers that could cycle.
+            if isinstance(node, IRLocal):
+                if node == temp:
+                    count += 1
+                continue
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            stack.extend(node.get_children())
+        return count
+
+    def _bool_phi_return(self, stmts: List[IRStatement], i: int) -> Optional[Tuple[IRStatement, int]]:
+        """`if (G) { v = E; } else { return K; } return R(v);` -> `return !G || R(E)`.
+
+        A bool `||`/`&&` chain whose last operand contains an array read is lowered
+        with the read hoisted into a temp on the in-bounds arm; written out, the
+        chain's own short-circuit jumps are lost. Rebuilding `!G || R[E/v]` (or
+        `G && R[E/v]`, and the mirrored arm order) restores the expression the
+        jumps came from. `v` must be an anonymous temp occurring exactly twice —
+        its defining assign and the one read in the return — so nothing else can
+        observe the value the fold removes.
+        """
+        stmt = stmts[i]
+        assert isinstance(stmt, IRConditional)
+        code = self.func.code
+        nxt = stmts[i + 1] if i + 1 < len(stmts) else None
+        if nxt is None or not isinstance(nxt, IRReturn) or nxt.value is None:
+            return None
+        t, f = self._single(stmt.true_block), self._single(stmt.false_block)
+        for value_on_true, assign_arm, ret_arm in (
+            (True, t, f),
+            (False, f, t),
+        ):
+            if (
+                not isinstance(assign_arm, IRAssign)
+                or not isinstance(assign_arm.target, IRLocal)
+                or not isinstance(assign_arm.expr, IRExpression)
+                or not isinstance(ret_arm, IRReturn)
+                or ret_arm.value is None
+            ):
+                continue
+            const = self._bool_const(ret_arm.value)
+            if const is None:
+                continue
+            temp = assign_arm.target
+            if not re.fullmatch(r"var\d+", temp.name):
+                continue
+            ret_expr = nxt.value
+            if not self._is_bool(ret_expr):
+                continue
+            # The temp occurs as the assign target and once inside the return.
+            if self._temp_refcount(temp) != 2:
+                continue
+            substituted = self._subst_local(ret_expr, temp, assign_arm.expr)
+            if substituted is None or substituted is ret_expr:
+                continue
+            cond = stmt.condition
+            value = self._as_bool_expr(substituted)
+            if value_on_true:
+                # `G ? R' : K`
+                if const:
+                    # `G ? R' : true` == `!G || R'`; `!G` of an AND tree is its
+                    # inverted conjuncts OR-ed, which is the chain's own shape.
+                    parts = self._demorgan_or(cond)
+                    parts.append(value)
+                    combined: IRExpression = parts[0]
+                    for part in parts[1:]:
+                        combined = IRBoolExpr(code, IRBoolExpr.CompareType.OR, combined, part)
+                else:
+                    # `G ? R' : false` == `G && R'`
+                    combined = IRBoolExpr(code, IRBoolExpr.CompareType.AND, self._as_bool_expr(cond), value)
+            else:
+                # `G ? K : R'`
+                if const:
+                    # `G ? true : R'` == `G || R'`
+                    combined = IRBoolExpr(code, IRBoolExpr.CompareType.OR, self._as_bool_expr(cond), value)
+                else:
+                    # `G ? false : R'` == `!G && R'`
+                    parts = self._demorgan_or(cond)
+                    head: IRExpression = parts[0]
+                    for part in parts[1:]:
+                        head = IRBoolExpr(code, IRBoolExpr.CompareType.OR, head, part)
+                    combined = IRBoolExpr(code, IRBoolExpr.CompareType.AND, head, value)
+            return IRReturn(code, combined), 2
+        return None
+
     def _rewrite(self, stmts: List[IRStatement], i: int) -> Optional[Tuple[IRStatement, int]]:
         """The statement replacing `stmts[i]` and how many statements it spans."""
         stmt = stmts[i]
         assert isinstance(stmt, IRConditional)
         code = self.func.code
+        folded = self._bool_phi_return(stmts, i)
+        if folded is not None:
+            return folded
         t, f = self._single(stmt.true_block), self._single(stmt.false_block)
         nxt = stmts[i + 1] if i + 1 < len(stmts) else None
         if t is None:
