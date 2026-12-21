@@ -127,12 +127,18 @@ def compile_haxe(source: str, class_name: str, directory: Path) -> tuple[Path, s
 def normalize_positions(text: str, class_name: str, modules: tuple = ()) -> str:
     """Strip source positions that only encode the module's own layout.
 
-    The fixture is compiled from `tests/haxe/<Class>.hx` and the decompiled
-    program from `<Class>.hx` in a sandbox, and the decompiled source has its
-    own line numbering, so neither trace prefixes (`<Class>.hx:12: `) nor stack
-    frames (`Called from $C.main(<Class>.hx:12)`) are comparable. Everything
-    else — values, messages, frame order, function names — is.
+    The hlmod runtime (the HashLink build used for Dead Cells work) prints
+    `[hlmod] ...` progress lines to stdout, including a timing line that can
+    never match between runs; they are runtime plumbing, not program output.
     """
+    text = "\n".join(line for line in text.splitlines() if not line.startswith("[hlmod]")) + (
+        "\n" if text.endswith("\n") else ""
+    )
+    # The fixture is compiled from `tests/haxe/<Class>.hx` and the decompiled
+    # program from `<Class>.hx` in a sandbox, and the decompiled source has its
+    # own line numbering, so neither trace prefixes (`<Class>.hx:12: `) nor stack
+    # frames (`Called from $C.main(<Class>.hx:12)`) are comparable. Everything
+    # else — values, messages, frame order, function names — is.
     for name in (class_name, *modules):
         module = re.escape(name)
         text = re.sub(rf"(?m)^[^\s:]*{module}\.hx:\d+: ", "", text)

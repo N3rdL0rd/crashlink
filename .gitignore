@@ -92,3 +92,6 @@ sweep.hx
 *.h.gch
 .uv-cache/
 crashtest/hxsmith-runs/
+
+# hlmod python-proxy stubs generated next to corpus sources at runtime
+crashtest/idioms/mods/
