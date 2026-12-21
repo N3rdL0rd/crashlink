@@ -662,7 +662,7 @@ def per_function_builds(args, job, curated, applied, workers, wi, workdir, vid, 
             continue
         content = splice_method(curated, span, meth_text)
         chash = hashlib.sha1(content.encode()).hexdigest()[:16]
-        bdir = workdir / "builds" / safe_id(vid) / "fn-" + chash
+        bdir = workdir / "builds" / safe_id(vid) / ("fn-" + chash)
         meta_file = bdir / "meta.json"
         hl = None
         if meta_file.is_file():
