@@ -125,13 +125,19 @@ class Graph:
             direct: Dict[int, Set[int]] = {}
             via: Dict[int, List[int]] = {}
             users: Dict[int, List[int]] = {}
+            single: Dict[int, Node] = {}
             for p in phis:
                 if p.id in self._alias:
                     continue
+                resolved = [self.find(operand) for operand in p.args]
+                # A phi whose operands are all the same node is that node, whatever
+                # the node's own provenance: the source-set rule below only sees
+                # through to non-phi leaves and misses this case.
+                if resolved and resolved[0] is not p and all(a is resolved[0] for a in resolved):
+                    single[p.id] = resolved[0]
                 d: Set[int] = set()
                 v: List[int] = []
-                for operand in p.args:
-                    operand = self.find(operand)
+                for operand in resolved:
                     if operand.kind == "phi":
                         v.append(operand.id)
                     else:
@@ -168,7 +174,10 @@ class Graph:
             for p in phis:
                 if p.id in self._alias:
                     continue
-                if len(sets[p.id]) == 1:
+                if p.id in single:
+                    self.alias(p, single[p.id])
+                    done = False
+                elif len(sets[p.id]) == 1:
                     (only,) = sets[p.id]
                     self.alias(p, self.nodes[only])
                     done = False
@@ -2276,6 +2285,10 @@ def build(
         builder.normalise_dead_cells()
         g.strip_nullchecks_from_pure()
         builder.merge_nullcheck_runs()
+        # `normalise_dead_cells` aliases cell reads and dead writes after the first
+        # `simplify_phis` pass; a phi whose operands only became equal through those
+        # aliases is still single-valued, so simplify once more.
+        g.simplify_phis()
         built = Built(g, lifted)
         built.exit_mem = [m for m in builder.exit_mem if m is not None]
         built.term_nodes = builder.term_nodes

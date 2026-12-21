@@ -199,9 +199,7 @@ def render(built: Built, limit: int = 0) -> str:
         ):
             lines.append(f"  {name} = {atom(node)}")
         elif node.kind == "phi":
-            lines.append(
-                f"  {name} = phi[b{node.block}:{node.var}:{node.ty}]({', '.join(show(a) for a in node.args)})"
-            )
+            lines.append(f"  {name} = phi[b{node.block}:{node.ty}]({', '.join(show(a) for a in node.args)})")
         else:
             lines.append(f"  {name} = {atom(node)}({', '.join(show(a) for a in node.args)})")
     for b, block in enumerate(built.lifted.blocks):
