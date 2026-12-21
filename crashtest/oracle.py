@@ -14,7 +14,6 @@ reported as unproven (the normalisation may still be too strong).
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -173,10 +172,6 @@ def program_source(
 # ---------------------------------------------------------------------------
 # Compile / run / sign
 # ---------------------------------------------------------------------------
-
-
-def _haxe() -> Optional[str]:
-    return shutil.which("haxe")
 
 
 def compile_source(source: str, directory: Path) -> Tuple[Optional[Path], str]:
