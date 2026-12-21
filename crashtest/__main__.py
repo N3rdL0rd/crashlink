@@ -60,6 +60,9 @@ def main() -> None:
     from .hxcorpus import cli as hxcorpus_cli
 
     hxcorpus_cli.add_parser(subparsers)
+    from . import splice as splice_mod
+
+    splice_mod.add_parser(subparsers)
     from . import idioms as idioms_cli
 
     idioms_cli.add_parser(subparsers)
@@ -79,6 +82,8 @@ def main() -> None:
         from .hxcorpus import cli as corpus_cli
 
         raise SystemExit(corpus_cli.main(args))
+    elif args.command == "splice":
+        raise SystemExit(splice_mod.main_args(args))
     elif args.command == "idioms":
         from . import idioms as idioms_cli
 
