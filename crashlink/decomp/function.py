@@ -353,7 +353,8 @@ class IRFunction:
         self.locals: List[IRLocal] = []
         self.all_locals: List[IRLocal] = []  # all created locals including superseded splits
         # Parameter register -> (local holding its value, default), see IRDefaultArgumentRecovery.
-        self.default_args: Dict[int, Tuple[IRLocal, IRConst]] = {}
+        # The default is an IRConst or an IREnumConstruct (enum constant default).
+        self.default_args: Dict[int, Tuple[IRLocal, "IRConst | IREnumConstruct"]] = {}
         self.opcodes: str = ""
         self.cfg_data: Dict[str, Any] = {"nodes": [], "edges": []}
         self.layer_snapshots: List[Tuple[str, str, bool]] = []

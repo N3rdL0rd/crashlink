@@ -227,3 +227,56 @@ def test_call_ops_roundtrip(tmp_path):
         after = _func_ops(recompiled, suffix)
         assert before is not None and after is not None, suffix
         assert before == after, f"{suffix}:\norig {before}\nreco {after}"
+
+
+_ENUM_MAIN = """
+enum EDir {{
+    Up;
+    Down;
+    Left;
+}}
+class {cls} {{
+    public function new() {{}}
+    public function pick(pos:EDir = EDir.Down, s:String = "hi", n:Int = 3):String {{
+        return Std.string(pos) + s + Std.string(n);
+    }}
+    {body}
+}}
+"""
+
+
+def test_enum_default_signature_and_calls(tmp_path):
+    """`pos:EDir = EDir.Down` lowers to a GetGlobal+Mov prologue; the signature
+    must render the enum constant default and calls may omit or pass null."""
+    src = _ENUM_MAIN.format(
+        cls="OptEnum",
+        body="public static function main():Void { var o = new OptEnum(); Sys.println(o.pick()); Sys.println(o.pick(EDir.Up)); Sys.println(o.pick(null)); }",
+    )
+    hl = _compile(tmp_path, "OptEnum", src)
+    out = _decompile_main(hl, "OptEnum")
+    assert "pos: EDir = EDir.Down" in out
+    assert "s: String = \"hi\"" in out
+    assert "n: Int = 3" in out
+    # The prologue guard must be gone from the body.
+    assert "if (pos == null)" not in out
+    # Calls: omitted trailing defaults drop; explicit `null` for the enum drops too.
+    assert "pick()" in out
+    assert "pick(EDir.Up)" in out
+
+
+def test_enum_default_call_ops_roundtrip(tmp_path):
+    """Recompiled callee keeps the GetGlobal prologue ops; call sites keep the
+    omitted-arg `Null` ops."""
+    src = _ENUM_MAIN.format(
+        cls="OptEnumRT",
+        body="public static function main():Void { var o = new OptEnumRT(); Sys.println(o.pick()); Sys.println(o.pick(EDir.Up, \"x\", 9)); }",
+    )
+    hl = _compile(tmp_path, "OptEnumRT", src)
+    orig = Bytecode.from_path(str(hl))
+    out = _decompile_main(hl, "OptEnumRT")
+    recompiled = _recompile(tmp_path, "OptEnumRT", out)
+    for suffix in ("OptEnumRT.pick", "OptEnumRT.main"):
+        before = _func_ops(orig, suffix)
+        after = _func_ops(recompiled, suffix)
+        assert before is not None and after is not None, suffix
+        assert before == after, f"{suffix}:\norig {before}\nreco {after}"

@@ -1991,7 +1991,7 @@ def default_arg_regs(code: Bytecode, func: Function) -> Dict[int, Opcode]:
     found: Dict[int, Opcode] = {}
     i = 0
     while i + 3 < len(ops):
-        test, load, skip, unref = ops[i : i + 4]
+        test, load, skip = ops[i : i + 3]
         loaded = load.df.get("dst")
         if (
             test.op == "JNotNull"
@@ -2003,9 +2003,16 @@ def default_arg_regs(code: Bytecode, func: Function) -> Dict[int, Opcode]:
             and skip.df["src"].value == loaded.value
         ):
             # A default of a reference type (`s = ""`) is set in place, and comes before or between
-            # the ones that open on a reference.
+            # the ones that open on a reference. An enum-typed parameter takes the constructor
+            # constant itself (`pos: Direction = Direction.Down`), read with GetGlobal and copied
+            # into the parameter with no Unref arm; it is a default like the others.
+            if _enum_global_default(code, load):
+                found[test.df["reg"].value] = load
             i += 3
             continue
+        if i + 4 > len(ops):
+            break
+        unref = ops[i + 3]
         if not (
             test.op == "JNotNull"
             and test.df["offset"].value == 2
@@ -2031,6 +2038,14 @@ def default_arg_regs(code: Bytecode, func: Function) -> Dict[int, Opcode]:
             pending -= read
         pending.discard(_op_writes(op))
     return found
+
+
+def _enum_global_default(code: Bytecode, load: Opcode) -> bool:
+    """Whether `load` is a `GetGlobal` of a parameterless enum constructor —
+    the constant a `pos: Direction = Direction.Down` default compiles to."""
+    from ..function import _cached_enum_global_map
+
+    return load.op == "GetGlobal" and load.df["global"].value in _cached_enum_global_map(code)
 
 
 def overriding_default_arg_regs(code: Bytecode, func: Function) -> Dict[int, Tuple[Function, Opcode]]:
@@ -2096,8 +2111,18 @@ def optional_basic_name(code: Bytecode, definition: Any) -> str:
     return ""
 
 
-def default_arg_value(code: Bytecode, load: Opcode) -> IRConst:
-    """The constant a default-argument prologue's `load` writes."""
+def default_arg_value(code: Bytecode, load: Opcode) -> "IRConst | IREnumConstruct":
+    """The constant a default-argument prologue's `load` writes.
+
+    For a `GetGlobal` of a parameterless enum constructor this is an
+    `IREnumConstruct` for that constructor, which renders as
+    `EnumName.Constructor` — the spelling a `pos: Direction = Direction.Down`
+    default takes."""
+    if load.op == "GetGlobal":
+        from ..function import _cached_enum_global_map
+
+        construct_name, enum_type_idx = _cached_enum_global_map(code)[load.df["global"].value]
+        return IREnumConstruct(code, construct_name, [], enum_type_idx)
     if load.op == "Bool":
         return IRConst(code, IRConst.ConstType.BOOL, value=load.df["value"].value)
     const_type = IRConst.ConstType.INT if load.op == "Int" else IRConst.ConstType.FLOAT
@@ -2127,7 +2152,9 @@ class IRNullableDefaultRecovery(IROptimizer):
             stmts.pop(0)
 
     @staticmethod
-    def _prologue_entry(stmt: IRStatement, arity: int) -> Optional[Tuple[IRLocal, IRConst]]:
+    def _prologue_entry(
+        stmt: IRStatement, arity: int
+    ) -> Optional[Tuple[IRLocal, "IRConst | IREnumConstruct"]]:
         """`(parameter, default)` of one leading `if (p == null) p = K`."""
         if not isinstance(stmt, IRConditional) or (
             stmt.false_block is not None and stmt.false_block.statements
@@ -2150,6 +2177,9 @@ class IRNullableDefaultRecovery(IROptimizer):
         value = given.expr
         while isinstance(value, IRCast):  # boxing the default into `Null<T>`
             value = value.expr
+        if isinstance(value, IREnumConstruct):
+            # `p: SomeEnum = SomeEnum.Constructor` — a constant the signature spells.
+            return cond.left, value
         if not (
             isinstance(value, IRConst)
             and value.const_type
@@ -2211,12 +2241,34 @@ class IRDefaultArgumentRecovery(IROptimizer):
 
     def _strip_prologue(self) -> None:
         regs = set(default_arg_regs(self.func.code, self.func.func))
+        # Parameters `optional_parameters` proves optional on the leading
+        # null-test prologue (an enum-typed default like `pos = Direction.Down`
+        # arrives as `GetGlobal`+`Mov`, which `default_arg_regs` does not claim
+        # since the parameter register stays live in the body) may also open
+        # with an in-place `if (p == null) p = K`; the signature and the
+        # call-site drop must agree on the same predicate.
+        from ...recovery.typeargs import optional_parameters
+
+        for index, param in optional_parameters(self.func.code, self.func.func).items():
+            if param.has_default:
+                regs.add(index)
         stmts = self.func.block.statements
         # The defaults of reference types (`s = ""`) are set in place ahead of or between these.
         skipped = 0
         while regs and len(stmts) > skipped:
             entry = self._prologue_entry(stmts[skipped], regs)
             if entry is None:
+                in_place = self._in_place_default_entry(stmts[skipped], regs)
+                if in_place is not None:
+                    # `if (p == null) p = K` written in place: an enum-typed or
+                    # other reference-typed default the compiler sets directly
+                    # on the parameter register. Record the constant so the
+                    # signature renders `p: T = K` and drop the guard.
+                    param, const = in_place
+                    assert param.reg_idx is not None
+                    self.func.default_args[param.reg_idx] = (param, const)
+                    stmts.pop(skipped)
+                    continue
                 if self._is_in_place_default(stmts[skipped]):
                     skipped += 1
                     continue
@@ -2233,6 +2285,74 @@ class IRDefaultArgumentRecovery(IROptimizer):
             self.func.default_args[param.reg_idx] = (values[0], const)
             stmts.pop(skipped)
             stmts[skipped:skipped] = copies
+
+    @staticmethod
+    def _in_place_default_entry(
+        stmt: IRStatement, regs: Set[int]
+    ) -> Optional[Tuple[IRLocal, "IRConst | IREnumConstruct"]]:
+        """`(parameter, default)` of `if (p == null) p = K` where `K` is a
+        constant the signature can spell: an enum constructor
+        (`pos: Direction = Direction.Down`) or a const global. Other in-place
+        defaults (`s = ""`) stay for `IRNullableDefaultRecovery`."""
+        if not (isinstance(stmt, IRConditional) and isinstance(stmt.condition, IRBoolExpr)):
+            return None
+        cond = stmt.condition
+        if cond.op not in (IRBoolExpr.CompareType.NULL, IRBoolExpr.CompareType.NOT_NULL):
+            return None
+        if not isinstance(cond.left, IRLocal) or cond.left.reg_idx not in regs:
+            return None
+        arms = [arm for arm in (stmt.true_block, stmt.false_block) if arm is not None and arm.statements]
+        if len(arms) != 1:
+            return None
+        stmts = arms[0].statements
+        if not stmts or not all(isinstance(s, IRAssign) for s in stmts):
+            return None
+        # The arm is a copy chain the compiler emits for the in-place default:
+        # `v = K; ...; p = v`. The value written into the parameter must trace
+        # back through local copies to one constant.
+        last = cast(IRAssign, stmts[-1])
+        if not (
+            isinstance(last.target, IRLocal) and last.target.reg_idx == cond.left.reg_idx
+        ):
+            return None
+        defs = {
+            s.target: s.expr
+            for s in stmts
+            if isinstance(s.target, IRLocal)
+        }
+        value: IRExpression = last.expr
+        visited: Set[int] = set()
+        consumed: Set[int] = set()
+        while True:
+            while isinstance(value, IRCast):
+                value = value.expr
+            if not isinstance(value, IRLocal):
+                break
+            if id(value) in visited:
+                return None
+            visited.add(id(value))
+            key = next((t for t in defs if t == value), None)
+            if key is None:
+                return None
+            consumed.add(id(key))
+            value = defs[key]
+        # Every statement in the arm must feed the parameter's copy chain:
+        # nothing else may be assigned (its value would be lost with the guard).
+        if any(id(t) not in consumed and t is not last.target for t in defs):
+            return None
+        if isinstance(value, IREnumConstruct) or (
+            isinstance(value, IRConst)
+            and value.const_type
+            in (
+                IRConst.ConstType.INT,
+                IRConst.ConstType.FLOAT,
+                IRConst.ConstType.BOOL,
+                IRConst.ConstType.STRING,
+                IRConst.ConstType.GLOBAL_STRING,
+            )
+        ):
+            return cond.left, value
+        return None
 
     @staticmethod
     def _is_in_place_default(stmt: IRStatement) -> bool:
