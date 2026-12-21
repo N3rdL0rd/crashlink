@@ -82,6 +82,7 @@ from .opt.inliner import (
     IRTempAssignmentInliner,
     IRCopyPropOptimizer,
     IRTerminalValueInliner,
+    IRRecomputeUseFolder,
 )
 from .opt.clean import (
     IRLoopTailContinueFolder,
@@ -458,6 +459,7 @@ class IRFunction:
                 IRGuardOrMerger(self),
                 IRLoopTailContinueFolder(self),
                 IRRedundantRecomputeEliminator(self),
+                IRRecomputeUseFolder(self),
                 IRShortCircuitValueRecovery(self),
                 IRTernaryRecovery(self),
                 IREmptyConditionalNormalizer(self),

@@ -66,6 +66,12 @@ from ..ir import (
     IRStringConvert,
     IRArrayLiteral,
     IRArrayAccess,
+    IRClassCast,
+    IRDowncast,
+    IRObjectLiteral,
+    IRPosInfos,
+    IRPostIncrement,
+    IRStoreExpr,
     IRRef,
     IRRefNew,
     IRRefGet,
@@ -79,6 +85,7 @@ from ..ir import (
 from . import (
     TraversingIROptimizer,
     _has_observable_effects,
+    _structurally_equal,
 )
 
 
@@ -3977,3 +3984,233 @@ class IRCopyPropOptimizer(_ReferenceAwareOptimizer):
                     if "dst" in op.df and op.df["dst"].value == idx:
                         return True
         return False
+
+
+class IRRecomputeUseFolder(_ReferenceAwareOptimizer):
+    """Replaces a recomputed expression with the still-live temp that already
+    holds it.
+
+    The decompiler expands `v = a - b; ... (a - b < 0 ? -v : v)` when the
+    original kept the difference in a variable and reused it in the condition
+    (see Dead Cells' abs idiom, `tools/abs_cond_fold.py`). The bytecode computed
+    `a - b` once; the second occurrence is the lifter re-expanding a register
+    the inliner had folded. For each straight-line `local = E` where `E` is
+    pure and non-trivial, later statements in the same block that recompute `E`
+    verbatim get the local instead — but only while neither `local` nor any of
+    `E`'s free variables is reassigned, and only inside statements that
+    evaluate unconditionally (no branches/loops, whose skipped paths would
+    change when the read happens).
+    """
+
+    def visit_block(self, block: IRBlock) -> None:
+        stmts = block.statements
+        # Candidate definitions: local = pure non-trivial expr.
+        for i, stmt in enumerate(stmts):
+            if not (
+                isinstance(stmt, IRAssign)
+                and isinstance(stmt.target, IRLocal)
+                and isinstance(stmt.expr, IRExpression)
+                and not isinstance(stmt.expr, (IRLocal, IRConst))
+                and not _has_observable_effects(stmt.expr)
+                and self._nontrivial(stmt.expr)
+                and not self._expr_contains_local(stmt.expr, stmt.target)
+                and not self._is_address_taken(stmt.target)
+            ):
+                continue
+            local = stmt.target
+            expr = stmt.expr
+            free = self._collect_free(expr)
+            free.discard(local.name)
+            if local.reg_idx is not None:
+                free.discard(f"reg:{local.reg_idx}")
+            j = i + 1
+            while j < len(stmts):
+                nxt = stmts[j]
+                # A conditional's test evaluates unconditionally on every path
+                # that reaches it, so a recompute there folds the same way; its
+                # branches don't (a skipped path would move the read).
+                if isinstance(nxt, IRConditional):
+                    if self._stmt_kills_any(nxt.condition, local, free):
+                        break
+                    self._fold_recomputes(nxt.condition, local, expr)
+                    break
+                # Terminators evaluate their value unconditionally too.
+                if isinstance(nxt, (IRReturn, IRThrow)):
+                    if nxt.value is not None and not self._stmt_kills_any(
+                        nxt.value, local, free
+                    ):
+                        self._fold_recomputes(nxt.value, local, expr)
+                    break
+                # Stop at anything else that isn't a plain statement: branches
+                # and loops make "still live / unchanged" path-dependent.
+                if isinstance(
+                    nxt,
+                    (IRWhileLoop, IRPrimitiveLoop, IRForEachLoop, IRIntRangeLoop, IRSwitch, IRTryCatch),
+                ):
+                    break
+                # A write to the temp or to anything `expr` reads ends the window.
+                if self._stmt_kills_any(nxt, local, free):
+                    break
+                replaced = self._fold_recomputes(nxt, local, expr)
+                if replaced:
+                    nxt.adopt(stmt)
+                j += 1
+
+    def _expr_contains_local(self, expr: Optional[IRExpression], local: IRLocal) -> bool:
+        if expr is None:
+            return False
+        if expr == local:
+            return True
+        for child in expr.get_children():
+            if isinstance(child, IRExpression) and self._expr_contains_local(child, local):
+                return True
+        return False
+
+    def _collect_free(self, expr: IRExpression) -> Set[str]:
+        """Names/registers `expr` reads, including field names (a write to the
+        same field between def and use would change the recomputed value)."""
+        names: Set[str] = set()
+        seen: Set[int] = set()
+        pending: List[IRExpression] = [expr]
+        while pending:
+            node = pending.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, IRLocal):
+                names.add(node.name)
+                if node.reg_idx is not None:
+                    names.add(f"reg:{node.reg_idx}")
+            elif isinstance(node, IRField):
+                names.add(f"field:{node.field_name}")
+            for child in node.get_children():
+                if isinstance(child, IRExpression):
+                    pending.append(child)
+        return names
+
+    def _nontrivial(self, expr: IRExpression) -> bool:
+        """Whether `expr` is real computation worth keeping in a temp (mirrors
+        `_has_nontrivial_computation`: arithmetic/casts/negation, not a bare
+        field chain)."""
+        if isinstance(expr, (IRConst, IRLocal)):
+            return False
+        if isinstance(expr, (IRArithmetic, IRCast, IRNeg, IRNot, IRTernary, IRCall, IRNew)):
+            return True
+        return any(self._nontrivial(c) for c in self._expr_operands(expr))
+
+    def _expr_operands(self, expr: IRExpression) -> List[IRExpression]:
+        return IRTempAssignmentInliner._expr_operands(expr)
+
+    def _stmt_kills_any(self, stmt: IRStatement, local: IRLocal, free: Set[str]) -> bool:
+        """Whether `stmt` reassigns `local` or any name/register `expr` reads."""
+        pending: List[IRStatement] = [stmt]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, IRAssign) and isinstance(node.target, IRLocal):
+                t = node.target
+                if t.name == local.name or (
+                    local.reg_idx is not None and t.reg_idx == local.reg_idx
+                ):
+                    return True
+                if t.name in free or (t.reg_idx is not None and f"reg:{t.reg_idx}" in free):
+                    return True
+            pending.extend(c for c in node.get_children() if isinstance(c, IRStatement))
+        return False
+
+    def _fold_recomputes(self, stmt: IRStatement, local: IRLocal, expr: IRExpression) -> bool:
+        """Replace structurally-equal subexpressions of `stmt` with `local`."""
+        made = False
+        pending: List[IRStatement] = [stmt]
+        seen: Set[int] = set()
+        while pending:
+            node = pending.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, IRBlock):
+                pending.extend(node.statements)
+                continue
+            for name, value in vars(node).items():
+                if name in ("code", "src_op_idxs", "comment", "src_line", "src_file_idx"):
+                    continue
+                if isinstance(value, IRExpression):
+                    new, ch = self._subst_expr(value, local, expr)
+                    if ch:
+                        setattr(node, name, new)
+                        made = True
+                elif isinstance(value, list):
+                    for k, item in enumerate(value):
+                        if isinstance(item, IRExpression):
+                            new, ch = self._subst_expr(item, local, expr)
+                            if ch:
+                                value[k] = new
+                                made = True
+                        elif isinstance(item, IRStatement):
+                            pending.append(item)
+                elif isinstance(value, IRStatement):
+                    pending.append(value)
+        return made
+
+    def _subst_expr(self, node: IRExpression, local: IRLocal, expr: IRExpression) -> Tuple[IRExpression, bool]:
+        """Bottom-up: replace the largest matching subtrees with `local`."""
+        # Don't descend into the definition's own RHS position markers; plain
+        # structural walk over expression operands.
+        for attr in self._expr_attr_names(node):
+            value = getattr(node, attr, None)
+            if isinstance(value, IRExpression):
+                new, ch = self._subst_expr(value, local, expr)
+                if ch:
+                    setattr(node, attr, new)
+                    return node, True
+            elif isinstance(value, list):
+                for k, item in enumerate(value):
+                    if isinstance(item, IRExpression):
+                        new, ch = self._subst_expr(item, local, expr)
+                        if ch:
+                            value[k] = new
+                            return node, True
+        if _structurally_equal(node, expr):
+            return local, True
+        return node, False
+
+    @staticmethod
+    def _expr_attr_names(node: IRExpression) -> List[str]:
+        """Expression-valued attributes to recurse into, per node kind — mirrors
+        `_expr_operands` without allocating."""
+        if isinstance(node, (IRArithmetic, IRBoolExpr)):
+            return [a for a in ("left", "right") if getattr(node, a, None) is not None]
+        if isinstance(node, IRCall):
+            return ["target", "args"] if node.target is not None else ["args"]
+        if isinstance(node, (IRField, IRArrayAccess, IRCast, IRNeg, IRNot, IRTypeOf, IRTypeKind,
+                           IRStringConvert, IRBoundClosure)):
+            return ["target"] if isinstance(node, IRField) else (
+                ["array", "index"] if isinstance(node, IRArrayAccess) else ["expr"])
+        if isinstance(node, IRTernary):
+            return ["condition", "then_expr", "else_expr"]
+        if isinstance(node, IRNew):
+            return ["constructor_args"]
+        if isinstance(node, IRArrayLiteral):
+            return ["elements"]
+        if isinstance(node, (IREnumConstruct,)):
+            return ["args"]
+        if isinstance(node, (IREnumIndex, IREnumField)):
+            return ["value"]
+        if isinstance(node, IRNativeArrayNew):
+            return ["size"]
+        if isinstance(node, IRStoreExpr):
+            return ["assign"]
+        if isinstance(node, IRPostIncrement):
+            return ["target"]
+        if isinstance(node, (IRRef, IRRefGet)):
+            return ["target"] if hasattr(node, "target") else ["ref"]
+        if isinstance(node, IRRefNew):
+            return ["target"]
+        if isinstance(node, IRNullCoalesce):
+            return [a for a in ("left", "right") if getattr(node, a, None) is not None]
+        if isinstance(node, IRPosInfos):
+            return ["value"] if hasattr(node, "value") else []
+        if isinstance(node, IRObjectLiteral):
+            return []
+        if isinstance(node, (IRClassCast, IRDowncast)):
+            return ["expr"]
+        return []
