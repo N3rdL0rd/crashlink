@@ -4,7 +4,7 @@ import re
 import threading
 import weakref
 from dataclasses import dataclass, field
-from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Set, Tuple, Union
 
 from ..core import (
     Bytecode,
@@ -259,6 +259,118 @@ def constraints(code: Bytecode, func: Function | Native) -> Dict[int, Dict[str, 
         number: {name: (tIndex(typ), written) for name, (typ, written) in named.items()}
         for number, named in _variables(code, func)[2].items()
     }
+
+
+# ============================================================================
+# classparams
+#
+# Recovery of `function f<T:Base>(c:Class<T>):T`-style generics whose parameter
+# erases to `hl.Class` and whose return erases to the bound — no `Dyn` anywhere,
+# so `_compute_variables` cannot see them.
+#
+# The evidence is at the call sites: an argument register typed with a class's
+# static object (`$Sub`) is a `Class<Sub>` value, and a result the compiler
+# `UnsafeCast`s to `Sub` is a result typed `T = Sub`. One `Class` parameter plus
+# a result cast to the passed class at any call is enough: a concrete
+# `Class<Res>` parameter could not have been passed `Class<Sub>`.
+# ============================================================================
+
+_class_params_cache: Dict[int, Tuple["weakref.ReferenceType[Bytecode]", Dict[int, "ClassParamGeneric"]]] = {}
+_class_params_lock = threading.Lock()
+
+
+class ClassParamGeneric(NamedTuple):
+    """A `Class<T>` parameter recovered as a type variable.
+
+    `param` is the index into the function's argument types (receiver included);
+    `returns_var` is True when callers show the result cast to the passed class,
+    i.e. the return type is `T` rather than the erased bound."""
+
+    param: int
+    returns_var: bool
+
+
+def _is_class_type(code: Bytecode, typ: "tIndex") -> bool:
+    definition = typ.resolve(code).definition
+    return isinstance(definition, Obj) and definition.name.resolve(code) == "hl.Class"
+
+
+def _class_arg_type(code: Bytecode, caller: Function, op: Opcode, position: int) -> Optional[Obj]:
+    """The class a `Class<X>` argument register was filled with, as its static object."""
+    args = _call_args(op)
+    if args is None or position >= len(args):
+        return None
+    reg = caller.regs[args[position]].resolve(code).definition
+    if not (isinstance(reg, Obj) and reg.is_static):
+        return None
+    instance = reg.dynamic
+    # An enum's `$` object is not a `Class<T>` argument.
+    return reg if isinstance(instance, Obj) else None
+
+
+def _result_cast_to(code: Bytecode, caller: Function, op_index: int, instance: Obj) -> bool:
+    """True if the call's result register is `UnsafeCast` to `instance` straight away."""
+    op = caller.ops[op_index]
+    dst = op.df.get("dst")
+    if dst is None or op_index + 1 >= len(caller.ops):
+        return False
+    following = caller.ops[op_index + 1]
+    if following.op != "UnsafeCast" or following.df["src"].value != dst.value:
+        return False
+    cast_type = caller.regs[following.df["dst"].value].resolve(code).definition
+    if instance.is_static:
+        return cast_type is instance.dynamic
+    return cast_type is instance
+
+
+def _compute_class_params(code: Bytecode) -> Dict[int, ClassParamGeneric]:
+    index = code.xref_index()
+    result: Dict[int, ClassParamGeneric] = {}
+    for func in code.functions:
+        signature = func.type.resolve(code).definition
+        if not isinstance(signature, Fun) or code.partial_func_name(func) == "__constructor__":
+            continue
+        candidates = [
+            i for i, a in enumerate(signature.args) if _is_class_type(code, a)
+        ]
+        if not candidates:
+            continue
+        # One type variable per function for now: `Class<T>` plus a `T` return.
+        for position in candidates:
+            returns_var = False
+            classes: Set[int] = set()
+            for ref in index.callers_of(func.findex.value):
+                caller = code.fn(ref.source_index, native=False)
+                if ref.opcode_index is None or not isinstance(caller, Function):
+                    continue
+                op = caller.ops[ref.opcode_index]
+                if op.op not in ("Call0", "Call1", "Call2", "Call3", "Call4", "CallN", "CallMethod", "CallThis"):
+                    continue
+                static_obj = _class_arg_type(code, caller, op, position)
+                if static_obj is None:
+                    continue
+                classes.add(id(static_obj))
+                if _result_cast_to(code, caller, ref.opcode_index, static_obj):
+                    returns_var = True
+            if returns_var or len(classes) > 1:
+                # A result cast to the passed class proves `T` is returned; more
+                # than one class passed proves the parameter itself is `Class<T>`
+                # (a concrete `Class<X>` could not take the others). One class and
+                # no result cast is indistinguishable from a concrete parameter.
+                result[func.findex.value] = ClassParamGeneric(position, returns_var)
+                break
+    return result
+
+
+def class_param_generics(code: Bytecode, func: Function | Native) -> Optional[ClassParamGeneric]:
+    """The `Class<T>` type parameter of `func`, when its callers prove one."""
+    key = id(code)
+    with _class_params_lock:
+        cached = _class_params_cache.get(key)
+        if cached is None or cached[0]() is not code:
+            cached = (weakref.ref(code), _compute_class_params(code))
+            _class_params_cache[key] = cached
+    return cached[1].get(func.findex.value)
 
 
 # ============================================================================

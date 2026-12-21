@@ -4207,6 +4207,9 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     variables: Dict[int, int] = {}
     returned_variable: Optional[int] = None
     variable_offset = 0
+    class_param_generic = None
+    class_param_bound = ""
+    class_var_name = ""
 
     core_fun_type_def = func_core.type.resolve(code).definition
     if isinstance(core_fun_type_def, Fun):
@@ -4218,6 +4221,14 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         )
         variables, returned_variable = _own_type_variables(
             code, func_core, containing, func_name_str, is_instance
+        )
+        # A `Class<T>` parameter whose callers pass `Class<X>` and cast the result
+        # to `X` is a type variable the erased `hl.Class` signature can't show
+        # (`recovery.typeargs.class_param_generics`).
+        class_param_generic = (
+            typeargs.class_param_generics(code, func_core)
+            if isinstance(core_fun_type_def, Fun) and not is_constructor
+            else None
         )
         # Slots the method's first declaring class types with one of its type parameters.
         class_obj = (
@@ -4236,6 +4247,14 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         variable_offset = (
             len(class_generics(code).params(containing.dynamic)) if containing is not None else 0
         )
+        class_var_number: Optional[int] = None
+        class_var_name = ""
+        if class_param_generic is not None:
+            used = set(variables.values())
+            if returned_variable is not None:
+                used.add(returned_variable)
+            class_var_number = variable_offset + (max(used) + 1 if used else 0)
+            class_var_name = _type_variable_name(class_var_number - variable_offset)
         for i, arg_type_idx in enumerate(core_fun_type_def.args[start_arg:]):
             arg_core_type = arg_type_idx.resolve(code)
             interface_erased = False
@@ -4246,7 +4265,13 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                 if i in erased
                 else disasm._haxe_annotation(code, arg_core_type)
             )
-            if i in class_args:
+            if (
+                class_param_generic is not None
+                and start_arg + i == class_param_generic.param
+                and class_var_name
+            ):
+                arg_haxe_type_name = f"Class<{class_var_name}>"
+            elif i in class_args:
                 arg_haxe_type_name = class_args[i]
             elif start_arg + i in variables:
                 variable = _type_variable_name(variables[start_arg + i] + variable_offset)
@@ -4378,6 +4403,10 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             code,
             ("ret", func_core.findex.value),
         )
+        if class_param_generic is not None and class_param_generic.returns_var and class_var_name:
+            # The erased return type is the variable's bound.
+            class_param_bound = return_type_str
+            return_type_str = class_var_name
         if class_ret is not None:
             return_type_str = class_ret
         elif returned_variable is not None:
@@ -4392,16 +4421,26 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     params_joined_str = ", ".join(_param_def(p, ir_func) for p in params_str_list)
     ret_decl = f": {return_type_str}" if return_type_str else ""
     constraints = typeargs.constraints(code, func_core) if variables else {}
+    class_param_decl = ""
+    if class_param_generic is not None and class_var_name:
+        bound = f":{class_param_bound}" if class_param_bound else ""
+        class_param_decl = f"{class_var_name}{bound}"
     type_params = (
         "<"
         + ", ".join(
-            _type_variable_name(n + variable_offset) + _constraint_text(code, constraints.get(n))
-            for n in sorted(
-                {*variables.values(), *([] if returned_variable is None else [returned_variable])}
-            )
+            [
+                *(
+                    _type_variable_name(n + variable_offset) + _constraint_text(code, constraints.get(n))
+                    for n in sorted(
+                        {*variables.values(), *([] if returned_variable is None else [returned_variable])}
+                    )
+                ),
+                *([class_param_decl] if class_param_decl else []),
+            ]
         )
         + ">"
-        if isinstance(core_fun_type_def, Fun) and (variables or returned_variable is not None)
+        if isinstance(core_fun_type_def, Fun)
+        and (variables or returned_variable is not None or class_param_decl)
         else ""
     )
     access_kw = "public "

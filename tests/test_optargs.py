@@ -164,6 +164,51 @@ class Chain {
     assert "new Chain(null, \"seg\")" in out
 
 
+def test_generic_class_param_signature(tmp_path):
+    """`f<T:Base>(c:Class<T>):T` erased to `(Class):Base` is recovered from call
+    sites: a `Class<Sub>` argument plus an `UnsafeCast` of the result to `Sub`."""
+    source = """
+class GBase {}
+class GSub extends GBase {}
+class GLoader {
+    public function new() {}
+    public function load<T:GBase>(path:String, c:Class<T>):T { return null; }
+}
+class GMain {
+    static function main():Void {
+        var l = new GLoader();
+        var r:GSub = cast l.load("x", GSub);
+        Sys.println(r);
+    }
+}
+"""
+    hl = _compile(tmp_path, "GMain", source)
+    code = Bytecode.from_path(str(hl))
+    out_loader = _decompile_main(hl, "GLoader")
+    assert "load<T:GBase>(path: String, c: Class<T>): T" in out_loader
+    # The caller's decompiled call recompiles to the same UnsafeCast.
+    prefix = _haxe()
+    assert prefix is not None
+    src = tmp_path / "gout"
+    src.mkdir(exist_ok=True)
+    (src / "GMain.hx").write_text(_decompile_main(hl, "GMain"))
+    (src / "GLoader.hx").write_text(out_loader)
+    for extra in ("GBase", "GSub"):
+        (src / f"{extra}.hx").write_text(_decompile_main(hl, extra))
+    result = subprocess.run(
+        [*prefix, "-hl", str(src / "out.hl"), "-main", "GMain", "-cp", str(src), "-dce", "no"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    recompiled = Bytecode.from_path(str(src / "out.hl"))
+    before = _func_ops(code, "GMain.main")
+    after = _func_ops(recompiled, "GMain.main")
+    assert before == after
+    assert "UnsafeCast" in before
+
+
 def test_call_ops_roundtrip(tmp_path):
     """The emitted calls recompile to the same opcodes for the covered cases."""
     src = _MAIN.format(
