@@ -270,6 +270,77 @@ def _parameters_shadow(params: List[str], captured: List[IRExpression]) -> bool:
     return bool(names & {p.lstrip("?").split(" = ")[0].split(":")[0].strip() for p in params[1:]})
 
 
+def _struct_type_spans(text: str) -> List[Tuple[int, int]]:
+    """The `[start, end)` spans of `: { ... }` structure type annotations in `text`.
+
+    A brace block after `:` whose first member is `var`/`function`/`dynamic`/`@:` (or that is
+    empty) is a type; any other `{` is a literal and its contents are ordinary code.
+    """
+    spans: List[Tuple[int, int]] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "\"'":
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == ch:
+                    j += 1
+                    break
+                j += 1
+            i = j
+            continue
+        if ch == ":":
+            j = i + 1
+            while j < n and text[j] in " \t":
+                j += 1
+            if j < n and text[j] == "{":
+                depth, k = 0, j
+                while k < n:
+                    c = text[k]
+                    if c in "\"'":
+                        k += 1
+                        while k < n:
+                            if text[k] == "\\":
+                                k += 2
+                                continue
+                            if text[k] == c:
+                                k += 1
+                                break
+                            k += 1
+                        continue
+                    depth += {"{": 1, "}": -1}.get(c, 0)
+                    k += 1
+                    if depth == 0:
+                        break
+                if depth == 0:
+                    head = text[j + 1 : k]
+                    stripped = re.sub(r"[ \t\n]+", " ", head.lstrip(" \t\n"))[:12]
+                    if stripped.startswith(("var ", "function ", "dynamic ", "@:", "}")):
+                        spans.append((i, k))
+                        i = k
+                        continue
+        i += 1
+    return spans
+
+
+def _sub_outside_struct_types(text: str, pattern: "re.Pattern[str]", repl: str) -> str:
+    """`pattern.sub(repl, text)` over the code of `text`, leaving structure type annotations intact."""
+    spans = _struct_type_spans(text)
+    if not spans:
+        return _plain_sub(pattern, repl, text)
+    out: List[str] = []
+    last = 0
+    for start, end in spans:
+        out.append(_plain_sub(pattern, repl, text[last:start]))
+        out.append(text[start:end])
+        last = end
+    out.append(_plain_sub(pattern, repl, text[last:]))
+    return "".join(out)
+
+
 def _unshadow_captures(body: str, captured: List[str]) -> str:
     """Rename what a lambda body declares (locals, loop and catch variables) when the name is also
     used by a captured expression: inside the lambda the declaration would hide the captured
@@ -288,7 +359,11 @@ def _unshadow_captures(body: str, captured: List[str]) -> str:
             fresh = f"{name}_{n}"
         taken.add(fresh)
         pattern = re.compile(rf"(?<![\w.]){re.escape(name)}(?!\w)")
-        body = disasm.outside_literals(body, lambda chunk: _plain_sub(pattern, fresh, chunk))
+
+        def fix(chunk: str) -> str:
+            return _sub_outside_struct_types(chunk, pattern, fresh)
+
+        body = disasm.outside_literals(body, fix)
     return body
 
 
