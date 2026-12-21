@@ -2550,6 +2550,7 @@ def _generate_statements(
     op_to_line: Optional[Dict[int, int]] = None,
     base_offset: int = 0,
     unused_static_aliases: Optional[Set[str]] = None,
+    sunk_declarations: Optional[Dict[IRStatement, List[Tuple[str, str, Optional[str]]]]] = None,
 ) -> List[str]:
     output_lines: List[str] = []
     indent = _indent_str(indent_level)
@@ -2581,6 +2582,7 @@ def _generate_statements(
             op_to_line=op_to_line,
             base_offset=base_offset + len(output_lines),
             unused_static_aliases=unused_static_aliases,
+            sunk_declarations=sunk_declarations,
         )
 
     prev_render_subs = getattr(ir_function, "_render_subs", None)
@@ -2600,6 +2602,13 @@ def _generate_statements(
             continue
         if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal) and stmt.target.name in dead_temps:
             continue  # a dead pure temporary: declaring/assigning it only costs a register
+        if sunk_declarations and stmt in sunk_declarations:
+            for decl_name, decl_type, decl_init in sunk_declarations[stmt]:
+                init_str = f" = {decl_init}" if decl_init else ""
+                output_lines.append(
+                    f"{indent}var {_local_def(decl_name, ir_function)}: {decl_type}{init_str};"
+                )
+                declared_vars_in_scope.add(decl_name)
         stmt_start_line = len(output_lines)
         # Substitutions are valid for the statement's own expressions unless a
         # local they depend on is overwritten before that expression is evaluated.
@@ -4477,6 +4486,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     catch_locals = _collect_catch_local_names(ir_func.block)
     foreach_elem_names = _collect_foreach_elem_names(ir_func.block)
     inline_declarations: Dict[IRStatement, Tuple[str, str]] = {}  # stmt → (name, type_str)
+    sunk_declarations: Dict[IRStatement, List[Tuple[str, str, Optional[str]]]] = {}
     with _memoized_local_reads():
         _plan_declarations(
             ir_func,
@@ -4486,6 +4496,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             foreach_elem_names,
             inline_declarations,
             output_lines,
+            sunk_declarations,
         )
     op_to_line: Dict[int, int] = {}
     setattr(ir_func, "_read_write_counts", None)
@@ -4499,6 +4510,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         inline_declarations=inline_declarations,
         op_to_line=op_to_line,
         base_offset=len(output_lines),
+        sunk_declarations=sunk_declarations,
         unused_static_aliases=unused_static_aliases,
     )
     # Suppress trailing bare `return;` for Void functions and constructors — it's implicit.
