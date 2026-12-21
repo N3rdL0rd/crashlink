@@ -1,15 +1,13 @@
 """Optional-argument call spelling: omitted defaults, explicit literals and
 `(null : Null<T>)` typed nulls must each recompile to the ops they came from."""
 
-import shutil
 import subprocess
 from pathlib import Path
 from typing import List, Optional
 
 import pytest
 
-from crashlink import Bytecode, pseudo
-from crashlink.decomp import IRFunction
+from crashlink import Bytecode
 
 HAXE_405 = Path("/home/nerd/code/dcDecomp/toolchain/haxe-4.0.5")
 
@@ -90,7 +88,6 @@ class {cls} {{
 def test_trailing_omitted_defaults_drop(tmp_path):
     src = _MAIN.format(cls="OptTail", body="static function main():Void { Sys.println(play(null, null)); Sys.println(play(null, null, true)); }")
     hl = _compile(tmp_path, "OptTail", src)
-    code = Bytecode.from_path(str(hl))
     out = _decompile_main(hl, "OptTail")
     assert "OptTail.play(null, null)" in out
     assert "OptTail.play(null, null, true)" in out
@@ -112,7 +109,6 @@ def test_typed_null_middle_arg(tmp_path):
         body="static function main():Void { Sys.println(mid(1, (null : Null<Int>), 7)); Sys.println(mid(1, 9, 7)); }",
     )
     hl = _compile(tmp_path, "OptTyped", src)
-    code = Bytecode.from_path(str(hl))
     out = _decompile_main(hl, "OptTyped")
     assert "OptTyped.mid(1, (null : Null<Int>), 7)" in out
     assert "OptTyped.mid(1, 9, 7)" in out
