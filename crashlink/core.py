@@ -36,6 +36,7 @@ from typing import (
     Tuple,
     TypeVar,
     Union,
+    cast,
 )
 
 T = TypeVar("T", bound="VarInt")  # easier than reimplementing deserialise for each subclass
@@ -465,7 +466,10 @@ class Reg(ResolvableVarInt):
         return code.types[self.value]
 
 
-def _intern_operand(operand: Serialisable) -> Serialisable:
+T_operand = TypeVar("T_operand", bound="Serialisable")
+
+
+def _intern_operand(operand: T_operand) -> T_operand:
     """Return the canonical instance for an opcode operand's (class, value).
 
     Only called on operands straight out of `deserialise`; the classes involved
@@ -475,7 +479,7 @@ def _intern_operand(operand: Serialisable) -> Serialisable:
     if cached is None:
         _OPERAND_INTERN[key] = operand
         return operand
-    return cached
+    return cast(T_operand, cached)
 
 
 class InlineBool(Serialisable):
@@ -1618,9 +1622,7 @@ class Native(Serialisable):
 # plain (class, int/bool) value wrapper after deserialisation. `fieldRef` is
 # excluded because `resolve_obj` caches the owning object on it, and `Regs` /
 # `VarInts` because their `value` lists are mutable.
-_OPERAND_INTERNABLE = frozenset(
-    {Reg, VarInt, InlineBool, fIndex, tIndex, gIndex, strRef, intRef, floatRef}
-)
+_OPERAND_INTERNABLE = frozenset({Reg, VarInt, InlineBool, fIndex, tIndex, gIndex, strRef, intRef, floatRef})
 
 
 class Opcode(Serialisable):

@@ -4331,6 +4331,10 @@ class IRClass:
                 self.static = None
         self.methods: List[IRFunction] = []
         self.static_methods: List[IRFunction] = []
+        # (Function, Exception, is_static) for methods whose IR construction
+        # failed; the renderer emits a diagnostic stub for each instead of
+        # losing the class.
+        self.failed_methods: List[Tuple[Function, BaseException, bool]] = []
         self.fields: List[Tuple[str, Type]] = []
         self.static_fields: List[Tuple[str, Type]] = []
         self.field_elem_types: Dict[str, Type] = {}
@@ -4342,10 +4346,10 @@ class IRClass:
             )
 
         if self.dynamic:
-            self.methods += self.gather_methods(self.dynamic)
+            self.methods += self.gather_methods(self.dynamic, is_static=False)
             self.fields += self.gather_fields(self.dynamic)
         if self.static:
-            self.static_methods += self.gather_methods(self.static)
+            self.static_methods += self.gather_methods(self.static, is_static=True)
             self.static_fields += self.gather_fields(self.static)
             try:
                 self.static_field_inits = _collect_static_field_inits(self.code).get(id(self.static), {})
@@ -4361,17 +4365,28 @@ class IRClass:
 
         recover_array_element_types(self)
 
-    def gather_methods(self, obj: Obj) -> List[IRFunction]:
+    def gather_methods(self, obj: Obj, is_static: bool = False) -> List[IRFunction]:
         """
         Gathers all methods from an instance of Obj.
+
+        A method whose IR cannot be built is recorded in `failed_methods`
+        instead of aborting the whole class: the renderer emits a diagnostic
+        stub for it and every other method still decompiles.
         """
         res: List[IRFunction] = []
+
+        def _gather(fn: Function) -> None:
+            try:
+                res.append(IRFunction(self.code, fn, capture_layers=self.capture_layers))
+            except Exception as exc:
+                self.failed_methods.append((fn, exc, is_static))
+
         for proto in obj.protos:
             fn = proto.findex.resolve(self.code)
             assert isinstance(fn, Function), (
                 "Native protos aren't supported! Not even sure if this is possible tbh"
             )
-            res.append(IRFunction(self.code, fn, capture_layers=self.capture_layers))
+            _gather(fn)
         for binding in obj.bindings:
             fn = binding.findex.resolve(self.code)
             assert isinstance(fn, Function), (
@@ -4379,7 +4394,7 @@ class IRClass:
             )
             # Avoid adding duplicates if a proto is also bound
             if fn not in [r.func for r in res]:
-                res.append(IRFunction(self.code, fn, capture_layers=self.capture_layers))
+                _gather(fn)
         return res
 
     def gather_fields(self, obj: Obj) -> List[Tuple[str, Type]]:

@@ -34,11 +34,31 @@ from .render import _expression_to_haxe, _generate_function_pseudo_mapped
 from .classes import _interface_pseudo, _class_body, _prepare_closures
 
 
+def _failure_stub(code: Bytecode, func: Function | Native, exc: BaseException) -> str:
+    """Diagnostic stub for a function whose decompilation raised: the signature
+    is still recoverable from its type alone, so batch tools get compilable-ish
+    output with the error recorded instead of the whole run dying."""
+    try:
+        stub = _stub_method(code, func, False, None) if isinstance(func, Function) else None
+    except Exception:
+        stub = None
+    comment = f"// decompilation failed: {type(exc).__name__}: {exc}"
+    if stub is None:
+        name = code.partial_func_name(func) if isinstance(func, Function) else "native"
+        stub = f"public static function {name or 'f' + str(func.findex.value)}(): Void {{}}"
+    return f"{comment}\n{stub}"
+
+
 def pseudo(ir_func: IRFunction) -> str:
     """
     Generates Haxe pseudocode from a given IRFunction, wrapped in a class for context.
+    Never raises on a single function: a decompilation failure yields a
+    diagnostic stub (signature + error comment) so batch callers can skip it.
     """
-    return pseudo_oplines(ir_func)[0]
+    try:
+        return pseudo_oplines(ir_func)[0]
+    except Exception as exc:
+        return _failure_stub(ir_func.code, ir_func.func, exc)
 
 
 def pseudo_oplines(ir_func: IRFunction) -> Tuple[str, Dict[int, int]]:
@@ -47,7 +67,10 @@ def pseudo_oplines(ir_func: IRFunction) -> Tuple[str, Dict[int, int]]:
     Line indices match the function body as shown after the class wrapper is
     stripped (the map is partial — optimizer-created statements have no src op).
     """
-    text, op_to_line, _ = _pseudo_wrapped(ir_func)
+    try:
+        text, op_to_line, _ = _pseudo_wrapped(ir_func)
+    except Exception as exc:
+        return _failure_stub(ir_func.code, ir_func.func, exc), {}
     return text, op_to_line
 
 
@@ -93,6 +116,18 @@ def _pseudo_wrapped(ir_func: IRFunction) -> Tuple[str, Dict[int, int], int]:
     final_output.append("}")
 
     return "\n".join(final_output), op_to_line, body_start
+
+
+def function_pseudo(code: Bytecode, func: Function, **kwargs) -> str:
+    """Decompile one function end to end — IR construction plus rendering —
+    without ever raising: a failure at either stage yields a diagnostic stub
+    (signature + error comment), so batch tools skip the function instead of
+    dying. `kwargs` are forwarded to `IRFunction`."""
+    try:
+        ir_func = IRFunction(code, func, **kwargs)
+    except Exception as exc:
+        return _failure_stub(code, func, exc)
+    return pseudo(ir_func)
 
 
 def pseudo_spans(ir_func: IRFunction, types: bool = False) -> RenderedSource:
