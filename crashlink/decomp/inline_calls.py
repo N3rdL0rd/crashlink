@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import threading
+from enum import Enum
 import weakref
 from collections import Counter
 from contextlib import contextmanager
@@ -644,6 +645,11 @@ def _template(
         statements = []
     elif not statements or not all(_statement_matchable(s) for s in statements):
         return None
+    if expression is None:
+        # Copies fold single-use compiler temps; the template's own pipeline
+        # keeps some alive because parameters are user-named. Normalise the same
+        # way so `_Match.seq` compares like with like.
+        statements = _fold_template_temps(statements, set(range(len(arg_types))))
     template = InlineTemplate(
         function=func,
         owner=owner,
@@ -675,24 +681,343 @@ def _template(
 
 
 
+
+
+def _expr_children(node: IRExpression) -> List[Tuple[str, Any]]:
+    """(attribute name, child) pairs for an expression's expression-valued
+    fields — used to count reads and to substitute folded temporaries."""
+    out: List[Tuple[str, Any]] = []
+    for name, value in vars(node).items():
+        if name in ("code", "src_op_idxs", "comment", "src_line", "src_file_idx"):
+            continue
+        if isinstance(value, IRExpression):
+            out.append((name, value))
+        elif isinstance(value, list):
+            for k, item in enumerate(value):
+                if isinstance(item, IRExpression):
+                    out.append((name, item))
+    return out
+
+
+def _iter_exprs(node: IRStatement):
+    """Every IRExpression reachable inside a statement, including nested blocks."""
+    stack: List[IRStatement] = [node]
+    seen: Set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, IRExpression):
+            yield cur
+        for child in cur.get_children():
+            if isinstance(child, IRStatement):
+                stack.append(child)
+
+
+def _count_local_reads_expr(expr: IRExpression, reg: int) -> int:
+    count = 0
+    stack: List[IRExpression] = [expr]
+    seen: Set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IRLocal) and node.reg_idx == reg:
+            count += 1
+        for _, child in _expr_children(node):
+            stack.append(child)
+    return count
+
+
+def _subst_local_read(expr: IRExpression, local: IRLocal, replacement: IRExpression) -> bool:
+    """Replace the (single) read of `local` inside `expr` with `replacement`,
+    mutating in place. Returns True when a read was replaced."""
+    for name, child in _expr_children(expr):
+        if isinstance(child, IRLocal) and _local_key(child) == _local_key(local):
+            _set_expr_child(expr, name, child, replacement)
+            return True
+        if _subst_local_read(child, local, replacement):
+            return True
+    return False
+
+
+def _set_expr_child(parent: IRExpression, name: str, old: IRExpression, new: IRExpression) -> None:
+    value = getattr(parent, name)
+    if isinstance(value, list):
+        for k, item in enumerate(value):
+            if item is old:
+                value[k] = new
+                return
+    else:
+        setattr(parent, name, new)
+
+
+def _clone_expr(node: IRExpression) -> IRExpression:
+    """Deep-copy an IR expression tree, sharing `code` and the IRLocal
+    identities (registers are the function's own)."""
+    memo: Dict[int, Any] = {}
+    return _clone_value(node, memo)
+
+
+def _clone_value(value: Any, memo: Dict[int, Any]) -> Any:
+    if value is None or isinstance(value, (int, float, str, bool, bytes, Enum)):
+        return value
+    vid = id(value)
+    if vid in memo:
+        return memo[vid]
+    if isinstance(value, IRLocal):
+        return value
+    if isinstance(value, list):
+        new_list: List[Any] = []
+        memo[vid] = new_list
+        new_list.extend(_clone_value(v, memo) for v in value)
+        return new_list
+    if isinstance(value, tuple):
+        return tuple(_clone_value(v, memo) for v in value)
+    if isinstance(value, dict):
+        new_dict: Dict[Any, Any] = {}
+        memo[vid] = new_dict
+        for k, v in value.items():
+            new_dict[_clone_value(k, memo)] = _clone_value(v, memo)
+        return new_dict
+    if isinstance(value, set):
+        new_set: Set[Any] = set()
+        memo[vid] = new_set
+        new_set.update(_clone_value(v, memo) for v in value)
+        return new_set
+    if not hasattr(value, "__dict__"):
+        return value
+    new_obj = object.__new__(type(value))
+    memo[vid] = new_obj
+    for k, v in vars(value).items():
+        setattr(new_obj, k, _clone_value(v, memo))
+    return new_obj
+
+
+def _local_key(node: IRLocal) -> Tuple[int, Any]:
+    """Identity of a local for temp folding: the web when the lifter split the
+    register, else the debug name — HL reuses one register for several logical
+    temps (`var15` and a reassigned `frames` can share reg4)."""
+    if node.web is not None:
+        return (node.reg_idx, node.web)
+    return (node.reg_idx, node.name)
+
+
+def _fold_template_temps(statements: List[IRStatement], param_regs: Set[int]) -> List[IRStatement]:
+    """Fold internal temporaries the way the decompiler folds compiler temps in
+    a copy: `t = E` where `t` is read exactly once becomes `E` at the read site.
+    The template function keeps such temps live because its parameters are
+    user-named (protected from inlining); in a copy the same values are plain
+    registers and the lifter folds them — normalising the template the same way
+    is what lets `_Match.seq` compare shapes.
+
+    Only straight-line-safe folds: pure expressions, the temp read once, and the
+    fold never crosses a write to the temp or to anything `E` reads (checked per
+    fold against the statements between definition and use)."""
+    stmts = list(statements)
+    for _ in range(20):
+        # Map internal local key -> (assign index, expr); count reads by key.
+        defs: Dict[Any, Tuple[int, IRExpression, IRLocal]] = {}
+        reads: Dict[Any, int] = {}
+        for i, s in enumerate(stmts):
+            if isinstance(s, IRAssign) and isinstance(s.target, IRLocal):
+                t = s.target
+                if t.reg_idx is not None and t.reg_idx not in param_regs:
+                    defs[_local_key(t)] = (i, s.expr, t)
+            for e in _iter_exprs(s):
+                if isinstance(e, IRLocal) and e.reg_idx is not None and not (
+                    isinstance(s, IRAssign) and s.target is e
+                ):
+                    key = _local_key(e)
+                    reads[key] = reads.get(key, 0) + 1
+        folded = False
+        for key, (di, expr, target) in sorted(defs.items(), key=lambda kv: -kv[1][0]):
+            if reads.get(key, 0) != 1:
+                continue
+            if isinstance(expr, (IRLocal, IRConst)):
+                continue
+            if _expr_reads_local(expr, target):
+                continue
+            reg = target.reg_idx
+            # Locate the single read in a later statement.
+            for j in range(di + 1, len(stmts)):
+                if _local_read_in_stmt(stmts[j], target) is None:
+                    continue
+                # Moving `expr` from the def to the use is only sound across a
+                # window with no observable effects and no writes to the temp's
+                # register or anything `expr` reads.
+                if _window_has_effects(stmts[di + 1 : j]) or _writes_between(
+                    stmts[di + 1 : j], reg, expr
+                ):
+                    break
+                replacement = _clone_expr(expr)
+                if not _subst_local_read_in_stmt(stmts[j], target, replacement):
+                    break
+                stmts.pop(di)
+                folded = True
+                break
+            if folded:
+                break
+        if not folded:
+            return stmts
+    return stmts
+
+
+def _expr_reads_local(expr: IRExpression, local: IRLocal) -> bool:
+    stack: List[IRExpression] = [expr]
+    seen: Set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IRLocal) and _local_key(node) == _local_key(local):
+            return True
+        for _, child in _expr_children(node):
+            stack.append(child)
+    return False
+
+
+def _expr_free_regs(expr: IRExpression) -> Set[int]:
+    regs: Set[int] = set()
+    stack: List[IRExpression] = [expr]
+    seen: Set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IRLocal) and node.reg_idx is not None:
+            regs.add(node.reg_idx)
+        for _, child in _expr_children(node):
+            stack.append(child)
+    return regs
+
+
+def _window_has_effects(stmts: List[IRStatement]) -> bool:
+    """Whether any statement in `stmts` can observe or mutate state — calls,
+    allocations, checked divisions/casts, stores — so moving an expression
+    across it could change what the expression sees."""
+    for s in stmts:
+        if isinstance(s, IRBlock):
+            return True
+        if isinstance(s, IRConditional):
+            return True
+        for e in _iter_exprs(s):
+            if _has_observable_effects(e):
+                return True
+        # An assignment's target place can itself hold effects (a call in the
+        # index) — the expr walk above covers those children.
+        if isinstance(s, IRAssign) and not isinstance(s.target, IRLocal):
+            for e in _iter_exprs(s.target):
+                if _has_observable_effects(e):
+                    return True
+    return False
+
+
+def _writes_between(stmts: List[IRStatement], reg: int, expr: IRExpression) -> bool:
+    """Whether any statement in `stmts` writes register `reg` or a register
+    `expr` reads. Register-granularity is deliberate: a write to any web of the
+    register ends every temp living in it."""
+    free = _expr_free_regs(expr)
+    for s in stmts:
+        stack: List[IRStatement] = [s]
+        seen: Set[int] = set()
+        while stack:
+            node = stack.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, IRAssign) and isinstance(node.target, IRLocal):
+                t = node.target
+                if t.reg_idx == reg or (t.reg_idx is not None and t.reg_idx in free):
+                    return True
+            for child in node.get_children():
+                if isinstance(child, IRStatement):
+                    stack.append(child)
+    return False
+
+
+def _local_read_in_stmt(stmt: IRStatement, local: IRLocal) -> Optional[IRLocal]:
+    """The first read of `local` (by `_local_key`) inside `stmt`, or None."""
+    stack: List[IRStatement] = [stmt]
+    seen: Set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IRExpression):
+            for e in _iter_exprs(node):
+                if isinstance(e, IRLocal) and _local_key(e) == _local_key(local):
+                    return e
+        for child in node.get_children():
+            if isinstance(child, IRStatement):
+                stack.append(child)
+    return None
+
+
+def _subst_local_read_in_stmt(stmt: IRStatement, local: IRLocal, replacement: IRExpression) -> bool:
+    """Replace the single read of `local` anywhere inside `stmt` (including nested
+    blocks and statement-level expressions)."""
+    stack: List[IRStatement] = [stmt]
+    seen: Set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IRExpression):
+            if _subst_local_read(node, local, replacement):
+                return True
+        for child in node.get_children():
+            if isinstance(child, IRStatement):
+                stack.append(child)
+    return False
+
+
 #: Statement forms a template body may contain for the copy matcher: straight-line
-#: assignments to places and calls — the shapes proven to match copies exactly.
-#: Bodies with locals of their own or control flow (`if`/`return` guards like
-#: `Cooldown._setF`) decompile differently inside a caller (temps fold, early
-#: returns become branch polarity), so `_statement_matchable` keeps rejecting
-#: them until the sequence matcher is verified against real images; the `_Match`
-#: machinery below already implements that matching for when it is enabled.
+#: assignments (to locals or places) and calls, plus `if` branches whose bodies
+#: recurse — loops, switches, try/catch and gotos stay out because their copies
+#: don't decompile to the same shape reliably enough to attribute to one function.
 def _statement_matchable(stmt: IRStatement) -> bool:
     if isinstance(stmt, IRBlock):
         return all(_statement_matchable(s) for s in stmt.statements)
-    if isinstance(stmt, (IRConditional, IRWhileLoop, IRSwitch, IRTryCatch, IRPrimitiveLoop,
+    if isinstance(stmt, (IRWhileLoop, IRSwitch, IRTryCatch, IRPrimitiveLoop,
                        IRForEachLoop, IRIntRangeLoop)):
         return False
-    if isinstance(stmt, (IRReturn, IRThrow, IRTrace, IRRefSet, IRNativeStub, IRUnliftedOpcode)):
-        return isinstance(stmt, (IRReturn, IRThrow)) and stmt.value is None
+    if isinstance(stmt, IRConditional):
+        # A branch body must itself be matchable; a guard that only returns is
+        # the early-exit shape `_Match._match_guard_exit` handles.
+        return _statement_matchable(stmt.true_block) and _statement_matchable(stmt.false_block)
+    if isinstance(stmt, (IRReturn, IRThrow)):
+        return stmt.value is None or _expression_matchable(stmt.value)
+    if isinstance(stmt, (IRTrace, IRRefSet, IRNativeStub, IRUnliftedOpcode)):
+        return False
     if isinstance(stmt, IRExpression):
         return True
-    return isinstance(stmt, IRAssign) and not isinstance(stmt.target, IRLocal)
+    return isinstance(stmt, IRAssign)
+
+
+def _expression_matchable(expr: Any) -> bool:
+    """Every node kind inside a matched expression must be one `_Match` knows —
+    same rule `_scan_node` enforces, applied up front so `_template` rejects
+    early instead of building a template that can never match."""
+    if expr is None:
+        return True
+    if isinstance(expr, (IRLocal, IRConst)):
+        return True
+    if isinstance(expr, IRBlock) or not isinstance(expr, IRStatement):
+        return False
+    if type(expr).__name__ not in _MATCHABLE:
+        return False
+    return all(
+        _expression_matchable(child)
+        for child in expr.get_children()
+        if isinstance(child, IRStatement)
+    )
 
 
 _NUMERIC_KINDS = frozenset(
@@ -921,7 +1246,7 @@ class _Match:
             return self._bind(index, t)
         # Internal temporary: the copy must read the same local everywhere the
         # body does, and it must be a local (not an arbitrary expression).
-        if not isinstance(t, IRLocal) or t.reg_idx is None or t.web is not None:
+        if not isinstance(t, IRLocal) or t.reg_idx is None:
             return False
         bound = self.locals_env.get(reg)
         if bound is not None:
@@ -1178,7 +1503,7 @@ class _Match:
     def _define(self, p: IRLocal, t: Any) -> bool:
         """Bind template register `p.reg_idx` to candidate target `t` (a local)."""
         reg = p.reg_idx
-        if reg is None or not isinstance(t, IRLocal) or t.reg_idx is None or t.web is not None:
+        if reg is None or not isinstance(t, IRLocal) or t.reg_idx is None:
             return False
         bound = self.locals_env.get(reg)
         if bound is not None:
