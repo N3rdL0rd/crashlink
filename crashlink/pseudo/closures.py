@@ -5,7 +5,7 @@ Closure and capture analysis: lambda detection, context hoisting and adapter hel
 from __future__ import annotations
 
 import re
-from typing import Optional, List, Dict, Tuple, cast, Iterator
+from typing import Optional, List, Dict, Set, Tuple, cast, Iterator
 from .doc import OPEN, CLOSE, strip
 from ..core import Bytecode, Function, Fun, Enum, Type
 from .. import disasm
@@ -26,6 +26,10 @@ from ..decomp import (
     IREnumConstruct,
     IREnumField,
     IRReturn,
+    IRStoreExpr,
+    IRForEachLoop,
+    IRIntRangeLoop,
+    IRUnliftedOpcode,
 )
 
 
@@ -157,8 +161,47 @@ def _is_capture_variable(value: IRExpression, ir_func: IRFunction) -> bool:
     )
 
 
+def _capture_writes(
+    node: IRStatement,
+    locals_: List[IRLocal],
+    ctx_param: Optional[str],
+    field_names: Set[str],
+) -> bool:
+    """Whether `node` itself rebinds a captured variable.
+
+    Captures are plain locals or reads of an enclosing closure's context parameter; a write
+    is a local assignment (including one folded into an expression as `IRStoreExpr`), a write
+    to a captured context field, or a loop binding the captured variable as its element."""
+    if isinstance(node, IRAssign):
+        target = node.target
+        if isinstance(target, IRLocal) and target in locals_:
+            return True
+        return (
+            isinstance(target, IREnumField)
+            and isinstance(target.value, IRLocal)
+            and target.value.name == ctx_param
+            and target.field_name in field_names
+        )
+    if isinstance(node, IRStoreExpr):
+        target = node.assign.target
+        return isinstance(target, IRLocal) and target in locals_
+    if isinstance(node, IRUnliftedOpcode):
+        # A raw opcode can write a register without naming the local it maps to.
+        return True
+    return (
+        isinstance(node, (IRForEachLoop, IRIntRangeLoop))
+        and node.elem in locals_
+    )
+
+
 def _captures_stable(ir_func: IRFunction, block: IRBlock, idx: int, captured: List[IRExpression]) -> bool:
-    """Whether every write to a captured variable runs before `block.statements[idx]` on every path to it."""
+    """Whether every write to a captured variable runs before `block.statements[idx]` on every path to it.
+
+    A statement that precedes the context's own statement in an enclosing block runs to
+    completion first, so a write anywhere inside it — including inside the arms of a switch
+    or the branches of a conditional that sits before the context — is settled. Only writes
+    in the statement containing the context, in later siblings, or in a loop that also holds
+    the context can still run afterwards and keep it unstable."""
 
     def ancestry(node: IRBlock) -> Optional[List[Tuple[IRBlock, int]]]:
         if node is block:
@@ -175,12 +218,21 @@ def _captures_stable(ir_func: IRFunction, block: IRBlock, idx: int, captured: Li
     if path is None:
         return False
     settled = {id(s) for owner, at in path for s in owner.statements[:at]}
-    variables = [c for c in captured if isinstance(c, IRLocal)]
-    for node in _walk_ir(ir_func.block):
-        if isinstance(node, IRAssign) and isinstance(node.target, IRLocal) and node.target in variables:
-            if id(node) not in settled:
+    locals_ = [c for c in captured if isinstance(c, IRLocal)]
+    ctx_param = getattr(ir_func, "_ctx_param_name", None)
+    field_names = {
+        c.field_name for c in captured if isinstance(c, IREnumField) and isinstance(c.value, IRLocal)
+    }
+
+    def walk(node: IRStatement, inside_settled: bool) -> bool:
+        if not inside_settled:
+            if id(node) in settled:
+                inside_settled = True
+            elif _capture_writes(node, locals_, ctx_param, field_names):
                 return False
-    return True
+        return all(walk(child, inside_settled) for child in node.get_children())
+
+    return walk(ir_func.block, False)
 
 
 def _parameters_shadow(params: List[str], captured: List[IRExpression]) -> bool:
