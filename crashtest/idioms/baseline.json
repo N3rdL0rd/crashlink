@@ -20,7 +20,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$ArrayBool.main: first opcode diff\n  orig: Type. r2. Dyn\n  recomp: Type. r2. Null\n  orig: JSGte. r7. r9. 11\n  recomp: JSGte. r7. r9. 12\n  orig: Bool. r4. False\n  recomp: Null. r5\n  orig: GetArray. r5. r1. r7\n  recomp: GetArray. r10. r1. r7\n  orig: SafeCast. r4. r5\n  recomp: UnsafeCast. r5. r10\n  orig: JFalse. r4. 1\n  recomp: SafeCast. r4. r5\n  orig: Incr. r3\n  recomp: JFalse. r4. 1\n  orig: JAlways. -15\n  recomp: Incr. r3\n  orig: ToDyn. r5. r3\n  recomp: JAlways. -16\n  orig: Call1. r6. $Sys.println. r5\n  recomp: ToDyn. r10. r3\n  orig: Int. r7. 1\n  recomp: Call1. r6. $Sys.println. r10\n  orig: Bool. r4. True\n  recomp: Int. r7. 1\n  orig: Field. r8. r0. 0\n  recomp: Bool. r4. True\n  orig: JULt. r7. r8. 1\n  recomp: ToDyn. r5. r4\n  orig: Call2. r6. hl.types.ArrayObj.__expand. r0. r7\n  recomp: Field. r8. r0. 0\n  orig: Field. r1. r0. \n  (op counts 50 vs 51)",
-     "elapsed": 1.225
+     "elapsed": 1.03
     },
     {
      "slug": "ArrayBounds",
@@ -38,7 +38,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.224
+     "elapsed": 1.023
     },
     {
      "slug": "ArrayCopy",
@@ -56,7 +56,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.15
+     "elapsed": 1.018
     },
     {
      "slug": "ArrayFloat",
@@ -74,7 +74,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$ArrayFloat.main: first opcode diff\n  orig: Int. r2. 0\n  recomp: ToDyn. r9. r7\n  orig: Field. r4. r0. 0\n  recomp: Call1. r5. $Sys.println. r9\n  orig: JULt. r2. r4. 2\n  recomp: Ret. r5\n  (op counts 63 vs 54)",
-     "elapsed": 1.181
+     "elapsed": 1.024
     },
     {
      "slug": "ArrayIntField",
@@ -92,7 +92,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.143
+     "elapsed": 1.021
     },
     {
      "slug": "ArrayIter",
@@ -110,7 +110,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.211
+     "elapsed": 1.11
     },
     {
      "slug": "ArrayMethods",
@@ -128,7 +128,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.188
+     "elapsed": 1.027
     },
     {
      "slug": "ArrayNested",
@@ -146,7 +146,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.145
+     "elapsed": 1.016
     },
     {
      "slug": "ArrayOfClosures",
@@ -164,7 +164,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.117
+     "elapsed": 1.025
     },
     {
      "slug": "ArrayString",
@@ -182,7 +182,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.114
+     "elapsed": 1.021
     },
     {
      "slug": "BoolAsInt",
@@ -200,7 +200,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.145
+     "elapsed": 1.022
     },
     {
      "slug": "BoolchainCompareChain",
@@ -218,7 +218,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.128
+     "elapsed": 0.982
     },
     {
      "slug": "BoolchainIf",
@@ -236,7 +236,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.125
+     "elapsed": 1.016
     },
     {
      "slug": "BoolchainInTernary",
@@ -254,7 +254,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.099
+     "elapsed": 1.013
     },
     {
      "slug": "BoolchainMixed",
@@ -272,7 +272,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.126
+     "elapsed": 1.014
     },
     {
      "slug": "BoolchainNestedParens",
@@ -290,7 +290,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.11
+     "elapsed": 1.061
     },
     {
      "slug": "BoolchainNot",
@@ -308,7 +308,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.108
+     "elapsed": 1.045
     },
     {
      "slug": "BoolchainOr",
@@ -326,7 +326,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.111
+     "elapsed": 1.001
     },
     {
      "slug": "BoolchainReturnIf",
@@ -344,7 +344,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.103
+     "elapsed": 0.998
     },
     {
      "slug": "BoolchainSideeffect",
@@ -362,7 +362,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.098
+     "elapsed": 0.993
     },
     {
      "slug": "CastOps",
@@ -380,7 +380,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.162
+     "elapsed": 1.019
     },
     {
      "slug": "ClosureArg",
@@ -398,7 +398,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.09
+     "elapsed": 0.995
     },
     {
      "slug": "ClosureBlockBody",
@@ -416,7 +416,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$ClosureBlockBody.make: first opcode diff\n  orig: Int. r3. 4\n  recomp: Int. r3. 0\n  orig: Int. r4. 0\n  recomp: Int. r3. 0\n  orig: Int. r5. 2\n  recomp: Call2. r1. hl.types.$ArrayBase.allocI32. r2. r3\n  orig: Shl. r5. r3. r5\n  recomp: NullCheck. r1\n  orig: SetMem. r2. r5. r4\n  recomp: Int. r3. 0\n  orig: Incr. r3\n  recomp: Int. r5. 0\n  orig: Int. r3. 1\n  recomp: Field. r6. r1. 0\n  orig: Call2. r1. hl.types.$ArrayBase.allocI32. r2. r3\n  recomp: JULt. r3. r6. 1\n  orig: EnumAlloc. r7. 0\n  recomp: Call2. r4. hl.types.ArrayBytes_Int.__expand. r1. r3\n  orig: SetEnumField. r7. 0. r0\n  recomp: Field. r2. r1. 1\n  orig: SetEnumField. r7. 1. r1\n  recomp: Int. r6. 2\n  orig: InstanceClosure. r6. <none>. r7\n  recomp: Shl. r6. r3. r6\n  orig: Ret. r6\n  recomp: SetMem. r2. r6. r5\n  (op counts 15 vs 20)",
-     "elapsed": 1.14
+     "elapsed": 1.0
     },
     {
      "slug": "ClosureCaptureStruct",
@@ -434,7 +434,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.102
+     "elapsed": 1.016
     },
     {
      "slug": "ClosureDynamicAdapter",
@@ -452,7 +452,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.103
+     "elapsed": 1.001
     },
     {
      "slug": "ClosureField",
@@ -470,7 +470,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.102
+     "elapsed": 0.999
     },
     {
      "slug": "ClosureInStruct",
@@ -488,7 +488,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$ClosureInStruct.main: first opcode diff\n  orig: StaticClosure. r0. <none>\n  recomp: Int. r1. 49\n  orig: GetGlobal. r2. global[String]\n  recomp: ToDyn. r2. r1\n  orig: NullCheck. r0\n  recomp: Call1. r0. $Sys.println. r2\n  orig: Int. r3. 7\n  recomp: GetGlobal. r3. global[String]\n  orig: CallClosure. r3. r0. [3]\n  recomp: Call1. r0. $Sys.println. r3\n  orig: ToDyn. r5. r3\n  recomp: Int. r1. 8\n  orig: Call1. r1. $Sys.println. r5\n  recomp: ToDyn. r2. r1\n  orig: Call1. r1. $Sys.println. r2\n  recomp: Call1. r0. $Sys.println. r2\n  orig: StaticClosure. r4. <none>\n  recomp: Ret. r0\n  (op counts 15 vs 9)",
-     "elapsed": 1.118
+     "elapsed": 1.001
     },
     {
      "slug": "ClosureLoopCapture",
@@ -506,7 +506,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.136
+     "elapsed": 1.013
     },
     {
      "slug": "ClosureManyCaptures",
@@ -524,7 +524,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.137
+     "elapsed": 0.995
     },
     {
      "slug": "ClosureNested",
@@ -542,7 +542,7 @@
      "score": 2,
      "error": null,
      "first_diff": "<none>: first opcode diff\n  orig: Type. r1. $ClosureNested\n  recomp: Type. r1. _ClosureNested.$__ClosureCtx_124\n  orig: Type. r2. ClosureNested\n  recomp: Type. r2. _ClosureNested.__ClosureCtx_124\n  orig: String. r3. 'ClosureNested'\n  recomp: Call2. r3. $Type.initEnum. r1. r2\n  orig: Call3. r4. $Type.initClass. r1. r2. r3\n  recomp: Field. r4. r3. 6\n  orig: Type. r1. $Date\n  recomp: Type. r1. _ClosureNested.$__ClosureCtx_126\n  orig: Type. r2. Date\n  recomp: Type. r2. _ClosureNested.__ClosureCtx_126\n  orig: String. r3. 'Date'\n  recomp: Call2. r3. $Type.initEnum. r1. r2\n  orig: Call3. r4. $Type.initClass. r1. r2. r3\n  recomp: Field. r4. r3. 6\n  orig: Type. r1. $Std\n  recomp: Type. r1. $ClosureNested\n  orig: Type. r2. Std\n  recomp: Type. r2. ClosureNested\n  orig: String. r3. 'Std'\n  recomp: String. r5. 'ClosureNested'\n \n  (op counts 176 vs 184)",
-     "elapsed": 1.153
+     "elapsed": 1.008
     },
     {
      "slug": "ClosureOptional",
@@ -560,7 +560,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$ClosureOptional.make: first opcode diff\n",
-     "elapsed": 1.131
+     "elapsed": 1.045
     },
     {
      "slug": "ClosureReturnClosure",
@@ -578,7 +578,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.133
+     "elapsed": 1.068
     },
     {
      "slug": "ClosureStaticCapture",
@@ -596,7 +596,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.163
+     "elapsed": 1.041
     },
     {
      "slug": "ClosureTwoCaptures",
@@ -614,7 +614,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.174
+     "elapsed": 1.042
     },
     {
      "slug": "ComparisonChains",
@@ -632,7 +632,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.135
+     "elapsed": 1.01
     },
     {
      "slug": "CompoundArray",
@@ -650,7 +650,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.185
+     "elapsed": 1.037
     },
     {
      "slug": "CompoundBitwise",
@@ -668,7 +668,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.15
+     "elapsed": 1.033
     },
     {
      "slug": "CompoundExprIndex",
@@ -686,7 +686,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$CompoundExprIndex.main: first opcode diff\n  orig: Field. r4. r0. 0\n  recomp: Field. r6. r0. 0\n  orig: JULt. r2. r4. 1\n  recomp: JULt. r2. r6. 2\n  orig: Call2. r5. hl.types.ArrayBytes_Int.__expand. r0. r2\n  recomp: Int. r4. 0\n  orig: Field. r1. r0. 1\n  recomp: JAlways. 4\n  orig: Int. r4. 2\n  recomp: Field. r1. r0. 1\n  orig: Shl. r4. r2. r4\n  recomp: Int. r6. 2\n  orig: GetMem. r6. r1. r4\n  recomp: Shl. r6. r2. r6\n  orig: Int. r7. 7\n  recomp: GetMem. r4. r1. r6\n  orig: SMod. r6. r6. r7\n  recomp: Int. r6. 7\n  orig: SetMem. r1. r4. r6\n  recomp: SMod. r4. r4. r6\n  orig: Int. r3. 1\n  recomp: Field. r6. r0. 0\n  orig: Field. r4. r0. 0\n  recomp: JULt. r2. r6. 1\n  orig: JULt. r3. r4. 2\n  recomp: Call2. r5. hl.types.ArrayBytes_Int.__expand. r0. r2\n  orig: Int. r3. 0\n  recomp: Field. r1. r0. 1\n  orig: JAlways. 4\n  recomp: Int. r6. 2\n  orig: Fi\n  (op counts 66 vs 73)",
-     "elapsed": 1.167
+     "elapsed": 1.015
     },
     {
      "slug": "CompoundField",
@@ -704,7 +704,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.158
+     "elapsed": 1.006
     },
     {
      "slug": "CompoundFloat",
@@ -722,7 +722,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.121
+     "elapsed": 1.01
     },
     {
      "slug": "CompoundLocal",
@@ -740,7 +740,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.128
+     "elapsed": 0.995
     },
     {
      "slug": "CompoundStatic",
@@ -758,7 +758,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.166
+     "elapsed": 1.008
     },
     {
      "slug": "CompoundString",
@@ -776,7 +776,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.104
+     "elapsed": 1.016
     },
     {
      "slug": "DeclAfterCall",
@@ -794,7 +794,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.093
+     "elapsed": 0.995
     },
     {
      "slug": "DeclInBranches",
@@ -812,7 +812,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.142
+     "elapsed": 0.995
     },
     {
      "slug": "DeclLoopScope",
@@ -830,7 +830,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.09
+     "elapsed": 0.953
     },
     {
      "slug": "DeclMidBlock",
@@ -848,7 +848,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.103
+     "elapsed": 0.969
     },
     {
      "slug": "DeclUnusedLater",
@@ -866,7 +866,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.146
+     "elapsed": 1.036
     },
     {
      "slug": "DeepExpr",
@@ -884,7 +884,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.125
+     "elapsed": 1.084
     },
     {
      "slug": "DupArrayLoad",
@@ -902,7 +902,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.138
+     "elapsed": 1.081
     },
     {
      "slug": "DupCondLoad",
@@ -920,7 +920,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.161
+     "elapsed": 1.033
     },
     {
      "slug": "DupFieldLoad",
@@ -938,7 +938,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.132
+     "elapsed": 1.027
     },
     {
      "slug": "DupMethodArg",
@@ -956,7 +956,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.156
+     "elapsed": 1.019
     },
     {
      "slug": "DupStaticLoad",
@@ -974,7 +974,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.163
+     "elapsed": 1.018
     },
     {
      "slug": "DynFuncArray",
@@ -992,7 +992,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.125
+     "elapsed": 1.014
     },
     {
      "slug": "DynFuncMember",
@@ -1010,7 +1010,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.105
+     "elapsed": 1.044
     },
     {
      "slug": "DynFuncNullCheck",
@@ -1028,7 +1028,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.142
+     "elapsed": 1.043
     },
     {
      "slug": "DynFuncParam",
@@ -1046,7 +1046,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.176
+     "elapsed": 1.01
     },
     {
      "slug": "DynFuncStruct",
@@ -1064,7 +1064,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.166
+     "elapsed": 1.009
     },
     {
      "slug": "DynamicDispatch",
@@ -1082,7 +1082,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.155
+     "elapsed": 1.03
     },
     {
      "slug": "EnumBasic",
@@ -1100,7 +1100,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.138
+     "elapsed": 1.03
     },
     {
      "slug": "ExceptionCustom",
@@ -1113,12 +1113,12 @@
      "behavior_error": null,
      "functions": 3,
      "missing": 0,
-     "exact": 2,
-     "equivalent": 2,
-     "score": 2,
+     "exact": 3,
+     "equivalent": 3,
+     "score": 4,
      "error": null,
-     "first_diff": "$ExceptionCustom.main: first opcode diff\n  orig: GetGlobal. r2. global[$MyError]\n  recomp: GetGlobal. r4. global[$MyError]\n  orig: Call2. r3. hl.BaseType.check. r2. r0\n  recomp: Call2. r2. $Std.is. r0. r4\n  orig: JFalse. r3. 7\n  recomp: JFalse. r2. 7\n  orig: UnsafeCast. r4. r0\n  recomp: GetGlobal. r5. global[String]\n  orig: GetGlobal. r5. global[String]\n  recomp: SafeCast. r7. r0\n  orig: NullCheck. r4\n  recomp: NullCheck. r7\n  orig: Field. r6. r4. 0\n  recomp: Field. r6. r7. 0\n  orig: Trap. r7. 5\n  recomp: Trap. r3. 5\n  orig: New. r4\n  recomp: New. r7\n  orig: Call2. r1. $MyError.__constructor__. r4. r5\n  recomp: Call2. r1. $MyError.__constructor__. r7. r5\n  orig: Throw. r4\n  recomp: Throw. r7\n  orig: GetGlobal. r2. global[$MyError]\n  recomp: GetGlobal. r4. global[$MyError]\n  orig: Call2. r3. hl.BaseType.check. r2. r7\n  recomp: Cal\n  (op counts 32 vs 31)",
-     "elapsed": 1.122
+     "first_diff": null,
+     "elapsed": 1.013
     },
     {
      "slug": "FinallyReturn",
@@ -1136,7 +1136,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$FinallyReturn.f: first opcode diff\n  orig: Trap. r3. 7\n  recomp: Int. r3. 0\n  orig: JTrue. r0. 2\n  recomp: Trap. r4. 9\n  orig: GetGlobal. r4. global[String]\n  recomp: JTrue. r0. 2\n  orig: Throw. r4\n  recomp: GetGlobal. r5. global[String]\n  orig: Int. r5. 1\n  recomp: Throw. r5\n  orig: Mov. r1. r5\n  recomp: Int. r6. 1\n  orig: EndTrap. r1\n  recomp: Mov. r3. r6\n  orig: JAlways. 2\n  recomp: Int. r6. 1\n  orig: Int. r5. 2\n  recomp: Mov. r1. r6\n  orig: Mov. r1. r5\n  recomp: EndTrap. r1\n  orig: GetGlobal. r4. global[String]\n  recomp: JAlways. 4\n  orig: Ref. r6. r5\n  recomp: Int. r6. 2\n  orig: Call2. r7. std.itos. r5. r6\n  recomp: Mov. r3. r6\n  orig: Call2. r8. $String.__alloc__. r7. r5\n  recomp: Int. r6. 2\n  orig: Call2. r4. $String.__add__. r4. r8\n  recomp: Mov. r1. r6\n  orig: Call1. r2. $Sys.println. r4\n  recomp: GetGlobal. r5. gl\n  (op counts 18 vs 24)",
-     "elapsed": 1.206
+     "elapsed": 1.014
     },
     {
      "slug": "FloatAbsIdiom",
@@ -1154,7 +1154,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.127
+     "elapsed": 0.997
     },
     {
      "slug": "FloatArith",
@@ -1172,7 +1172,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.157
+     "elapsed": 0.992
     },
     {
      "slug": "FloatCompare",
@@ -1190,7 +1190,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.174
+     "elapsed": 1.033
     },
     {
      "slug": "FloatIntMix",
@@ -1208,7 +1208,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.144
+     "elapsed": 1.008
     },
     {
      "slug": "FloatNan",
@@ -1226,7 +1226,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.108
+     "elapsed": 0.969
     },
     {
      "slug": "FloatNegZero",
@@ -1244,7 +1244,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.135
+     "elapsed": 0.977
     },
     {
      "slug": "FloatNegation",
@@ -1262,7 +1262,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.137
+     "elapsed": 1.044
     },
     {
      "slug": "ForLoops",
@@ -1280,7 +1280,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.128
+     "elapsed": 1.055
     },
     {
      "slug": "GenericClass",
@@ -1298,7 +1298,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.137
+     "elapsed": 0.992
     },
     {
      "slug": "GenericFunc",
@@ -1316,7 +1316,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$GenericFunc.main: first opcode diff\n  orig: Call1. r0. $Sys.println. r4\n  recomp: JNotNull. r4. 2\n  orig: Int. r2. 1\n  recomp: Null. r5\n  orig: ToDyn. r3. r2\n  recomp: JAlways. 1\n  orig: GetGlobal. r4. global[String]\n  recomp: Call1. r5. $Std.string. r4\n  orig: Call2. r4. $GenericFunc.pair. r3. r4\n  recomp: Call1. r0. $Sys.println. r5\n  orig: Call1. r0. $Sys.println. r4\n  recomp: Int. r2. 1\n  orig: Ret. r0\n  recomp: ToDyn. r3. r2\n  (op counts 19 vs 23)",
-     "elapsed": 1.122
+     "elapsed": 1.035
     },
     {
      "slug": "GotoLikeFlag",
@@ -1334,7 +1334,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.076
+     "elapsed": 1.023
     },
     {
      "slug": "IncdecArray",
@@ -1352,7 +1352,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.119
+     "elapsed": 1.018
     },
     {
      "slug": "IncdecExpr",
@@ -1370,7 +1370,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.08
+     "elapsed": 0.986
     },
     {
      "slug": "IncdecField",
@@ -1388,7 +1388,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.135
+     "elapsed": 0.983
     },
     {
      "slug": "IncdecFor",
@@ -1406,7 +1406,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.078
+     "elapsed": 1.028
     },
     {
      "slug": "IncdecLocal",
@@ -1424,7 +1424,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.096
+     "elapsed": 1.013
     },
     {
      "slug": "IncdecNestedIndex",
@@ -1442,7 +1442,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.127
+     "elapsed": 1.038
     },
     {
      "slug": "IncdecStatic",
@@ -1460,7 +1460,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.133
+     "elapsed": 1.014
     },
     {
      "slug": "InlineArray",
@@ -1478,7 +1478,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.15
+     "elapsed": 1.059
     },
     {
      "slug": "InlineBool",
@@ -1496,7 +1496,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.099
+     "elapsed": 1.014
     },
     {
      "slug": "InlineChain",
@@ -1514,7 +1514,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.101
+     "elapsed": 1.026
     },
     {
      "slug": "InlineEarlyReturn",
@@ -1532,7 +1532,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.136
+     "elapsed": 0.984
     },
     {
      "slug": "InlineField",
@@ -1550,7 +1550,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.162
+     "elapsed": 1.046
     },
     {
      "slug": "InlineLocalVar",
@@ -1568,7 +1568,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.103
+     "elapsed": 1.047
     },
     {
      "slug": "InlineLoop",
@@ -1586,7 +1586,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.125
+     "elapsed": 1.01
     },
     {
      "slug": "InlineNestedCallArg",
@@ -1604,7 +1604,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.239
+     "elapsed": 1.002
     },
     {
      "slug": "InlineSimple",
@@ -1622,7 +1622,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.13
+     "elapsed": 1.117
     },
     {
      "slug": "InlineSwitch",
@@ -1640,7 +1640,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.133
+     "elapsed": 1.017
     },
     {
      "slug": "InlineTry",
@@ -1658,7 +1658,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.275
+     "elapsed": 1.108
     },
     {
      "slug": "InlineTwoSites",
@@ -1676,7 +1676,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.28
+     "elapsed": 1.025
     },
     {
      "slug": "IntAbsIdiom",
@@ -1694,7 +1694,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.107
+     "elapsed": 1.126
     },
     {
      "slug": "IntBitops",
@@ -1712,7 +1712,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.231
+     "elapsed": 0.996
     },
     {
      "slug": "IntDivmod",
@@ -1730,7 +1730,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.229
+     "elapsed": 1.192
     },
     {
      "slug": "LabeledBreak",
@@ -1748,7 +1748,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.271
+     "elapsed": 1.183
     },
     {
      "slug": "ManyLocals",
@@ -1766,7 +1766,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.247
+     "elapsed": 1.216
     },
     {
      "slug": "MapBasic",
@@ -1784,7 +1784,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.219
+     "elapsed": 1.166
     },
     {
      "slug": "MathFuncs",
@@ -1802,7 +1802,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.085
+     "elapsed": 1.155
     },
     {
      "slug": "ModuleTypesSameFile",
@@ -1820,7 +1820,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.119
+     "elapsed": 1.05
     },
     {
      "slug": "NegPrecedence",
@@ -1838,7 +1838,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.102
+     "elapsed": 1.045
     },
     {
      "slug": "NestedTypedef",
@@ -1856,7 +1856,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.102
+     "elapsed": 1.081
     },
     {
      "slug": "NullChecks",
@@ -1874,7 +1874,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.103
+     "elapsed": 1.034
     },
     {
      "slug": "NullCoalesceChain",
@@ -1892,7 +1892,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.117
+     "elapsed": 1.051
     },
     {
      "slug": "OptargsCallback",
@@ -1910,7 +1910,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.126
+     "elapsed": 1.041
     },
     {
      "slug": "OptargsDep",
@@ -1928,7 +1928,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.111
+     "elapsed": 1.049
     },
     {
      "slug": "OptargsExplicit",
@@ -1946,7 +1946,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.106
+     "elapsed": 1.048
     },
     {
      "slug": "OptargsFloatBool",
@@ -1964,7 +1964,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.134
+     "elapsed": 1.043
     },
     {
      "slug": "OptargsMiddle",
@@ -1982,7 +1982,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$OptargsMiddle.f: first opcode diff\n  orig: JNotNull. r1. 2\n  recomp: JNotNull. r1. 3\n  orig: GetGlobal. r7. global[String]\n  recomp: GetGlobal. r8. global[String]\n  orig: JAlways. 6\n  recomp: Mov. r7. r8\n  orig: GetGlobal. r7. global[String]\n  recomp: JAlways. 9\n  orig: JNotNull. r1. 2\n  recomp: JNotNull. r1. 3\n  orig: Null. r8\n  recomp: Null. r9\n  orig: JAlways. 1\n  recomp: Mov. r8. r9\n  orig: Call1. r8. $Std.string. r1\n  recomp: JAlways. 2\n  orig: Call2. r7. $String.__add__. r7. r8\n  recomp: Call1. r9. $Std.string. r1\n  orig: Call2. r3. $String.__add__. r3. r7\n  recomp: Mov. r8. r9\n  orig: GetGlobal. r7. global[String]\n  recomp: GetGlobal. r9. global[String]\n  orig: Call2. r3. $String.__add__. r3. r7\n  recomp: Call2. r9. $String.__add__. r9. r8\n  orig: Call2. r3. $String.__add__. r3. r2\n  recomp: Mov. r7. r9\n  orig: Ret. \n  (op counts 20 vs 24)",
-     "elapsed": 1.121
+     "elapsed": 1.078
     },
     {
      "slug": "OptargsMulti",
@@ -2000,7 +2000,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.106
+     "elapsed": 1.052
     },
     {
      "slug": "OptargsNullExplicit",
@@ -2018,7 +2018,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.103
+     "elapsed": 1.032
     },
     {
      "slug": "OptargsOmitted",
@@ -2036,7 +2036,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.124
+     "elapsed": 1.049
     },
     {
      "slug": "OptargsString",
@@ -2054,7 +2054,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.107
+     "elapsed": 1.038
     },
     {
      "slug": "OptargsTwoCallers",
@@ -2072,7 +2072,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.114
+     "elapsed": 1.037
     },
     {
      "slug": "PrivateBaseClass",
@@ -2090,7 +2090,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.123
+     "elapsed": 1.046
     },
     {
      "slug": "PrivateClass",
@@ -2108,7 +2108,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.138
+     "elapsed": 1.005
     },
     {
      "slug": "PrivateEnum",
@@ -2126,7 +2126,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.207
+     "elapsed": 1.032
     },
     {
      "slug": "PrivateInterfaceImpl",
@@ -2144,7 +2144,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.13
+     "elapsed": 1.03
     },
     {
      "slug": "Recursion",
@@ -2162,7 +2162,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.135
+     "elapsed": 1.069
     },
     {
      "slug": "RmwArrayArith",
@@ -2180,7 +2180,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.084
+     "elapsed": 1.044
     },
     {
      "slug": "RmwArrayCallArg",
@@ -2198,7 +2198,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.111
+     "elapsed": 1.037
     },
     {
      "slug": "RmwArrayOr",
@@ -2216,7 +2216,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.11
+     "elapsed": 1.02
     },
     {
      "slug": "RmwNestedArray",
@@ -2234,7 +2234,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.13
+     "elapsed": 1.043
     },
     {
      "slug": "RmwStructField",
@@ -2252,7 +2252,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.114
+     "elapsed": 1.025
     },
     {
      "slug": "StaticClosureArray",
@@ -2270,7 +2270,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.139
+     "elapsed": 1.04
     },
     {
      "slug": "StaticInit",
@@ -2288,7 +2288,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.122
+     "elapsed": 1.036
     },
     {
      "slug": "StringCompare",
@@ -2306,7 +2306,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.108
+     "elapsed": 1.05
     },
     {
      "slug": "StringConcat",
@@ -2324,7 +2324,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.126
+     "elapsed": 1.024
     },
     {
      "slug": "StringEdge",
@@ -2342,7 +2342,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.089
+     "elapsed": 1.034
     },
     {
      "slug": "StringInterp",
@@ -2360,7 +2360,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.092
+     "elapsed": 1.027
     },
     {
      "slug": "StringOps",
@@ -2378,7 +2378,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.085
+     "elapsed": 1.026
     },
     {
      "slug": "StructBasic",
@@ -2396,7 +2396,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.09
+     "elapsed": 1.008
     },
     {
      "slug": "StructFuncField",
@@ -2414,7 +2414,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.143
+     "elapsed": 1.015
     },
     {
      "slug": "StructInArray",
@@ -2432,7 +2432,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.124
+     "elapsed": 1.043
     },
     {
      "slug": "StructNull",
@@ -2450,7 +2450,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.102
+     "elapsed": 1.068
     },
     {
      "slug": "StructOptional",
@@ -2468,7 +2468,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.144
+     "elapsed": 1.059
     },
     {
      "slug": "StructPassReturn",
@@ -2486,7 +2486,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.103
+     "elapsed": 1.062
     },
     {
      "slug": "StructRmw",
@@ -2504,7 +2504,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.083
+     "elapsed": 1.029
     },
     {
      "slug": "StructTypedef",
@@ -2522,7 +2522,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.097
+     "elapsed": 1.034
     },
     {
      "slug": "SwitchBoolArms",
@@ -2540,7 +2540,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.149
+     "elapsed": 1.028
     },
     {
      "slug": "SwitchEnum",
@@ -2558,7 +2558,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.09
+     "elapsed": 1.046
     },
     {
      "slug": "SwitchEnumInLoop",
@@ -2576,7 +2576,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.134
+     "elapsed": 1.063
     },
     {
      "slug": "SwitchEnumParams",
@@ -2594,7 +2594,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.1
+     "elapsed": 1.08
     },
     {
      "slug": "SwitchFallthroughInt",
@@ -2612,7 +2612,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.094
+     "elapsed": 1.06
     },
     {
      "slug": "SwitchFallthroughValue",
@@ -2630,7 +2630,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.093
+     "elapsed": 1.091
     },
     {
      "slug": "SwitchInLoop",
@@ -2648,7 +2648,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.115
+     "elapsed": 1.063
     },
     {
      "slug": "SwitchInt",
@@ -2666,7 +2666,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.135
+     "elapsed": 1.03
     },
     {
      "slug": "SwitchManyCases",
@@ -2684,7 +2684,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.091
+     "elapsed": 1.06
     },
     {
      "slug": "SwitchNested",
@@ -2702,7 +2702,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.105
+     "elapsed": 1.101
     },
     {
      "slug": "SwitchSharedTail",
@@ -2720,7 +2720,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.127
+     "elapsed": 1.051
     },
     {
      "slug": "SwitchString",
@@ -2738,7 +2738,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.114
+     "elapsed": 1.105
     },
     {
      "slug": "SwitchValue",
@@ -2756,7 +2756,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.152
+     "elapsed": 1.083
     },
     {
      "slug": "SwitchWhileBreak",
@@ -2774,7 +2774,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.133
+     "elapsed": 1.083
     },
     {
      "slug": "SwitchWhileContinue",
@@ -2792,7 +2792,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.113
+     "elapsed": 1.086
     },
     {
      "slug": "SwitchWhileTail",
@@ -2810,7 +2810,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.108
+     "elapsed": 1.043
     },
     {
      "slug": "TernaryInit",
@@ -2828,7 +2828,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.106
+     "elapsed": 1.071
     },
     {
      "slug": "TernaryNested",
@@ -2846,7 +2846,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.089
+     "elapsed": 1.098
     },
     {
      "slug": "TernaryNull",
@@ -2864,7 +2864,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.102
+     "elapsed": 1.064
     },
     {
      "slug": "TryCatchFinally",
@@ -2882,7 +2882,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.088
+     "elapsed": 1.056
     },
     {
      "slug": "TryTypedCatch",
@@ -2895,12 +2895,12 @@
      "behavior_error": null,
      "functions": 2,
      "missing": 0,
-     "exact": 1,
-     "equivalent": 1,
-     "score": 2,
+     "exact": 2,
+     "equivalent": 2,
+     "score": 4,
      "error": null,
-     "first_diff": "$TryTypedCatch.main: first opcode diff\n  orig: Trap. r0. 5\n  recomp: Null. r0\n  orig: Int. r2. 1\n  recomp: Trap. r2. 5\n  orig: ToDyn. r0. r2\n  recomp: Int. r3. 1\n  orig: Call1. r1. $TryTypedCatch.fail. r0\n  recomp: ToDyn. r2. r3\n  orig: EndTrap. r1\n  recomp: Call1. r1. $TryTypedCatch.fail. r2\n  orig: JAlways. 13\n  recomp: EndTrap. r1\n  orig: GetGlobal. r3. global[hl.BaseType]\n  recomp: JAlways. 13\n  orig: Call2. r4. hl.BaseType.check. r3. r0\n  recomp: GetGlobal. r6. global[hl.BaseType]\n  orig: JFalse. r4. 8\n  recomp: Call2. r4. $Std.is. r2. r6\n  orig: SafeCast. r5. r0\n  recomp: JFalse. r4. 8\n  orig: GetGlobal. r6. global[String]\n  recomp: GetGlobal. r7. global[String]\n  orig: Ref. r7. r5\n  recomp: SafeCast. r3. r2\n  orig: Call2. r8. std.itos. r5. r7\n  recomp: Ref. r8. r3\n  orig: Call2. r9. $String.__alloc__. r8. r5\n  recomp: Ca\n  (op counts 39 vs 41)",
-     "elapsed": 1.043
+     "first_diff": null,
+     "elapsed": 0.975
     },
     {
      "slug": "UintArith",
@@ -2918,7 +2918,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.0
+     "elapsed": 0.968
     },
     {
      "slug": "UintChannels",
@@ -2936,7 +2936,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 0.984
+     "elapsed": 1.0
     },
     {
      "slug": "UintShift",
@@ -2954,7 +2954,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 0.996
+     "elapsed": 0.976
     },
     {
      "slug": "WhileCapture",
@@ -2972,7 +2972,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.003
+     "elapsed": 0.989
     }
    ]
   },
@@ -2996,7 +2996,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$ArrayBool.main: first opcode diff\n  orig: Type. r2. Dyn\n  recomp: Type. r2. Null\n  orig: JSGte. r7. r9. 11\n  recomp: JSGte. r7. r9. 12\n  orig: Bool. r4. False\n  recomp: Null. r5\n  orig: GetArray. r5. r1. r7\n  recomp: GetArray. r10. r1. r7\n  orig: SafeCast. r4. r5\n  recomp: UnsafeCast. r5. r10\n  orig: JFalse. r4. 1\n  recomp: SafeCast. r4. r5\n  orig: Incr. r3\n  recomp: JFalse. r4. 1\n  orig: JAlways. -15\n  recomp: Incr. r3\n  orig: ToDyn. r5. r3\n  recomp: JAlways. -16\n  orig: Call1. r6. $Sys.println. r5\n  recomp: ToDyn. r10. r3\n  orig: Int. r7. 1\n  recomp: Call1. r6. $Sys.println. r10\n  orig: Bool. r4. True\n  recomp: Int. r7. 1\n  orig: Field. r8. r0. 0\n  recomp: Bool. r4. True\n  orig: JULt. r7. r8. 1\n  recomp: ToDyn. r5. r4\n  orig: Call2. r6. hl.types.ArrayObj.__expand. r0. r7\n  recomp: Field. r8. r0. 0\n  orig: Field. r1. r0. \n  (op counts 50 vs 51)",
-     "elapsed": 1.191
+     "elapsed": 1.004
     },
     {
      "slug": "ArrayBounds",
@@ -3014,7 +3014,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.179
+     "elapsed": 1.03
     },
     {
      "slug": "ArrayCopy",
@@ -3032,7 +3032,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.195
+     "elapsed": 1.006
     },
     {
      "slug": "ArrayFloat",
@@ -3050,7 +3050,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$ArrayFloat.main: first opcode diff\n  orig: Int. r2. 0\n  recomp: ToDyn. r9. r7\n  orig: Field. r4. r0. 0\n  recomp: Call1. r5. $Sys.println. r9\n  orig: JULt. r2. r4. 2\n  recomp: Ret. r5\n  (op counts 63 vs 54)",
-     "elapsed": 1.195
+     "elapsed": 0.973
     },
     {
      "slug": "ArrayIntField",
@@ -3068,7 +3068,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.228
+     "elapsed": 0.982
     },
     {
      "slug": "ArrayIter",
@@ -3086,7 +3086,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.188
+     "elapsed": 1.01
     },
     {
      "slug": "ArrayMethods",
@@ -3104,7 +3104,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.185
+     "elapsed": 0.976
     },
     {
      "slug": "ArrayNested",
@@ -3122,7 +3122,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.183
+     "elapsed": 0.986
     },
     {
      "slug": "ArrayOfClosures",
@@ -3140,7 +3140,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.162
+     "elapsed": 0.978
     },
     {
      "slug": "ArrayString",
@@ -3158,7 +3158,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.306
+     "elapsed": 0.967
     },
     {
      "slug": "BoolAsInt",
@@ -3176,7 +3176,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.177
+     "elapsed": 0.962
     },
     {
      "slug": "BoolchainCompareChain",
@@ -3194,7 +3194,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.217
+     "elapsed": 0.976
     },
     {
      "slug": "BoolchainIf",
@@ -3212,7 +3212,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.293
+     "elapsed": 0.944
     },
     {
      "slug": "BoolchainInTernary",
@@ -3230,7 +3230,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.279
+     "elapsed": 0.973
     },
     {
      "slug": "BoolchainMixed",
@@ -3248,7 +3248,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.294
+     "elapsed": 0.946
     },
     {
      "slug": "BoolchainNestedParens",
@@ -3266,7 +3266,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.246
+     "elapsed": 0.99
     },
     {
      "slug": "BoolchainNot",
@@ -3284,7 +3284,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.206
+     "elapsed": 0.949
     },
     {
      "slug": "BoolchainOr",
@@ -3302,7 +3302,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.172
+     "elapsed": 1.003
     },
     {
      "slug": "BoolchainReturnIf",
@@ -3320,7 +3320,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.255
+     "elapsed": 1.001
     },
     {
      "slug": "BoolchainSideeffect",
@@ -3338,7 +3338,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.186
+     "elapsed": 0.994
     },
     {
      "slug": "CastOps",
@@ -3356,7 +3356,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.287
+     "elapsed": 1.031
     },
     {
      "slug": "ClosureArg",
@@ -3374,7 +3374,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.194
+     "elapsed": 1.019
     },
     {
      "slug": "ClosureBlockBody",
@@ -3392,7 +3392,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$ClosureBlockBody.make: first opcode diff\n  orig: Int. r3. 4\n  recomp: Int. r3. 0\n  orig: Int. r4. 0\n  recomp: Int. r3. 0\n  orig: Int. r5. 2\n  recomp: Call2. r1. hl.types.$ArrayBase.allocI32. r2. r3\n  orig: Shl. r5. r3. r5\n  recomp: NullCheck. r1\n  orig: SetMem. r2. r5. r4\n  recomp: Int. r3. 0\n  orig: Incr. r3\n  recomp: Int. r5. 0\n  orig: Int. r3. 1\n  recomp: Field. r6. r1. 0\n  orig: Call2. r1. hl.types.$ArrayBase.allocI32. r2. r3\n  recomp: JULt. r3. r6. 1\n  orig: EnumAlloc. r7. 0\n  recomp: Call2. r4. hl.types.ArrayBytes_Int.__expand. r1. r3\n  orig: SetEnumField. r7. 0. r0\n  recomp: Field. r2. r1. 1\n  orig: SetEnumField. r7. 1. r1\n  recomp: Int. r6. 2\n  orig: InstanceClosure. r6. <none>. r7\n  recomp: Shl. r6. r3. r6\n  orig: Ret. r6\n  recomp: SetMem. r2. r6. r5\n  (op counts 15 vs 20)",
-     "elapsed": 1.237
+     "elapsed": 1.013
     },
     {
      "slug": "ClosureCaptureStruct",
@@ -3410,7 +3410,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.328
+     "elapsed": 1.002
     },
     {
      "slug": "ClosureDynamicAdapter",
@@ -3428,7 +3428,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.226
+     "elapsed": 1.002
     },
     {
      "slug": "ClosureField",
@@ -3446,7 +3446,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.233
+     "elapsed": 0.985
     },
     {
      "slug": "ClosureInStruct",
@@ -3464,7 +3464,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$ClosureInStruct.main: first opcode diff\n  orig: StaticClosure. r0. <none>\n  recomp: Int. r1. 49\n  orig: GetGlobal. r2. global[String]\n  recomp: ToDyn. r2. r1\n  orig: NullCheck. r0\n  recomp: Call1. r0. $Sys.println. r2\n  orig: Int. r3. 7\n  recomp: GetGlobal. r3. global[String]\n  orig: CallClosure. r3. r0. [3]\n  recomp: Call1. r0. $Sys.println. r3\n  orig: ToDyn. r5. r3\n  recomp: Int. r1. 8\n  orig: Call1. r1. $Sys.println. r5\n  recomp: ToDyn. r2. r1\n  orig: Call1. r1. $Sys.println. r2\n  recomp: Call1. r0. $Sys.println. r2\n  orig: StaticClosure. r4. <none>\n  recomp: Ret. r0\n  (op counts 15 vs 9)",
-     "elapsed": 1.235
+     "elapsed": 1.025
     },
     {
      "slug": "ClosureLoopCapture",
@@ -3482,7 +3482,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.196
+     "elapsed": 0.985
     },
     {
      "slug": "ClosureManyCaptures",
@@ -3500,7 +3500,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.192
+     "elapsed": 0.978
     },
     {
      "slug": "ClosureNested",
@@ -3518,7 +3518,7 @@
      "score": 2,
      "error": null,
      "first_diff": "<none>: first opcode diff\n  orig: Type. r1. $ClosureNested\n  recomp: Type. r1. _ClosureNested.$__ClosureCtx_135\n  orig: Type. r2. ClosureNested\n  recomp: Type. r2. _ClosureNested.__ClosureCtx_135\n  orig: String. r3. 'ClosureNested'\n  recomp: Call2. r3. $Type.initEnum. r1. r2\n  orig: Call3. r4. $Type.initClass. r1. r2. r3\n  recomp: Field. r4. r3. 6\n  orig: Type. r1. $Date\n  recomp: Type. r1. _ClosureNested.$__ClosureCtx_137\n  orig: Type. r2. Date\n  recomp: Type. r2. _ClosureNested.__ClosureCtx_137\n  orig: String. r3. 'Date'\n  recomp: Call2. r3. $Type.initEnum. r1. r2\n  orig: Call3. r4. $Type.initClass. r1. r2. r3\n  recomp: Field. r4. r3. 6\n  orig: Type. r1. $Std\n  recomp: Type. r1. $ClosureNested\n  orig: Type. r2. Std\n  recomp: Type. r2. ClosureNested\n  orig: String. r3. 'Std'\n  recomp: String. r5. 'ClosureNested'\n \n  (op counts 202 vs 210)",
-     "elapsed": 1.3
+     "elapsed": 0.982
     },
     {
      "slug": "ClosureOptional",
@@ -3536,7 +3536,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$ClosureOptional.make: first opcode diff\n",
-     "elapsed": 1.186
+     "elapsed": 0.981
     },
     {
      "slug": "ClosureReturnClosure",
@@ -3554,7 +3554,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.241
+     "elapsed": 1.004
     },
     {
      "slug": "ClosureStaticCapture",
@@ -3572,7 +3572,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.189
+     "elapsed": 1.001
     },
     {
      "slug": "ClosureTwoCaptures",
@@ -3590,7 +3590,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.271
+     "elapsed": 0.998
     },
     {
      "slug": "ComparisonChains",
@@ -3608,7 +3608,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.193
+     "elapsed": 0.954
     },
     {
      "slug": "CompoundArray",
@@ -3626,7 +3626,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.288
+     "elapsed": 1.021
     },
     {
      "slug": "CompoundBitwise",
@@ -3644,7 +3644,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.255
+     "elapsed": 0.977
     },
     {
      "slug": "CompoundExprIndex",
@@ -3662,7 +3662,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.233
+     "elapsed": 1.007
     },
     {
      "slug": "CompoundField",
@@ -3680,7 +3680,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.26
+     "elapsed": 0.994
     },
     {
      "slug": "CompoundFloat",
@@ -3698,7 +3698,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.25
+     "elapsed": 1.011
     },
     {
      "slug": "CompoundLocal",
@@ -3716,7 +3716,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.219
+     "elapsed": 0.989
     },
     {
      "slug": "CompoundStatic",
@@ -3734,7 +3734,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.265
+     "elapsed": 0.963
     },
     {
      "slug": "CompoundString",
@@ -3752,7 +3752,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.216
+     "elapsed": 1.013
     },
     {
      "slug": "DeclAfterCall",
@@ -3770,7 +3770,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.115
+     "elapsed": 1.033
     },
     {
      "slug": "DeclInBranches",
@@ -3788,7 +3788,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.203
+     "elapsed": 0.974
     },
     {
      "slug": "DeclLoopScope",
@@ -3806,7 +3806,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.233
+     "elapsed": 0.963
     },
     {
      "slug": "DeclMidBlock",
@@ -3824,7 +3824,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.195
+     "elapsed": 1.05
     },
     {
      "slug": "DeclUnusedLater",
@@ -3842,7 +3842,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.144
+     "elapsed": 1.026
     },
     {
      "slug": "DeepExpr",
@@ -3860,7 +3860,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.206
+     "elapsed": 1.0
     },
     {
      "slug": "DupArrayLoad",
@@ -3878,7 +3878,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.215
+     "elapsed": 0.978
     },
     {
      "slug": "DupCondLoad",
@@ -3896,7 +3896,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.174
+     "elapsed": 1.032
     },
     {
      "slug": "DupFieldLoad",
@@ -3914,7 +3914,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.26
+     "elapsed": 0.986
     },
     {
      "slug": "DupMethodArg",
@@ -3932,7 +3932,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.257
+     "elapsed": 0.979
     },
     {
      "slug": "DupStaticLoad",
@@ -3950,7 +3950,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.263
+     "elapsed": 0.99
     },
     {
      "slug": "DynFuncArray",
@@ -3968,7 +3968,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.225
+     "elapsed": 0.98
     },
     {
      "slug": "DynFuncMember",
@@ -3986,7 +3986,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.2
+     "elapsed": 0.991
     },
     {
      "slug": "DynFuncNullCheck",
@@ -4004,7 +4004,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.208
+     "elapsed": 0.999
     },
     {
      "slug": "DynFuncParam",
@@ -4022,7 +4022,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.26
+     "elapsed": 0.991
     },
     {
      "slug": "DynFuncStruct",
@@ -4040,7 +4040,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.26
+     "elapsed": 1.008
     },
     {
      "slug": "DynamicDispatch",
@@ -4058,7 +4058,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.164
+     "elapsed": 0.997
     },
     {
      "slug": "EnumBasic",
@@ -4076,7 +4076,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.266
+     "elapsed": 1.016
     },
     {
      "slug": "ExceptionCustom",
@@ -4094,7 +4094,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.21
+     "elapsed": 1.034
     },
     {
      "slug": "FinallyReturn",
@@ -4112,7 +4112,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$FinallyReturn.f: first opcode diff\n  orig: Trap. r3. 7\n  recomp: Int. r3. 0\n  orig: JTrue. r0. 2\n  recomp: Trap. r4. 9\n  orig: GetGlobal. r4. global[String]\n  recomp: JTrue. r0. 2\n  orig: Throw. r4\n  recomp: GetGlobal. r5. global[String]\n  orig: Int. r5. 1\n  recomp: Throw. r5\n  orig: Mov. r1. r5\n  recomp: Int. r6. 1\n  orig: EndTrap. r1\n  recomp: Mov. r3. r6\n  orig: JAlways. 3\n  recomp: Int. r6. 1\n  orig: Null. r6\n  recomp: Mov. r1. r6\n  orig: Int. r5. 2\n  recomp: EndTrap. r1\n  orig: Mov. r1. r5\n  recomp: JAlways. 5\n  orig: GetGlobal. r4. global[String]\n  recomp: Null. r7\n  orig: Ref. r7. r5\n  recomp: Int. r6. 2\n  orig: Call2. r8. std.itos. r5. r7\n  recomp: Mov. r3. r6\n  orig: Call2. r9. $String.__alloc__. r8. r5\n  recomp: Int. r6. 2\n  orig: Call2. r4. $String.__add__. r4. r9\n  recomp: Mov. r1. r6\n  orig: Call1. r2. $Sys.pri\n  (op counts 19 vs 25)",
-     "elapsed": 1.22
+     "elapsed": 0.99
     },
     {
      "slug": "FloatAbsIdiom",
@@ -4130,7 +4130,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.245
+     "elapsed": 0.992
     },
     {
      "slug": "FloatArith",
@@ -4148,7 +4148,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.188
+     "elapsed": 1.001
     },
     {
      "slug": "FloatCompare",
@@ -4166,7 +4166,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.204
+     "elapsed": 0.991
     },
     {
      "slug": "FloatIntMix",
@@ -4184,7 +4184,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.221
+     "elapsed": 1.007
     },
     {
      "slug": "FloatNan",
@@ -4202,7 +4202,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.258
+     "elapsed": 1.008
     },
     {
      "slug": "FloatNegZero",
@@ -4220,7 +4220,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.178
+     "elapsed": 0.974
     },
     {
      "slug": "FloatNegation",
@@ -4238,7 +4238,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.262
+     "elapsed": 1.001
     },
     {
      "slug": "ForLoops",
@@ -4256,7 +4256,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.244
+     "elapsed": 1.018
     },
     {
      "slug": "GenericClass",
@@ -4274,7 +4274,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.291
+     "elapsed": 1.024
     },
     {
      "slug": "GenericFunc",
@@ -4292,7 +4292,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.212
+     "elapsed": 1.027
     },
     {
      "slug": "GotoLikeFlag",
@@ -4310,7 +4310,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.225
+     "elapsed": 1.011
     },
     {
      "slug": "IncdecArray",
@@ -4328,7 +4328,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.201
+     "elapsed": 1.008
     },
     {
      "slug": "IncdecExpr",
@@ -4346,7 +4346,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.219
+     "elapsed": 1.004
     },
     {
      "slug": "IncdecField",
@@ -4364,7 +4364,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.267
+     "elapsed": 0.988
     },
     {
      "slug": "IncdecFor",
@@ -4382,7 +4382,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.263
+     "elapsed": 0.964
     },
     {
      "slug": "IncdecLocal",
@@ -4400,7 +4400,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.225
+     "elapsed": 1.023
     },
     {
      "slug": "IncdecNestedIndex",
@@ -4418,7 +4418,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.294
+     "elapsed": 1.01
     },
     {
      "slug": "IncdecStatic",
@@ -4436,7 +4436,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.236
+     "elapsed": 1.024
     },
     {
      "slug": "InlineArray",
@@ -4454,7 +4454,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.213
+     "elapsed": 1.027
     },
     {
      "slug": "InlineBool",
@@ -4472,7 +4472,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.219
+     "elapsed": 1.018
     },
     {
      "slug": "InlineChain",
@@ -4490,7 +4490,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.304
+     "elapsed": 1.015
     },
     {
      "slug": "InlineEarlyReturn",
@@ -4508,7 +4508,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.212
+     "elapsed": 1.001
     },
     {
      "slug": "InlineField",
@@ -4526,7 +4526,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.286
+     "elapsed": 1.004
     },
     {
      "slug": "InlineLocalVar",
@@ -4544,7 +4544,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.289
+     "elapsed": 1.007
     },
     {
      "slug": "InlineLoop",
@@ -4562,7 +4562,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.254
+     "elapsed": 1.002
     },
     {
      "slug": "InlineNestedCallArg",
@@ -4580,7 +4580,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.203
+     "elapsed": 1.002
     },
     {
      "slug": "InlineSimple",
@@ -4598,7 +4598,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.335
+     "elapsed": 0.987
     },
     {
      "slug": "InlineSwitch",
@@ -4616,7 +4616,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.41
+     "elapsed": 1.149
     },
     {
      "slug": "InlineTry",
@@ -4634,7 +4634,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.191
+     "elapsed": 1.19
     },
     {
      "slug": "InlineTwoSites",
@@ -4652,7 +4652,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.407
+     "elapsed": 1.156
     },
     {
      "slug": "IntAbsIdiom",
@@ -4670,7 +4670,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.187
+     "elapsed": 1.144
     },
     {
      "slug": "IntBitops",
@@ -4688,7 +4688,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.257
+     "elapsed": 0.976
     },
     {
      "slug": "IntDivmod",
@@ -4706,7 +4706,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.223
+     "elapsed": 0.971
     },
     {
      "slug": "LabeledBreak",
@@ -4724,7 +4724,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.413
+     "elapsed": 1.172
     },
     {
      "slug": "ManyLocals",
@@ -4742,7 +4742,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.275
+     "elapsed": 1.164
     },
     {
      "slug": "MapBasic",
@@ -4760,7 +4760,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.392
+     "elapsed": 1.185
     },
     {
      "slug": "MathFuncs",
@@ -4778,7 +4778,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.213
+     "elapsed": 1.162
     },
     {
      "slug": "ModuleTypesSameFile",
@@ -4796,7 +4796,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.41
+     "elapsed": 0.998
     },
     {
      "slug": "NegPrecedence",
@@ -4814,7 +4814,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.238
+     "elapsed": 0.978
     },
     {
      "slug": "NestedTypedef",
@@ -4832,7 +4832,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.485
+     "elapsed": 1.018
     },
     {
      "slug": "NullChecks",
@@ -4850,7 +4850,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.354
+     "elapsed": 0.985
     },
     {
      "slug": "NullCoalesceChain",
@@ -4868,7 +4868,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.266
+     "elapsed": 1.015
     },
     {
      "slug": "OptargsCallback",
@@ -4886,7 +4886,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.232
+     "elapsed": 1.029
     },
     {
      "slug": "OptargsDep",
@@ -4904,7 +4904,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.188
+     "elapsed": 1.013
     },
     {
      "slug": "OptargsExplicit",
@@ -4922,7 +4922,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.219
+     "elapsed": 1.006
     },
     {
      "slug": "OptargsFloatBool",
@@ -4940,7 +4940,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.215
+     "elapsed": 1.021
     },
     {
      "slug": "OptargsMiddle",
@@ -4958,7 +4958,7 @@
      "score": 2,
      "error": null,
      "first_diff": "$OptargsMiddle.f: first opcode diff\n  orig: JNotNull. r1. 2\n  recomp: JNotNull. r1. 3\n  orig: GetGlobal. r7. global[String]\n  recomp: GetGlobal. r8. global[String]\n  orig: JAlways. 6\n  recomp: Mov. r7. r8\n  orig: GetGlobal. r7. global[String]\n  recomp: JAlways. 9\n  orig: JNotNull. r1. 2\n  recomp: JNotNull. r1. 3\n  orig: Null. r8\n  recomp: Null. r9\n  orig: JAlways. 1\n  recomp: Mov. r8. r9\n  orig: Call1. r8. $Std.string. r1\n  recomp: JAlways. 2\n  orig: Call2. r7. $String.__add__. r7. r8\n  recomp: Call1. r9. $Std.string. r1\n  orig: Call2. r3. $String.__add__. r3. r7\n  recomp: Mov. r8. r9\n  orig: GetGlobal. r7. global[String]\n  recomp: GetGlobal. r9. global[String]\n  orig: Call2. r3. $String.__add__. r3. r7\n  recomp: Call2. r9. $String.__add__. r9. r8\n  orig: Call2. r3. $String.__add__. r3. r2\n  recomp: Mov. r7. r9\n  orig: Ret. \n  (op counts 20 vs 24)",
-     "elapsed": 1.277
+     "elapsed": 1.006
     },
     {
      "slug": "OptargsMulti",
@@ -4976,7 +4976,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.21
+     "elapsed": 0.978
     },
     {
      "slug": "OptargsNullExplicit",
@@ -4994,7 +4994,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.29
+     "elapsed": 1.018
     },
     {
      "slug": "OptargsOmitted",
@@ -5012,7 +5012,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.188
+     "elapsed": 0.99
     },
     {
      "slug": "OptargsString",
@@ -5030,7 +5030,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.247
+     "elapsed": 0.965
     },
     {
      "slug": "OptargsTwoCallers",
@@ -5048,7 +5048,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.233
+     "elapsed": 1.01
     },
     {
      "slug": "PrivateBaseClass",
@@ -5066,7 +5066,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.246
+     "elapsed": 1.0
     },
     {
      "slug": "PrivateClass",
@@ -5084,7 +5084,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.167
+     "elapsed": 1.043
     },
     {
      "slug": "PrivateEnum",
@@ -5102,7 +5102,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.226
+     "elapsed": 1.016
     },
     {
      "slug": "PrivateInterfaceImpl",
@@ -5120,7 +5120,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.174
+     "elapsed": 1.017
     },
     {
      "slug": "Recursion",
@@ -5138,7 +5138,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.248
+     "elapsed": 1.02
     },
     {
      "slug": "RmwArrayArith",
@@ -5156,7 +5156,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.195
+     "elapsed": 1.042
     },
     {
      "slug": "RmwArrayCallArg",
@@ -5174,7 +5174,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.302
+     "elapsed": 1.078
     },
     {
      "slug": "RmwArrayOr",
@@ -5192,7 +5192,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.178
+     "elapsed": 1.013
     },
     {
      "slug": "RmwNestedArray",
@@ -5210,7 +5210,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.329
+     "elapsed": 1.018
     },
     {
      "slug": "RmwStructField",
@@ -5228,7 +5228,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.245
+     "elapsed": 1.026
     },
     {
      "slug": "StaticClosureArray",
@@ -5246,7 +5246,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.282
+     "elapsed": 0.982
     },
     {
      "slug": "StaticInit",
@@ -5264,7 +5264,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.28
+     "elapsed": 1.024
     },
     {
      "slug": "StringCompare",
@@ -5282,7 +5282,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.23
+     "elapsed": 0.995
     },
     {
      "slug": "StringConcat",
@@ -5300,7 +5300,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.248
+     "elapsed": 1.013
     },
     {
      "slug": "StringEdge",
@@ -5318,7 +5318,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.231
+     "elapsed": 1.03
     },
     {
      "slug": "StringInterp",
@@ -5336,7 +5336,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.271
+     "elapsed": 1.012
     },
     {
      "slug": "StringOps",
@@ -5354,7 +5354,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.224
+     "elapsed": 1.011
     },
     {
      "slug": "StructBasic",
@@ -5372,7 +5372,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.229
+     "elapsed": 1.106
     },
     {
      "slug": "StructFuncField",
@@ -5390,7 +5390,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.283
+     "elapsed": 0.966
     },
     {
      "slug": "StructInArray",
@@ -5408,7 +5408,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.313
+     "elapsed": 1.087
     },
     {
      "slug": "StructNull",
@@ -5426,7 +5426,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.273
+     "elapsed": 1.068
     },
     {
      "slug": "StructOptional",
@@ -5444,7 +5444,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.254
+     "elapsed": 1.16
     },
     {
      "slug": "StructPassReturn",
@@ -5462,7 +5462,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.204
+     "elapsed": 1.153
     },
     {
      "slug": "StructRmw",
@@ -5480,7 +5480,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.248
+     "elapsed": 1.13
     },
     {
      "slug": "StructTypedef",
@@ -5498,7 +5498,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.187
+     "elapsed": 1.207
     },
     {
      "slug": "SwitchBoolArms",
@@ -5516,7 +5516,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.213
+     "elapsed": 1.191
     },
     {
      "slug": "SwitchEnum",
@@ -5534,7 +5534,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.183
+     "elapsed": 1.084
     },
     {
      "slug": "SwitchEnumInLoop",
@@ -5552,7 +5552,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.251
+     "elapsed": 1.081
     },
     {
      "slug": "SwitchEnumParams",
@@ -5570,7 +5570,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.235
+     "elapsed": 1.11
     },
     {
      "slug": "SwitchFallthroughInt",
@@ -5588,7 +5588,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.208
+     "elapsed": 1.007
     },
     {
      "slug": "SwitchFallthroughValue",
@@ -5606,7 +5606,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.192
+     "elapsed": 0.988
     },
     {
      "slug": "SwitchInLoop",
@@ -5624,7 +5624,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.183
+     "elapsed": 1.003
     },
     {
      "slug": "SwitchInt",
@@ -5642,7 +5642,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.159
+     "elapsed": 0.996
     },
     {
      "slug": "SwitchManyCases",
@@ -5660,7 +5660,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.207
+     "elapsed": 0.991
     },
     {
      "slug": "SwitchNested",
@@ -5678,7 +5678,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.229
+     "elapsed": 0.995
     },
     {
      "slug": "SwitchSharedTail",
@@ -5696,7 +5696,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.156
+     "elapsed": 0.985
     },
     {
      "slug": "SwitchString",
@@ -5714,7 +5714,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.224
+     "elapsed": 1.004
     },
     {
      "slug": "SwitchValue",
@@ -5732,7 +5732,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.222
+     "elapsed": 0.995
     },
     {
      "slug": "SwitchWhileBreak",
@@ -5750,7 +5750,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.21
+     "elapsed": 0.986
     },
     {
      "slug": "SwitchWhileContinue",
@@ -5768,7 +5768,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.154
+     "elapsed": 0.994
     },
     {
      "slug": "SwitchWhileTail",
@@ -5786,7 +5786,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.155
+     "elapsed": 0.98
     },
     {
      "slug": "TernaryInit",
@@ -5804,7 +5804,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.181
+     "elapsed": 0.991
     },
     {
      "slug": "TernaryNested",
@@ -5822,7 +5822,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.138
+     "elapsed": 0.998
     },
     {
      "slug": "TernaryNull",
@@ -5840,7 +5840,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.181
+     "elapsed": 0.999
     },
     {
      "slug": "TryCatchFinally",
@@ -5858,7 +5858,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.174
+     "elapsed": 0.991
     },
     {
      "slug": "TryTypedCatch",
@@ -5876,7 +5876,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.167
+     "elapsed": 0.963
     },
     {
      "slug": "UintArith",
@@ -5894,7 +5894,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.138
+     "elapsed": 0.962
     },
     {
      "slug": "UintChannels",
@@ -5912,7 +5912,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.096
+     "elapsed": 0.962
     },
     {
      "slug": "UintShift",
@@ -5930,7 +5930,7 @@
      "score": 4,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.098
+     "elapsed": 0.908
     },
     {
      "slug": "WhileCapture",
@@ -5948,7 +5948,7 @@
      "score": 3,
      "error": null,
      "first_diff": null,
-     "elapsed": 1.044
+     "elapsed": 0.916
     }
    ]
   }
