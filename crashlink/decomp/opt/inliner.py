@@ -1395,6 +1395,43 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                                 inlined_something = True
 
                     elif not inlined_something and isinstance(next_stmt, IRExpression):
+                        # Same rule as the IRAssign consumer above: the temp may
+                        # only be dropped when nothing past `next_stmt` still
+                        # reads it (a call/allocation here can also be duplicated
+                        # only when it is pure, see `_is_safe_to_duplicate`).
+                        used_outside = False
+                        if isinstance(assigned_local, IRLocal):
+                            for s in block.statements[i + 2 :]:
+                                if self._stmt_contains_local_read(s, assigned_local):
+                                    used_outside = True
+                                    break
+                                if (
+                                    isinstance(s, IRAssign)
+                                    and isinstance(s.target, IRLocal)
+                                    and _ScopedLocalLifetime.kills(s.target, assigned_local)
+                                ):
+                                    break
+                            if not used_outside:
+                                used_outside = self._read_elsewhere_in_loop(
+                                    block, assigned_local, (current_stmt, next_stmt)
+                                )
+                            if (
+                                not used_outside
+                                and (
+                                    id(block) in self._handler_blocks()
+                                    or self._expr_contains_local(expr_to_inline, assigned_local)
+                                )
+                                and self._read_beyond(assigned_local, next_stmt)
+                            ):
+                                used_outside = not _ScopedLocalLifetime(self.func.block).dead_after(
+                                    block, i + 1, assigned_local
+                                )
+                        if used_outside and not self._is_safe_to_duplicate(
+                            expr_to_inline, assigned_local
+                        ):
+                            new_statements.append(current_stmt)
+                            i += 1
+                            continue
                         modified_next_expr = self._try_inline_into_generic_expr(
                             next_stmt, assigned_local, expr_to_inline
                         )
@@ -1404,8 +1441,13 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                             )
                             # modified_next_expr may be a brand-new node replacing next_stmt
                             # outright, so both original opcodes need to be carried forward.
-                            modified_next_expr.adopt(current_stmt, next_stmt)
-                            new_statements.append(modified_next_expr)
+                            if used_outside:
+                                current_stmt.adopt(modified_next_expr)
+                                new_statements.append(modified_next_expr)
+                                new_statements.append(current_stmt)
+                            else:
+                                modified_next_expr.adopt(current_stmt, next_stmt)
+                                new_statements.append(modified_next_expr)
                             i += 2
                             inlined_something = True
 

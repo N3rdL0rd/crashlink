@@ -3530,12 +3530,18 @@ class IRFunction:
                     case_block_ir = IRBlock(self.code)
                     case_block_ir.statements.append(IRContinue(self.code, synthetic=not self._trap_depth))
                 else:
-                    case_block_ir = self._lift_block(
-                        target_node,
-                        visited.copy(),
-                        stop_at=convergence_node,
-                        loop_ctx=loop_ctx,
-                    )
+                    # `_lift_loop_edge` first: an arm that leaves the loop (a `break`
+                    # out of the switch that also exits the loop, or a return/throw
+                    # past it) must keep its side-effecting prefix instead of being
+                    # collapsed to a bare `break` by `_lift_block`'s loop-exit rule.
+                    case_block_ir = self._lift_loop_edge(target_node, visited, loop_ctx)
+                    if case_block_ir is None:
+                        case_block_ir = self._lift_block(
+                            target_node,
+                            visited.copy(),
+                            stop_at=convergence_node,
+                            loop_ctx=loop_ctx,
+                        )
                 new_regs |= self._new_defined_regs
                 if edge_type.startswith("switch: case:"):
                     cases[case_keys[target_node]] = case_block_ir
