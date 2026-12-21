@@ -2320,37 +2320,15 @@ class IRDefaultArgumentRecovery(IROptimizer):
         from ...recovery.typeargs import optional_parameters
 
         code = self.func.code
+        # Only parameters the emitted signature will declare optional may lose
+        # their argument: a `Null<T>`/class parameter's erased type cannot tell
+        # an omitted `= null` default from a required parameter's explicit
+        # `null`, and dropping the latter leaves the call short an argument.
         provable = set(defaults) | {
             index
             for index, param in optional_parameters(code, callee).items()
             if param.has_default
         }
-        # `Ref` parameters are optional-by-reference even when the prologue's
-        # default load isn't recognisable (a reference-type default is set in
-        # place); the Ref signature itself is the evidence.
-        fun_args = fun_type.args
-        for index in range(first, len(fun_args)):
-            if isinstance(fun_args[index].resolve(code).definition, Ref):
-                provable.add(index - first)
-
-        def param_nullable(i: int) -> bool:
-            """The parameter's erased type accepts a bare `null`: anything but a
-            basic value type (U8/U16/I32/I64/F32/F64/Bool, kinds 1-7). A `Null<T>`
-            parameter erases to `T` itself when `T` is a reference type, so the
-            erased kind alone cannot prove optionality — this is the accepted
-            residual risk of the trailing-drop rule."""
-            si = i + first
-            if si >= len(fun_type.args):
-                return False
-            resolved = fun_type.args[si].resolve(code)
-            d = resolved.definition
-            if isinstance(d, Ref):
-                resolved = d.type.resolve(code)
-            kind = resolved.kind.value
-            # Fun and Dyn parameters are excluded: a required callback or
-            # Dynamic parameter legitimately takes an explicit `null`, and
-            # dropping it would leave the call short an argument.
-            return kind >= 8 and kind not in (9, 10)
 
         typed = getattr(call, "typed_null_args", set()) | typed_nulls
 
@@ -2363,20 +2341,13 @@ class IRDefaultArgumentRecovery(IROptimizer):
             v = self._passed_value(a, stmts, j, writes) if isinstance(a, IRLocal) else a
             return isinstance(v, IRConst) and v.const_type == IRConst.ConstType.NULL
 
-        # Walk the trailing run of bare nulls; it drops only if every member is
-        # provable or nullable and at least one is provable.
+        # Drop the trailing run of bare nulls on provably-optional parameters.
         run: List[int] = []
-        anchored = False
         for i in range(len(call.args) - 1, -1, -1):
-            if not is_bare_null(i):
-                break
-            si = i + first
-            ok = si in provable or param_nullable(i)
-            if not ok:
+            if not is_bare_null(i) or (i + first) not in provable:
                 break
             run.append(i)
-            anchored = anchored or si in provable
-        if not (run and anchored):
+        if not run:
             return
         for _ in run:
             call.args.pop()
