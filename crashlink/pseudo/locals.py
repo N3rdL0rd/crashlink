@@ -1762,7 +1762,7 @@ def _sunk_scopes(root: IRBlock) -> Dict[int, _SunkScope]:
     """
     scopes: Dict[int, _SunkScope] = {}
 
-    def register(block: IRBlock, parent: _SunkScope) -> _SunkScope:
+    def register(block: IRBlock, parent: Optional[_SunkScope]) -> _SunkScope:
         scope = _SunkScope(block, parent)
         scopes[id(block)] = scope
         return scope
@@ -1780,7 +1780,7 @@ def _sunk_scopes(root: IRBlock) -> Dict[int, _SunkScope]:
     def visit_transparent(block: IRBlock, scope: _SunkScope) -> None:
         visit_stmts(block.statements, scope)
 
-    root_scope = register(root, None)  # type: ignore[arg-type]
+    root_scope = register(root, None)
     visit_stmts(root.statements, root_scope)
     return scopes
 
@@ -1920,9 +1920,10 @@ def _sunk_common_scope(scope_list: List[_SunkScope]) -> _SunkScope:
     # Ancestor chain of the first scope, root last.
     def chain(scope: _SunkScope) -> List[_SunkScope]:
         out = []
-        while scope is not None:
-            out.append(scope)
-            scope = scope.parent  # type: ignore[assignment]
+        current: Optional[_SunkScope] = scope
+        while current is not None:
+            out.append(current)
+            current = current.parent
         return out
 
     first = chain(scope_list[0])
