@@ -712,6 +712,9 @@ class _TypedNull:
         inner = resolved.type.resolve(code) if isinstance(resolved, Ref) else None
         self.annotation = disasm._haxe_annotation(code, inner) if inner is not None else "Dynamic"
 
+    def get_type(self) -> Type:
+        return self.typ.resolve(self.code)
+
 
 
 def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], skip: int = 0) -> List[str]:
@@ -874,6 +877,8 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         rendered[i] = _spell_dynamic_cast(arg, rendered[i], code)
     for i, arg in enumerate(call_args):
         rendered[i] = _cast_erased_array(arg, rendered[i], ir_function, code)
+        if isinstance(arg, _TypedNull):
+            continue
         if not isinstance(arg.get_type().definition, Ref):
             continue
         # A reference made for this call only stands for the value it holds.
@@ -1087,6 +1092,8 @@ def _expression_to_haxe(
     code: Bytecode,
     ir_function: Optional[IRFunction] = None,
 ) -> str:
+    if isinstance(expr, _TypedNull):
+        return "null"
     text = _render_expression(expr, code, ir_function)
     if marking() and isinstance(expr, IRExpression):
         return annotate_type(expr, annotate_expression(expr, text, code, ir_function), code)
@@ -2214,6 +2221,9 @@ def _render_expression(
                     IRConst(code, IRConst.ConstType.FUN, idx=index),
                     [IRConst(code, IRConst.ConstType.NULL), *ctor_args_expr],
                 )
+                typed = getattr(expr, "typed_null_args", set())
+                if typed:
+                    ctor_call.typed_null_args = {k + 1 for k in typed}
                 # Trailing optional arguments the program left out are not in the list: the parameters still line up.
                 setattr(ctor_call, "omitted_trailing", len(ctor_sig.args) - 1 - len(expr.constructor_args))
                 with_refs = _call_args(ctor_call, code, ir_function, skip=1)
