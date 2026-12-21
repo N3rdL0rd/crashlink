@@ -225,6 +225,22 @@ CASES = [
         P("if (p < q) { if (q < Std.int(x)) return 1; } return 2;"),
         "equiv",
     ),
+    Case(
+        "e-trap-add",
+        P(
+            "var t = 0; try { var n:Box = p > 100 ? null : o; t = n.v + q; } catch (e:Dynamic) { return -1; } return t;"
+        ),
+        P(
+            "var t2 = 0; try { var n2:Box = p > 100 ? null : o; t2 = q + n2.v; } catch (e2:Dynamic) { return -1; } return t2;"
+        ),
+        "equiv",
+    ),
+    Case(
+        "e-nested-loop",
+        P("var s = 0; for (i in 0...p) { for (j in 0...q) s += i * j; } return s;"),
+        P("var s2 = 0; for (i in 0...p) { for (j in 0...q) s2 += j * i; } return s2;"),
+        "equiv",
+    ),
     # -- near-identical but WRONG: engine must distinguish AND runtime must diverge
     Case("d-const", P("return p + 12;"), P("return p + 13;"), "diff"),
     Case("d-sub", P("return p - q;"), P("return q - p;"), "diff"),
@@ -365,6 +381,50 @@ CASES = [
         ),
         P(
             "var n2:Box = p > 100 ? null : o; var m2:Box = q > 100 ? null : o; o.v = 99; var t2 = n2.v; return t2 + m2.v + o.v;"
+        ),
+        "diff",
+    ),
+    Case(
+        "d-trap-add",
+        P(
+            "var t = 0; try { var n:Box = p > 100 ? null : o; t = n.v + q; } catch (e:Dynamic) { return -1; } return t;"
+        ),
+        P(
+            "var t3 = 0; try { var n3:Box = p > 100 ? null : o; t3 = n3.v + q + 1; } catch (e2:Dynamic) { return -1; } return t3;"
+        ),
+        "diff",
+    ),
+    Case(
+        "d-catchval",
+        P(
+            "var t = 0; try { t = p; var n:Box = p > 100 ? null : o; t = n.v; } catch (e:Dynamic) { return t; } return t;"
+        ),
+        P(
+            "var t2 = 0; try { t2 = p; var n2:Box = p > 100 ? null : o; t2 = n2.v + 1; } catch (e:Dynamic) { return t2; } return t2;"
+        ),
+        "diff",
+    ),
+    Case(
+        "d-throw-msg",
+        P('try { if (p > q) throw "aa"; return 1; } catch (e:Dynamic) { return Std.string(e).length; }'),
+        P('try { if (p > q) throw "b"; return 1; } catch (e:Dynamic) { return Std.string(e).length; }'),
+        "diff",
+    ),
+    Case(
+        "d-throw-val",
+        P("try { if (p > q) throw p; return 1; } catch (e:Dynamic) { return Std.int(e); }"),
+        P("try { if (p > q) throw q; return 1; } catch (e:Dynamic) { return Std.int(e); }"),
+        "diff",
+    ),
+    Case(
+        "d-enum-field-order",
+        P(
+            "var e:E = B(p, q); return switch e { case A(v): v; case B(u, w): u - w; };",
+            extra_top="enum E { A(x:Int); B(y:Int, z:Int); }",
+        ),
+        P(
+            "var e2:E = B(q, p); return switch e2 { case A(v): v; case B(u, w): u - w; };",
+            extra_top="enum E { A(x:Int); B(y:Int, z:Int); }",
         ),
         "diff",
     ),
