@@ -125,6 +125,18 @@ def test_canonicalise_is_idempotent(tmp_path: Path) -> None:
         "var z = 1; if (z == 1) return a(p); return b(q);",
         "var n:Box = p > 3 ? null : o; if (n == null) return a(1); return n.v;",
         "var b = p < q; if (b) return a(1); return a(2);",
+        # tail-duplication: the same tail spelled once vs copied per arm
+        "var r = p < q ? a(1) : a(2); a(r); return r;",
+        "var r:Int; if (p < q) { r = a(1); } else { r = a(2); } a(r); return r;",
+        # bool materialisation feeding a branch (predbool fusion)
+        "var b = p < q && q < p + 10; if (b) return a(p); return a(q);",
+        "if (p < q && q < p + 10) return a(p); return a(q);",
+        # nested materialised bools
+        "var b1 = p < q; var b2 = q < p + 10; var d = b1 && b2; if (d) return a(1); return a(2);",
+        "if (p < q && q < p + 10) return a(1); return a(2);",
+        # ternary vs if/else phi
+        "var r = p > q ? a(1) : a(2); return r + o.v;",
+        "var r:Int; if (p > q) { r = a(1); } else { r = a(2); } return r + o.v;",
     ]
     for body in bodies:
         code = build_hl(tmp_path, "i", f(body))
@@ -179,6 +191,37 @@ def test_ternary_vs_if_phi_shape(tmp_path: Path) -> None:
         tmp_path,
         "b",
         f("var r:Int; if (p > q) { r = a(1); } else { r = a(2); } return r + o.v;"),
+    )
+    assert sig(a) == sig(b)
+
+
+def test_materialised_bool_chain_matches_fused(tmp_path: Path) -> None:
+    # `var d = b1 && b2; if (d)` is the same behaviour as the fused condition;
+    # the materialised `predbool` chain must canonicalise to the fused branch.
+    a = build_hl(
+        tmp_path,
+        "a",
+        f("var b1 = p < q; var b2 = q < p + 10; var d = b1 && b2; if (d) return a(p); return a(q);"),
+    )
+    b = build_hl(tmp_path, "b", f("if (p < q && q < p + 10) return a(p); return a(q);"))
+    assert sig(a) == sig(b)
+
+
+def test_predbool_fusion_negated(tmp_path: Path) -> None:
+    # The negated materialisation must swap successors, not keep them.
+    a = build_hl(tmp_path, "a", f("var b = !(p < q); if (b) return a(1); return a(2);"))
+    b = build_hl(tmp_path, "b", f("if (p >= q) return a(1); return a(2);"))
+    assert sig(a) == sig(b)
+
+
+def test_tail_duplicated_tail_merges(tmp_path: Path) -> None:
+    # Both arms calling the same tail function then returning: the duplicated
+    # call/return blocks must canonicalise identically.
+    a = build_hl(tmp_path, "a", f("var r = p < q ? a(1) : a(2); a(r); return r;"))
+    b = build_hl(
+        tmp_path,
+        "b",
+        f("var r:Int; if (p < q) { r = a(1); } else { r = a(2); } a(r); return r;"),
     )
     assert sig(a) == sig(b)
 

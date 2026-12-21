@@ -552,9 +552,14 @@ def canonicalise(builder) -> None:  # noqa: ANN001
         return
     canon = Canon(builder)
     g = builder.g
+    from .tailmerge import fuse_predbool_conds, merge_entry_jump, resolve_empty_blocks
+
     for _ in range(16):
         before = len(g._alias)
         changed = canon.pass_once()
+        changed = fuse_predbool_conds(canon) or changed
+        changed = merge_entry_jump(canon) or changed
+        changed = resolve_empty_blocks(canon) or changed
         g.simplify_phis()
         if not changed and len(g._alias) == before:
             break
