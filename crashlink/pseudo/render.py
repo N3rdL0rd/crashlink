@@ -768,6 +768,21 @@ _ENUM_ABSTRACT_PARAMS: Dict[str, Tuple[int, ...]] = {
 def _is_null_const(expr: IRExpression) -> bool:
     return isinstance(expr, IRConst) and expr.const_type == IRConst.ConstType.NULL
 
+class _TypedNull:
+    """A `(null : Null<T>)` argument of a constructor call being re-rendered
+    through a synthetic `IRCall`: carries the parameter type's annotation."""
+
+    def __init__(self, code: Bytecode, typ: Type) -> None:
+        self.code = code
+        self.typ = typ
+        resolved = typ.definition
+        inner = resolved.type.resolve(code) if isinstance(resolved, Ref) else None
+        self.annotation = disasm._haxe_annotation(code, inner) if inner is not None else "Dynamic"
+
+    def get_type(self) -> Type:
+        return self.typ.resolve(self.code)
+
+
 
 def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], skip: int = 0) -> List[str]:
     """Rendered arguments of a call. HL passes an optional basic argument as an
@@ -929,6 +944,8 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         rendered[i] = _spell_dynamic_cast(arg, rendered[i], code)
     for i, arg in enumerate(call_args):
         rendered[i] = _cast_erased_array(arg, rendered[i], ir_function, code)
+        if isinstance(arg, _TypedNull):
+            continue
         if not isinstance(arg.get_type().definition, Ref):
             continue
         # A reference made for this call only stands for the value it holds.
@@ -954,15 +971,32 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             rendered[i] = f"{rendered[i]}.get()"
     # A method read through Dynamic and called on the spot has no signature to fill an omitted argument.
     through_dynamic = isinstance(expr.target, IRField) and expr.target.dynamic
+    typed_positions = {k - skip for k in getattr(expr, "typed_null_args", set())}
     while rendered and not through_dynamic:
-        last = call_args[len(rendered) - 1]
+        last_index = len(rendered) - 1
+        if last_index in typed_positions:
+            break
+        last = call_args[last_index]
         if not (
             isinstance(last, IRConst)
             and last.const_type == IRConst.ConstType.NULL
-            and isinstance(params[len(rendered) - 1], Ref)
+            and isinstance(params[last_index], Ref)
         ):
             break
         rendered.pop()
+
+    # An argument the program wrote `(null : Null<T>)` keeps that spelling: a bare
+    # `null` is not accepted for the basic parameter it binds to. Positions are
+    # into `expr.args`; `call_args`/`rendered` start at `skip`.
+    typed_nulls = typed_positions
+    for k in typed_nulls:
+        if 0 <= k < len(rendered) and k < len(params):
+            param = params[k]
+            inner = param.type.resolve(code) if isinstance(param, Ref) else None
+            if inner is not None:
+                rendered[k] = f"(null : Null<{disasm._haxe_annotation(code, inner)}>)"
+        elif 0 <= k < len(rendered) and isinstance(call_args[k], _TypedNull):
+            rendered[k] = f"(null : Null<{call_args[k].annotation}>)"
 
     # An omitted optional basic argument that later arguments follow: the callee's own default stands in
     # for it, since `null` is not accepted for a basic type.
@@ -972,6 +1006,8 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         }
         callee_defaults.update(default_arg_regs(code, expr.target.value))
         for k in range(len(rendered)):
+            if k in typed_nulls:
+                continue
             if not (_is_null_const(call_args[k]) and k < len(params) and isinstance(params[k], Ref)):
                 continue
             entry = callee_defaults.get(skip + k)
@@ -989,6 +1025,7 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         arg = call_args[i]
         if (
             not through_dynamic
+            and i not in typed_nulls
             and isinstance(arg, IRConst)
             and arg.const_type == IRConst.ConstType.NULL
             and isinstance(params[i], Ref)
@@ -1122,6 +1159,8 @@ def _expression_to_haxe(
     code: Bytecode,
     ir_function: Optional[IRFunction] = None,
 ) -> str:
+    if isinstance(expr, _TypedNull):
+        return "null"
     text = _render_expression(expr, code, ir_function)
     if marking() and isinstance(expr, IRExpression):
         return annotate_type(expr, annotate_expression(expr, text, code, ir_function), code)
@@ -2253,12 +2292,19 @@ def _render_expression(
                 # Optional basic parameters arrive as references, as for any call.
                 index = fIndex()
                 index.value = ctor.findex.value
+                ctor_args_expr = list(expr.constructor_args)
+                for k in getattr(expr, "typed_null_args", set()):
+                    if k < len(ctor_args_expr):
+                        ctor_args_expr[k] = _TypedNull(code, ctor_sig.args[k + 1].resolve(code))
                 ctor_call = IRCall(
                     code,
                     IRCall.CallType.FUNC,
                     IRConst(code, IRConst.ConstType.FUN, idx=index),
-                    [IRConst(code, IRConst.ConstType.NULL), *expr.constructor_args],
+                    [IRConst(code, IRConst.ConstType.NULL), *ctor_args_expr],
                 )
+                typed = getattr(expr, "typed_null_args", set())
+                if typed:
+                    ctor_call.typed_null_args = {k + 1 for k in typed}
                 # Trailing optional arguments the program left out are not in the list: the parameters still line up.
                 setattr(ctor_call, "omitted_trailing", len(ctor_sig.args) - 1 - len(expr.constructor_args))
                 with_refs = _call_args(ctor_call, code, ir_function, skip=1)
@@ -4265,6 +4311,9 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     variables: Dict[int, int] = {}
     returned_variable: Optional[int] = None
     variable_offset = 0
+    class_param_generic = None
+    class_param_bound = ""
+    class_var_name = ""
 
     core_fun_type_def = func_core.type.resolve(code).definition
     if isinstance(core_fun_type_def, Fun):
@@ -4276,6 +4325,14 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         )
         variables, returned_variable = _own_type_variables(
             code, func_core, containing, func_name_str, is_instance
+        )
+        # A `Class<T>` parameter whose callers pass `Class<X>` and cast the result
+        # to `X` is a type variable the erased `hl.Class` signature can't show
+        # (`recovery.typeargs.class_param_generics`).
+        class_param_generic = (
+            typeargs.class_param_generics(code, func_core)
+            if isinstance(core_fun_type_def, Fun) and not is_constructor
+            else None
         )
         # Slots the method's first declaring class types with one of its type parameters.
         class_obj = (
@@ -4294,6 +4351,14 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         variable_offset = (
             len(class_generics(code).params(containing.dynamic)) if containing is not None else 0
         )
+        class_var_number: Optional[int] = None
+        class_var_name = ""
+        if class_param_generic is not None:
+            used = set(variables.values())
+            if returned_variable is not None:
+                used.add(returned_variable)
+            class_var_number = variable_offset + (max(used) + 1 if used else 0)
+            class_var_name = _type_variable_name(class_var_number - variable_offset)
         for i, arg_type_idx in enumerate(core_fun_type_def.args[start_arg:]):
             arg_core_type = arg_type_idx.resolve(code)
             interface_erased = False
@@ -4304,7 +4369,13 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                 if i in erased
                 else disasm._haxe_annotation(code, arg_core_type)
             )
-            if i in class_args:
+            if (
+                class_param_generic is not None
+                and start_arg + i == class_param_generic.param
+                and class_var_name
+            ):
+                arg_haxe_type_name = f"Class<{class_var_name}>"
+            elif i in class_args:
                 arg_haxe_type_name = class_args[i]
             elif start_arg + i in variables:
                 variable = _type_variable_name(variables[start_arg + i] + variable_offset)
@@ -4436,6 +4507,10 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             code,
             ("ret", func_core.findex.value),
         )
+        if class_param_generic is not None and class_param_generic.returns_var and class_var_name:
+            # The erased return type is the variable's bound.
+            class_param_bound = return_type_str
+            return_type_str = class_var_name
         if class_ret is not None:
             return_type_str = class_ret
         elif returned_variable is not None:
@@ -4450,16 +4525,26 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     params_joined_str = ", ".join(_param_def(p, ir_func) for p in params_str_list)
     ret_decl = f": {return_type_str}" if return_type_str else ""
     constraints = typeargs.constraints(code, func_core) if variables else {}
+    class_param_decl = ""
+    if class_param_generic is not None and class_var_name:
+        bound = f":{class_param_bound}" if class_param_bound else ""
+        class_param_decl = f"{class_var_name}{bound}"
     type_params = (
         "<"
         + ", ".join(
-            _type_variable_name(n + variable_offset) + _constraint_text(code, constraints.get(n))
-            for n in sorted(
-                {*variables.values(), *([] if returned_variable is None else [returned_variable])}
-            )
+            [
+                *(
+                    _type_variable_name(n + variable_offset) + _constraint_text(code, constraints.get(n))
+                    for n in sorted(
+                        {*variables.values(), *([] if returned_variable is None else [returned_variable])}
+                    )
+                ),
+                *([class_param_decl] if class_param_decl else []),
+            ]
         )
         + ">"
-        if isinstance(core_fun_type_def, Fun) and (variables or returned_variable is not None)
+        if isinstance(core_fun_type_def, Fun)
+        and (variables or returned_variable is not None or class_param_decl)
         else ""
     )
     access_kw = "public "

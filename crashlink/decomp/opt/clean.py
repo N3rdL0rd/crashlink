@@ -2455,11 +2455,28 @@ class IRDefaultArgumentRecovery(IROptimizer):
         omitted: List[int] = []
         nulls: Dict[int, IRConst] = {}
         abstract = callee is not None and [op.op for op in callee.ops] == ["Null", "Throw"]
+        # `(null : Null<T>)` arguments keep their spelling: the bytecode shows
+        # the null-check-and-ref they lower to, not the bare `Null` op an omitted
+        # default passes. Marked before the value is resolved, which folds them
+        # to the same `null` an omission does.
+        typed_nulls = {
+            i for i in range(len(call.args)) if self._explicit_typed_null(call, i, first)
+        }
+        if typed_nulls:
+            call.typed_null_args = getattr(call, "typed_null_args", set()) | typed_nulls
+        resolved: Set[int] = set()
         for i, arg in enumerate(call.args):
             load = defaults.get(i + first)
             if load is None and not abstract:
                 continue
+            resolved.add(i)
             value = self._passed_value(arg, stmts, j, writes) if isinstance(arg, IRLocal) else arg
+            if i in typed_nulls:
+                # Passed as the null it holds; rendering spells it `(null : Null<T>)`.
+                call.args[i] = value
+                if isinstance(arg, IRLocal):
+                    rewritten[id(arg)] = rewritten.get(id(arg), 0) + 1
+                continue
             if load is None:
                 # An abstract method nothing overrides has no default to name: a
                 # reference is still how the optional argument was passed.
@@ -2505,6 +2522,7 @@ class IRDefaultArgumentRecovery(IROptimizer):
             omitted.pop()
             # The parameters line up with the arguments from the front once some were left out.
             setattr(call, "omitted_trailing", getattr(call, "omitted_trailing", 0) + 1)
+        self._drop_trailing_nulls(call, callee, first, defaults, nulls, typed_nulls, stmts, j, writes, resolved)
         # A skipped optional argument that is not trailing stays the null it was passed as when no later
         # argument could be taken for it (the call is written without it); else its default is spelled out.
         if nulls and callee is not None:
@@ -2516,6 +2534,72 @@ class IRDefaultArgumentRecovery(IROptimizer):
                     return isinstance(value, IRConst) and value.const_type == IRConst.ConstType.NULL
 
                 self._restore_skipped_nulls(call, nulls, fun_type, first, is_null)
+
+    def _drop_trailing_nulls(
+        self,
+        call: IRCall,
+        callee: Optional[Function],
+        first: int,
+        defaults: Dict[int, Opcode],
+        nulls: Dict[int, IRConst],
+        typed_nulls: Set[int],
+        stmts: List[IRStatement],
+        j: int,
+        writes: Dict[int, List[IRAssign]],
+        resolved: Set[int],
+    ) -> None:
+        """Drop the trailing run of bare-`null` arguments when every parameter
+        it binds is provably optional or nullable, with at least one provable
+        member anchoring the run as an omission tail.
+
+        A `null` the program wrote for a nullable parameter (`f(a, null)` on a
+        `Null<T>` or class parameter) lowers to the same `Null` op an omitted
+        default does; only the parameter's shape tells them apart, and a
+        required nullable parameter at the tail is the accepted residual risk.
+        """
+        if callee is None:
+            return
+        fun_type = callee.type.resolve(self.func.code).definition
+        if not isinstance(fun_type, Fun):
+            return
+        from ...recovery.typeargs import optional_parameters
+
+        code = self.func.code
+        # Only parameters the emitted signature will declare optional may lose
+        # their argument: a `Null<T>`/class parameter's erased type cannot tell
+        # an omitted `= null` default from a required parameter's explicit
+        # `null`, and dropping the latter leaves the call short an argument.
+        provable = set(defaults) | {
+            index
+            for index, param in optional_parameters(code, callee).items()
+            if param.has_default
+        }
+
+        typed = getattr(call, "typed_null_args", set()) | typed_nulls
+
+        def is_bare_null(i: int) -> bool:
+            if i in typed or i >= len(call.args):
+                return False
+            if i in nulls:
+                return True
+            if i in resolved:
+                # Already resolved above and not a null (else it would be in `nulls`).
+                return False
+            a = call.args[i]
+            v = self._passed_value(a, stmts, j, writes) if isinstance(a, IRLocal) else a
+            return isinstance(v, IRConst) and v.const_type == IRConst.ConstType.NULL
+
+        # Drop the trailing run of bare nulls on provably-optional parameters.
+        run: List[int] = []
+        for i in range(len(call.args) - 1, -1, -1):
+            if not is_bare_null(i) or (i + first) not in provable:
+                break
+            run.append(i)
+        if not run:
+            return
+        for _ in run:
+            call.args.pop()
+        setattr(call, "omitted_trailing", getattr(call, "omitted_trailing", 0) + len(run))
 
     def _restore_skipped_nulls(
         self,
@@ -2543,6 +2627,81 @@ class IRDefaultArgumentRecovery(IROptimizer):
                 for j in range(i + 1, len(call.args))
             ):
                 call.args[i] = null
+
+    def _explicit_typed_null(self, call: IRCall, i: int, first: int) -> bool:
+        """Whether argument `i` was written `(null : Null<T>)` in the source.
+
+        An omitted optional argument and an explicit typed null both lower to a
+        `null` the IR cannot tell apart, but their bytecode differs: the omitted
+        one passes the bare `Null` op, while the typed null passes the
+        `Null`/`JNotNull`/`SafeCast`/`Ref` chain the spelling emits for a basic
+        parameter. Traces the argument register's reaching definitions at the
+        call opcode; True when they bottom out in a `Ref` of a null chain rather
+        than a bare `Null`."""
+        code_ops = self.func.ops
+        call_idxs = [
+            idx
+            for idx in call.src_op_idxs
+            if 0 <= idx < len(code_ops) and code_ops[idx].op.startswith("Call")
+        ]
+        if not call_idxs:
+            return False
+        from ...recovery.typeargs import _call_args, _register_webs
+
+        op = code_ops[min(call_idxs)]
+        regs = _call_args(op)
+        if regs is None or i + first >= len(regs):
+            return False
+        reg = regs[i + first]
+        webs = getattr(self, "_arg_webs", None)
+        if webs is None:
+            webs = _register_webs(self.func.func, set(range(len(self.func.func.regs))))
+            self._arg_webs = webs
+        def_web, read_web = webs
+        ops = self.func.func.ops
+
+        def reaches_null(reg: int, at: int, depth: int) -> bool:
+            """The definitions of `reg` reaching op `at` include a `Null`, possibly
+            through the unbox-and-ref chain of a typed null."""
+            if depth > 8:
+                return False
+            web = read_web.get((at, reg))
+            if web is None:
+                return False
+            for (r, d), w in def_web.items():
+                if r != reg or w != web:
+                    continue
+                dop = ops[d]
+                if dop.op == "Null":
+                    return True
+                src = dop.df.get("src")
+                if src is not None and dop.op in (
+                    "SafeCast",
+                    "UnsafeCast",
+                    "Mov",
+                    "ToDyn",
+                    "ToSFloat",
+                    "ToUFloat",
+                    "Ref",
+                ):
+                    if reaches_null(src.value, d, depth + 1):
+                        return True
+            return False
+
+        # A `Ref` in the reaching definitions means the argument went through the
+        # typed-null lowering; a bare `Null` definition is the omitted form. Trace
+        # through that `Ref` specifically: the same web can also hold the bare
+        # `Null` the null-check's other arm writes.
+        web = read_web.get((min(call_idxs), reg))
+        if web is None:
+            return False
+        for (r, d), w in def_web.items():
+            if r != reg or w != web or ops[d].op != "Ref":
+                continue
+            src = ops[d].df.get("src")
+            if src is not None and reaches_null(src.value, d, 0):
+                return True
+        return False
 
     def _passed_value(
         self, temp: IRLocal, stmts: List[IRStatement], j: int, writes: Dict[int, List[IRAssign]]
@@ -4273,6 +4432,9 @@ class IRConstructorFolder(TraversingIROptimizer):
                     ctor_args = self._match_constructor_call(statements[j], local)
                     if ctor_args is not None:
                         inner.expr.constructor_args = ctor_args
+                        typed = getattr(statements[j], "typed_null_args", None)
+                        if typed:
+                            inner.expr.typed_null_args = {k - 1 for k in typed}
                         inner.adopt(statements[j])
                         del arm.statements[k]
                         statements[j] = inner
@@ -4346,6 +4508,9 @@ class IRConstructorFolder(TraversingIROptimizer):
                             # constructor call (e.g. initializers for constructor
                             # arguments), and place the folded `new` after them.
                             stmt.expr.constructor_args = ctor_args
+                            typed = getattr(next_stmt, "typed_null_args", None)
+                            if typed:
+                                stmt.expr.typed_null_args = {k - 1 for k in typed}
                             stmt.adopt(next_stmt)  # constructor-call opcode is dropped below
                             new_statements.extend(s for s in block.statements[i + 1 : j] if s not in aliases)
                             new_statements.append(stmt)
