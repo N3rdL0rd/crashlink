@@ -166,6 +166,7 @@ def _capture_writes(
     locals_: List[IRLocal],
     ctx_param: Optional[str],
     field_names: Set[str],
+    loop_ancestors: Set[int],
 ) -> bool:
     """Whether `node` itself rebinds a captured variable.
 
@@ -191,6 +192,7 @@ def _capture_writes(
     return (
         isinstance(node, (IRForEachLoop, IRIntRangeLoop))
         and node.elem in locals_
+        and id(node) not in loop_ancestors
     )
 
 
@@ -223,12 +225,37 @@ def _captures_stable(ir_func: IRFunction, block: IRBlock, idx: int, captured: Li
     field_names = {
         c.field_name for c in captured if isinstance(c, IREnumField) and isinstance(c.value, IRLocal)
     }
+    # A loop binds its element variable before every iteration's body, so a capture
+    # inside that body reads the value the context would have held; the binding only
+    # counts as a later write for code outside the loop it belongs to.
+    loop_ancestors: Set[int] = set()
+
+    # Only loops whose body contains `block` matter; find them by containment.
+    def contains_loop(node: IRStatement, target: IRBlock) -> bool:
+        if node is target:
+            return True
+        return any(
+            contains_loop(child, target)
+            for child in node.get_children()
+            if isinstance(child, IRStatement)
+        )
+
+    def collect(node: IRStatement) -> None:
+        if isinstance(node, (IRForEachLoop, IRIntRangeLoop)):
+            body = node.body
+            if contains_loop(body, block):
+                loop_ancestors.add(id(node))
+        for child in node.get_children():
+            if isinstance(child, IRStatement):
+                collect(child)
+
+    collect(ir_func.block)
 
     def walk(node: IRStatement, inside_settled: bool) -> bool:
         if not inside_settled:
             if id(node) in settled:
                 inside_settled = True
-            elif _capture_writes(node, locals_, ctx_param, field_names):
+            elif _capture_writes(node, locals_, ctx_param, field_names, loop_ancestors):
                 return False
         return all(walk(child, inside_settled) for child in node.get_children())
 

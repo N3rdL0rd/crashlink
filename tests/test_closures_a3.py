@@ -200,3 +200,28 @@ class Main {
     assert "function(): Dynamic" in text
     assert "function(_setV: Dynamic)" in text
     assert actual == expected
+
+
+def test_capture_of_the_loop_element_itself_stays_a_lambda(tmp_path: Path) -> None:
+    # The for-each element is bound before every iteration's body, so a closure
+    # made in the body captures that iteration's value exactly as the context
+    # the compiler built would; the lambda form recompiles to the same context.
+    source = """
+class Main {
+    static function main() {
+        var n:Int = Std.int(Std.parseFloat(Sys.args()[0]));
+        var arr = [for (i in 0...n) i * 10];
+        var fs:Array<Void->Int> = [];
+        for (e in arr) {
+            fs.push(() -> e * 2);
+        }
+        for (f in fs) Sys.println(f());
+    }
+}
+"""
+    files, expected, actual = _roundtrip(tmp_path, source)
+    text = files["src/Main.hx"]
+    assert "__ClosureCtx" not in text
+    assert ".bind(" not in text
+    assert "() -> e * 2" in text
+    assert actual == expected
