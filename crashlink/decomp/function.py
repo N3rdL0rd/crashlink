@@ -126,7 +126,7 @@ from .opt.strings import (
 )
 from .opt.chains import IRChainAssignFolder
 from .opt.castcheck import IRCastCheckRecovery, IRDowncastRecovery
-from .opt.postinc import IRPostIncrementRecovery
+from .opt.postinc import IRIncrementAssignRecovery, IRPostIncrementRecovery
 from .opt.strings import IRStringAllocInliner
 from .opt.pos import IRPosInfosFolder
 from .opt.arrays import (
@@ -471,6 +471,7 @@ class IRFunction:
                 IRInlineCallRecovery(self),
                 IRPosInfosFolder(self),
                 IRPostIncrementRecovery(self),
+                IRIncrementAssignRecovery(self),
                 IRCastCheckRecovery(self),
                 IRTempAssignmentInliner(self, aggressive=False, move_into_reads=True, final=True),
             ]

@@ -17,6 +17,7 @@ from ..ir import (
     IRField,
     IRLocal,
     IRPostIncrement,
+    IRPreIncrement,
     IRReturn,
     IRStatement,
 )
@@ -210,4 +211,93 @@ class IRPostIncrementRecovery(_ReferenceAwareOptimizer):
                 expr.expr = replacement
                 return True
             return self._replace_in(expr.expr, temp, replacement)
+        return False
+
+
+def _same_place_extended(a: IRExpression, b: IRExpression) -> bool:
+    """`_same_place`, plus static fields whose receiver is a GLOBAL_OBJ const."""
+    if _same_place(a, b):
+        return True
+    if isinstance(a, IRField) and isinstance(b, IRField) and a.field_name == b.field_name:
+        return _same_receiver(a.target, b.target)
+    if isinstance(a, IRArrayAccess) and isinstance(b, IRArrayAccess):
+        return _same_receiver(a.array, b.array) and a.index == b.index
+    return False
+
+
+def _same_receiver(a: IRExpression, b: IRExpression) -> bool:
+    if isinstance(a, IRLocal) and isinstance(b, IRLocal):
+        return a == b
+    if (
+        isinstance(a, IRConst)
+        and isinstance(b, IRConst)
+        and a.const_type == b.const_type == IRConst.ConstType.GLOBAL_OBJ
+    ):
+        return a.value is b.value
+    return False
+
+
+def _step_delta(expr: IRArithmetic) -> Optional[int]:
+    """`+1`/`-1` provenance from an Incr/Decr lowering, else None."""
+    if not expr.step or not isinstance(expr.right, IRConst) or not _is_one(expr.right):
+        return None
+    if expr.op == IRArithmetic.ArithmeticType.ADD:
+        return 1
+    if expr.op == IRArithmetic.ArithmeticType.SUB:
+        return -1
+    return None
+
+
+class IRIncrementAssignRecovery(_ReferenceAwareOptimizer):
+    """Folds the two-statement Incr/Decr spellings into one increment expression.
+
+    HashLink lowers `place++`/`++place` on a field or array element to a read, an
+    `Incr`/`Decr` on the register holding the place's value, and a store of that
+    register back. Written out that is two assignments:
+
+    - post:  `old = place;  place = old + 1;`   -> `old = place++;`
+    - pre:   `t = place + 1; place = t;`        -> `t = ++place;`
+
+    The `step` flag on the arithmetic is what separates an `Incr`/`Decr` from a
+    source `place = old + 1` (an `Add`), which must keep its own opcodes, so only
+    flagged arithmetic folds. Both statements must be adjacent: anything between
+    them that read or wrote the place would already be visible in the IR order.
+    """
+
+    def visit_block(self, block: IRBlock) -> None:
+        statements = block.statements
+        i = 0
+        while i + 1 < len(statements):
+            if self._fold_pair(statements, i):
+                del statements[i + 1]
+            i += 1
+
+    def _fold_pair(self, statements: List[IRStatement], i: int) -> bool:
+        first, second = statements[i], statements[i + 1]
+        if not (isinstance(first, IRAssign) and isinstance(second, IRAssign)):
+            return False
+        # Post: `old = place` then `place = old +- 1`.
+        if (
+            isinstance(first.target, IRLocal)
+            and isinstance(first.expr, (IRField, IRArrayAccess))
+            and _same_place_extended(second.target, first.expr)
+            and isinstance(second.expr, IRArithmetic)
+            and second.expr.left == first.target
+            and (delta := _step_delta(second.expr)) is not None
+        ):
+            first.expr = IRPostIncrement(self.func.code, first.expr, delta)
+            first.adopt(second)
+            return True
+        # Pre: `t = place +- 1` then `place = t`.
+        if (
+            isinstance(first.target, IRLocal)
+            and isinstance(first.expr, IRArithmetic)
+            and isinstance(first.expr.left, (IRField, IRArrayAccess))
+            and (delta := _step_delta(first.expr)) is not None
+            and _same_place_extended(second.target, first.expr.left)
+            and second.expr == first.target
+        ):
+            first.expr = IRPreIncrement(self.func.code, first.expr.left, delta)
+            first.adopt(second)
+            return True
         return False

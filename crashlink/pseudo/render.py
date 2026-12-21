@@ -41,6 +41,7 @@ from ..decomp import (
     IRBoundClosure,
     IRStoreExpr,
     IRPostIncrement,
+    IRPreIncrement,
     IRFunction,
     IRBlock,
     IRNew,
@@ -1633,6 +1634,14 @@ def _render_expression(
         if strip(class_text) == "hl.types.ArrayBase":
             class_text = "Array"  # the class object `Array` reaches HashLink as its base class
         return f"Std.downcast({_expression_to_haxe(expr.value, code, ir_function)}, {class_text})"
+
+    elif isinstance(expr, IRPreIncrement):
+        target_text = _expression_to_haxe(expr.target, code, ir_function)
+        step = "++" if expr.delta > 0 else "--"
+        unwrapped = _unwrap_span(target_text)
+        if unwrapped.startswith("(@:privateAccess ") and unwrapped.endswith(")"):
+            return f"{unwrapped[:-1]}{step})"  # the access wraps the whole place, not just its value
+        return f"{step}{target_text}"
 
     elif isinstance(expr, IRPostIncrement):
         target_text = _expression_to_haxe(expr.target, code, ir_function)
