@@ -678,9 +678,23 @@ def _literal_conforms_to(literal: IRObjectLiteral, target: Virtual, code: Byteco
         if expected is None or expected.type.value != f.type.value:
             return False
     written = {name for name, _ in literal.fields}
-    for name, f in target_fields.items():
-        if name not in written and f.type.resolve(code).kind.value in disasm._BASIC_KINDS:
-            return False
+    # A field the literal leaves out must be one the structure's rendered type marks optional:
+    # HL records no `?` on non-basic fields, so only a structure that already proves itself
+    # optional (a Null<T> field, or a field some literal demonstrably omitted) lets the bare
+    # literal compile — anything else needs the `cast` that bypasses the check.
+    if any(name not in written for name in target_fields):
+        omitted = disasm._omitted_literal_fields(code).get(id(target), set())
+        has_optional = any(
+            isinstance(f.type.resolve(code).definition, disasm.Null) for f in target.fields
+        )
+        for name, f in target_fields.items():
+            if name in written:
+                continue
+            ftype = f.type.resolve(code)
+            if ftype.kind.value in disasm._BASIC_KINDS:
+                return False
+            if name not in omitted and not has_optional:
+                return False
     return True
 
 

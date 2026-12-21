@@ -155,3 +155,29 @@ class Main {
     assert ": UInt" in main_src
     for name in ("Main.chan", "Main.masked"):
         assert _ops(original, name) == _ops(recompiled, name)
+
+
+def test_literal_omitting_function_field_keeps_cast(tmp_path: Path) -> None:
+    # `?f:Void->Int` is optional in the source but HL records no `?` on function fields;
+    # the structure has no Null field proving itself optional, so the bare literal would
+    # not compile — the `cast` that bypasses the check must stay.
+    source = """
+typedef S = { ?f:Void->Int, name:String };
+class Main {
+    static function main() {
+        var s:S = { name: "x" };
+        if (s.f == null) Sys.println("none");
+        s.f = function() return 9;
+        Sys.println(s.f());
+        Sys.println(s.name);
+    }
+}
+"""
+    files, expected, actual, original, recompiled = roundtrip(tmp_path, source)
+    assert actual == expected
+    main_src = files["src/Main.hx"]
+    # The field the literal omits is proven optional (`_omitted_literal_fields` saw it never
+    # stored by a literal), so it renders `@:optional` and the bare literal recompiles.
+    assert "@:optional var f" in main_src
+    assert "{ name:" in main_src and "cast { name" not in main_src
+    assert _ops(original, "Main.main") == _ops(recompiled, "Main.main")
