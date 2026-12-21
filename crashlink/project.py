@@ -174,6 +174,19 @@ def _source_file(code: Bytecode, functions: List[Function], name: str = "") -> T
     return path, first[path]
 
 
+def _reference_path(code: Bytecode, package: str, short: str, functions: List[Function]) -> Optional[str]:
+    """The name a type's source declares it under when its bytecode name dropped the
+    module (`pkg.Type` for a secondary `pkg.Module.Type`): the file its functions
+    are in names the module. `None` when no file says, or the name is unchanged."""
+    source, _ = _source_file(code, functions, short)
+    if source is None:
+        return None
+    stem = _stem(source)
+    if stem == short or not _IDENTIFIER.match(stem):
+        return None
+    return f"{package}.{stem}.{short}" if package else f"{stem}.{short}"
+
+
 def _is_std(code: Bytecode, name: str, functions: List[Function]) -> bool:
     if name in STD_TYPES:
         return True
@@ -286,6 +299,13 @@ def layout(code: Bytecode, exclude_packages: Iterable[str] = ()) -> Layout:
         listed = interface.name if interface is not None else name
         package, private_module, short = _split(listed)
         if skipped(package):
+            # A `-lib` provides the type, but its bytecode name can drop the module
+            # (`steam.ugc.Result` for `steam.ugc.Query.Result`): keep the source path
+            # so references still resolve.
+            if private_module is None:
+                reference = _reference_path(code, package, short, functions)
+                if reference is not None:
+                    paths[name] = reference
             continue
         kind = "interface" if interface is not None else "class"
         source, line = _source_file(code, functions, short)

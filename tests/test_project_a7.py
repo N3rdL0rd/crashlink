@@ -59,6 +59,12 @@ class Mod {
     }
 }
 
+// A secondary type: bytecode names it `pk.Sub`, source `pk.Mod.Sub` — the shape
+// `steam.ugc.Result` has for `steam.ugc.Query.Result` in the hlsteam library.
+class Sub {
+    public var v:Int = 0;
+}
+
 abstract Abs(Int) from Int to Int {
     public function double():Int return this * 2;
     public static function fromInt(v:Int):Abs return v + 1;
@@ -136,6 +142,13 @@ def test_exclude_packages_and_libs(original: Path) -> None:
     assert "-lib somelib" in files["build.hxml"]
     # Other packages are untouched.
     assert "src/Main.hx" in files
+
+
+def test_excluded_secondary_type_keeps_module_path(original: Path) -> None:
+    code = Bytecode.from_path(str(original))
+    plan = project.layout(code, exclude_packages=["pk"])
+    # `pk.Sub`'s functions live in Mod.hx, so references rewrite to `pk.Mod.Sub`.
+    assert plan.paths.get("pk.Sub") == "pk.Mod.Sub"
 
 
 def test_exclude_package_keeps_references_compilable(original: Path) -> None:
