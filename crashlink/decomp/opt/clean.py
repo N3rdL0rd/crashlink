@@ -2222,10 +2222,12 @@ class IRDefaultArgumentRecovery(IROptimizer):
         }
         if typed_nulls:
             call.typed_null_args = getattr(call, "typed_null_args", set()) | typed_nulls
+        resolved: Set[int] = set()
         for i, arg in enumerate(call.args):
             load = defaults.get(i + first)
             if load is None and not abstract:
                 continue
+            resolved.add(i)
             value = self._passed_value(arg, stmts, j, writes) if isinstance(arg, IRLocal) else arg
             if i in typed_nulls:
                 # Passed as the null it holds; rendering spells it `(null : Null<T>)`.
@@ -2278,7 +2280,7 @@ class IRDefaultArgumentRecovery(IROptimizer):
             omitted.pop()
             # The parameters line up with the arguments from the front once some were left out.
             setattr(call, "omitted_trailing", getattr(call, "omitted_trailing", 0) + 1)
-        self._drop_trailing_nulls(call, callee, first, defaults, nulls, typed_nulls, stmts, j, writes)
+        self._drop_trailing_nulls(call, callee, first, defaults, nulls, typed_nulls, stmts, j, writes, resolved)
         # A skipped optional argument that is not trailing stays the null it was passed as when no later
         # argument could be taken for it (the call is written without it); else its default is spelled out.
         if nulls and callee is not None:
@@ -2302,6 +2304,7 @@ class IRDefaultArgumentRecovery(IROptimizer):
         stmts: List[IRStatement],
         j: int,
         writes: Dict[int, List[IRAssign]],
+        resolved: Set[int],
     ) -> None:
         """Drop the trailing run of bare-`null` arguments when every parameter
         it binds is provably optional or nullable, with at least one provable
@@ -2337,6 +2340,9 @@ class IRDefaultArgumentRecovery(IROptimizer):
                 return False
             if i in nulls:
                 return True
+            if i in resolved:
+                # Already resolved above and not a null (else it would be in `nulls`).
+                return False
             a = call.args[i]
             v = self._passed_value(a, stmts, j, writes) if isinstance(a, IRLocal) else a
             return isinstance(v, IRConst) and v.const_type == IRConst.ConstType.NULL
