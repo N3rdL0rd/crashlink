@@ -2082,6 +2082,7 @@ class IRFunction:
                     float_idx = self.code.find_prim_type(Type.Kind.F64)
 
                 cast_expr = IRCast(self.code, float_idx, src_local)
+                cast_expr.is_unsigned = op.op == "ToUFloat"
                 block.statements.append(IRAssign(self.code, dst_local, cast_expr))
             elif op.op == "ToDyn" or op.op == "ToVirtual":
                 dst_local = self.locals[op.df["dst"].value]
