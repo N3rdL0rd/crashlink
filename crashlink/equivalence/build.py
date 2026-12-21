@@ -2022,8 +2022,13 @@ class Builder:
             elif known.kind == "iclosure":
                 set_dst(self.effect(b, "call", (known.attrs[0],), known.args[0], *args, ty=dst_desc()))
             else:
-                self.guard(b, fun)
-                set_dst(self.effect(b, "callclosure", (), fun, *args, ty=dst_desc()))
+                target = self._closure_call_target(known)
+                if target is not None:
+                    callee, leading = target
+                    set_dst(self.effect(b, "call", (callee,), *leading, *args, ty=dst_desc()))
+                else:
+                    self.guard(b, fun)
+                    set_dst(self.effect(b, "callclosure", (), fun, *args, ty=dst_desc()))
         elif name == "StaticClosure":
             set_dst(g.pure("sclosure", (self.namer.function(df["fun"].value),), nonnull=True, ty=dst_desc()))
         elif name == "InstanceClosure":
@@ -2087,6 +2092,35 @@ class Builder:
             )
         self.namer.unstable = True
         return ("?", str(construct))
+
+    def _closure_call_target(self, node: Node, depth: int = 0) -> Optional[Tuple[object, Tuple[Node, ...]]]:
+        """The call a `callclosure` on `node` performs, when every value `node` can be
+        denotes a closure with the same callee and the same bound arguments: a phi whose
+        arms are all closures over one function is a direct call, not an indirect one.
+        Returns (callee attrs, leading argument nodes) or None."""
+        if depth > 8:
+            return None
+        node = self.g.find(node)
+        if node.kind == "sclosure":
+            return (node.attrs[0], ())
+        if node.kind == "iclosure":
+            return (node.attrs[0], (node.args[0],))
+        if node.kind != "phi" or not node.args:
+            return None
+        seen: Set[Tuple[object, Tuple[int, ...]]] = set()
+        spec: Optional[Tuple[object, Tuple[Node, ...]]] = None
+        for arg in node.args:
+            sub = self._closure_call_target(arg, depth + 1)
+            if sub is None:
+                return None
+            callee, leading = sub
+            key = (callee, tuple(self.g.find(a).id for a in leading))
+            seen.add(key)
+            if spec is None:
+                spec = sub
+        if len(seen) != 1 or spec is None:
+            return None
+        return spec
 
     def _handler_state(self, trap_id: int) -> Dict[Var, Node]:
         """What the handler of a trap sees on entry: the exception, a history that is one of those
