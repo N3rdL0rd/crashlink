@@ -5680,10 +5680,17 @@ class IRTypedCatchOptimizer(IROptimizer):
         # The unwrap lowering also opens with native `X.check(e)` arms; its
         # ValueException arm and isOfType sub-chain must not be mistaken for
         # typed clauses / a catch-all body.
-        if any(
-            self._type_name(self._instance_type(typ)) in ("haxe.ValueException", "haxe.Exception")
-            for typ, _ in clauses
-        ) or (catch_all is not None and self._contains_type_dispatch(catch_all, e)):
+        if (
+            any(
+                self._type_name(self._instance_type(typ)) in ("haxe.ValueException", "haxe.Exception")
+                for typ, _ in clauses
+            )
+            # A clause body or the catch-all still holding check/isOfType
+            # calls or `.value` unwraps is the ValueException lowering's
+            # sub-dispatch, not user code — this isn't the direct lowering.
+            or any(self._contains_type_dispatch(arm.statements, e) for _, arm in clauses)
+            or (catch_all is not None and self._contains_type_dispatch(catch_all, e))
+        ):
             return None
         built: List[Tuple[IRLocal, IRBlock]] = []
         for typ, body in clauses:
@@ -5714,23 +5721,57 @@ class IRTypedCatchOptimizer(IROptimizer):
         self, stmts: List[IRStatement], e: IRLocal
     ) -> Optional[Tuple[List[Tuple[Type, IRBlock]], Optional[List[IRStatement]], int]]:
         """Match `t = check(C, e); if (t) ARM else NEXT` chains. Returns
-        (clauses, catch_all_body_or_None, consumed_count)."""
-        if len(stmts) < 2:
+        (clauses, catch_all_body_or_None, consumed_count).
+
+        Haxe emits the dispatch flat — `check; if (t) ARM else {}` pairs one
+        after another — with the next pair continuing in the empty else slot's
+        fall-through, or nested inside a non-empty else. The chain ends at
+        `throw e` (no catch-all) or at the first statement that isn't a
+        check-pair/throw, which is the `catch (e:Dynamic)` body. The parse only
+        counts when it accounts for every statement: a trailing dispatch the
+        chain didn't consume means this isn't the direct lowering (e.g. the
+        ValueException unwrap lowering opens the same way)."""
+        clauses: List[Tuple[Type, IRBlock]] = []
+        i = 0
+        while i < len(stmts):
+            stmt = stmts[i]
+            if isinstance(stmt, IRThrow):
+                # `throw e` ends the chain only as the last statement; earlier
+                # (or non-`e`) throws are the catch-all body's own code.
+                if stmt.value is e and i + 1 == len(stmts):
+                    return clauses, None, i + 1
+                break
+            if i + 1 >= len(stmts):
+                break
+            matched = self._match_check_pair(stmt, stmts[i + 1], e)
+            if matched is None:
+                break
+            typ, _tname, arm, cond = matched
+            else_stmts = cond.false_block.statements
+            if else_stmts:
+                # The rest of the chain (or the catch-all) is nested in the else.
+                if (
+                    len(else_stmts) == 1
+                    and isinstance(else_stmts[0], IRThrow)
+                    and else_stmts[0].value is e
+                ):
+                    clauses.append((typ, arm))
+                    return clauses, None, i + 2
+                sub = self._parse_direct_chain(else_stmts, e)
+                if sub is not None and sub[2] == len(else_stmts):
+                    sub_clauses, sub_all, _sub_consumed = sub
+                    clauses.append((typ, arm))
+                    clauses.extend(sub_clauses)
+                    return clauses, sub_all, i + 2
+                # Not a chain: the else is the catch-all body.
+                clauses.append((typ, arm))
+                return clauses, list(else_stmts), i + 2
+            clauses.append((typ, arm))
+            i += 2
+        # `stmts[i:]` is the catch-all body (possibly empty).
+        if not clauses:
             return None
-        matched = self._match_check_pair(stmts[0], stmts[1], e)
-        if matched is None:
-            return None
-        typ, _tname, arm, cond = matched
-        else_stmts = cond.false_block.statements
-        if len(else_stmts) == 1 and isinstance(else_stmts[0], IRThrow) and else_stmts[0].value is e:
-            return [(typ, arm)], None, 2
-        sub = self._parse_direct_chain(else_stmts, e)
-        if sub is not None:
-            sub_clauses, sub_all, _sub_consumed = sub
-            return [(typ, arm), *sub_clauses], sub_all, 2
-        # Anything else in the else is the `catch (e:Dynamic)` body; an empty
-        # else is an empty catch-all.
-        return [(typ, arm)], list(else_stmts), 2
+        return clauses, list(stmts[i:]), i
 
     def _make_direct_clause(
         self, typ: Type, body: IRBlock, e: IRLocal
