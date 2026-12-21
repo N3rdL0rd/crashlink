@@ -2276,6 +2276,13 @@ def build(
         builder.normalise_dead_cells()
         g.strip_nullchecks_from_pure()
         builder.merge_nullcheck_runs()
+        # Sparse conditional constant propagation over the finished SSA graph: fold branches
+        # whose condition is a constant value, drop the edges and blocks that leaves dead,
+        # re-thread phi operands and renumber blocks canonically. Runs last so every
+        # per-block table the earlier passes consult is still indexed by the original ids.
+        from .sccp import canonicalise
+
+        canonicalise(builder)
         built = Built(g, lifted)
         built.exit_mem = [m for m in builder.exit_mem if m is not None]
         built.term_nodes = builder.term_nodes
