@@ -116,11 +116,15 @@ class Worker:
         if haxe_home:
             cmd += ["--haxe-home", haxe_home]
         argv = [HEAVY] + cmd if os.path.exists(HEAVY) else cmd
+        log_dir = Path(cwd) / "worker-logs"
+        log_dir.mkdir(exist_ok=True)
+        self._log_path = log_dir / f"{role}-{os.getpid()}-{id(self) % 9999}.log"
+        self._err = open(self._log_path, "w")
         self.proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=self._err,
             text=True,
             env=env,
             cwd=cwd,
@@ -153,6 +157,10 @@ class Worker:
             self.proc.wait(timeout=10)
         except Exception:
             self.proc.kill()
+        try:
+            self._err.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -391,8 +399,8 @@ def run_cli(args) -> int:
     # -- workers --------------------------------------------------------------
     cwd = tempfile.mkdtemp(prefix="splice-cwd-")
     scorer = Worker("score", args.original, scorer_tree, None, None, cwd)
-    scorer.request({"op": "ping"})
-    eprint("scorer ready (original image loaded)")
+    # scorer ping overlaps with decomp worker startup below? It must be ready
+    # before run(); spawn it now and ping in parallel with decomp workers.
 
     decomp_workers = {"A": [], "B": []}
     pending_ws = []
@@ -401,11 +409,20 @@ def run_cli(args) -> int:
             w = Worker("decomp", args.original, tree, dc_tools, args.haxe_home, cwd)
             pending_ws.append((vid, w))
             decomp_workers[vid].append(w)
-    # ping after all spawned so image loads overlap; each ping blocks until
-    # that worker's Bytecode+SearchIndex is ready
-    for vid, w in pending_ws:
+    # ping after all spawned so image loads overlap; heavy-slot waits and
+    # image loads happen concurrently across workers
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _ping(w):
         w.request({"op": "ping"})
-    eprint(f"{args.workers} decomp workers per variant ready")
+        return w
+
+    with ThreadPoolExecutor(max_workers=len(pending_ws) + 1) as ex:
+        futs = [ex.submit(_ping, w) for _, w in pending_ws]
+        futs.append(ex.submit(_ping, scorer))
+        for f in futs:
+            f.result()
+    eprint(f"scorer + {args.workers} decomp workers per variant ready")
 
     try:
         results = run(args, sources, decomp_workers, scorer, workdir, vid_a, vid_b, scorer_vid)
