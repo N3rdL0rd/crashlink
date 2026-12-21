@@ -1,0 +1,269 @@
+"""Regression tests for decompiler miscompiles found by the idiom corpus.
+
+Each toy is compiled with Haxe for HashLink, decompiled through the project
+exporter, recompiled and run under the real HashLink runtime; the stdout of
+the original and the recompiled program must match. Everything skips cleanly
+when haxe or the runtime is unavailable.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from crashlink import project
+from crashlink.core import Bytecode
+from crashtest.behavior import compare_programs, resolve_hl_runtime
+from crashtest.idioms import _compile_source, _haxe_env, _rebuild_project, resolve_haxe
+
+HAXE = os.environ.get("CRASHTEST_HAXE") or shutil.which("haxe")
+HAXE_405 = Path("/home/nerd/code/dcDecomp/toolchain/haxe-4.0.5")
+
+
+def _tool():
+    spec = os.environ.get("CRASHTEST_HAXE") or str(HAXE_405) if HAXE_405.is_dir() else None
+    tool = resolve_haxe(spec)
+    if tool is None:
+        pytest.skip("no haxe compiler found")
+    return tool
+
+
+def _roundtrip(source: str, class_name: str, tmp_path: Path):
+    """compile -> export -> rebuild -> compare runtime behaviour."""
+    tool = _tool()
+    work = tmp_path / class_name
+    work.mkdir(parents=True, exist_ok=True)
+    src_dir = work / "src"
+    src_dir.mkdir(exist_ok=True)
+    (src_dir / f"{class_name}.hx").write_text(source, encoding="utf-8")
+
+    class FakeIdiom:
+        pass
+
+    idiom = FakeIdiom()
+    idiom.main = class_name
+    idiom.class_name = class_name
+    idiom.rel = f"{class_name}.hx"
+    orig_hl = work / "orig.hl"
+    ok, err = _compile_source(tool, idiom, orig_hl, src_dir)
+    if not ok:
+        pytest.skip(f"haxe compile failed: {err}")
+
+    code = Bytecode.from_path(str(orig_hl))
+    haxe_version = (4, 0) if tool.haxe_version < (4, 2) else (4, 3) if tool.haxe_version >= (4, 3) else (4, 2)
+    files = project.export(code, haxe_version=haxe_version)
+    proj = work / "project"
+    project.write(str(proj), files)
+    ok, err = _rebuild_project(tool, proj)
+    if not ok:
+        pytest.fail(f"recompiled project failed to build: {err}")
+    recomp_hl = proj / "out.hl"
+    comp = compare_programs(orig_hl, recomp_hl, class_name, timeout=10.0)
+    assert comp.passed, f"behavior differs: {comp.error}\norig: {comp.original.stdout!r}\nrecomp: {comp.recompiled.stdout!r}"
+
+
+# --- bug 1: temp register feeding two reads (println arg + Incr source) ---
+
+RMW_SRC = """
+class RmwStructField {
+    static function main() {
+        var p = { v: 5 };
+        p.v = p.v + 10;
+        Sys.println(p.v);
+        p.v += 1;
+        Sys.println(p.v);
+    }
+}
+"""
+
+
+def test_rmw_struct_field(tmp_path):
+    _roundtrip(RMW_SRC, "RmwStructField", tmp_path)
+
+
+def test_rmw_temp_two_reads_then_increment(tmp_path):
+    _roundtrip(
+        """
+class RmwTwoReads {
+    static function main() {
+        var a = 3;
+        var t = a * 7;
+        Sys.println(t);
+        Sys.println(t + 1);
+        t += 4;
+        Sys.println(t);
+    }
+}
+""",
+        "RmwTwoReads",
+        tmp_path,
+    )
+
+
+def test_rmw_temp_mutated_after(tmp_path):
+    _roundtrip(
+        """
+class RmwMutated {
+    static function main() {
+        var a = 2;
+        var t = a + 8;
+        Sys.println(t);
+        t = t * 3;
+        Sys.println(t);
+    }
+}
+""",
+        "RmwMutated",
+        tmp_path,
+    )
+
+
+def test_rmw_temp_in_loop(tmp_path):
+    _roundtrip(
+        """
+class RmwLoop {
+    static function main() {
+        for (i in 0...4) {
+            var t = i * 5;
+            Sys.println(t);
+            Sys.println(t + i);
+            t += 1;
+            Sys.println(t);
+        }
+    }
+}
+""",
+        "RmwLoop",
+        tmp_path,
+    )
+
+
+# --- bug 2: switch inside a loop whose arms leave the loop ---
+
+SWITCH_LOOP_SRC = """
+class SwitchInLoop {
+    static function main() {
+        for (i in 0...6) {
+            switch (i % 3) {
+                case 0: continue;
+                case 1: Sys.println("one" + i); break;
+                default: Sys.println("two" + i); break;
+            }
+        }
+    }
+}
+"""
+
+
+def test_switch_in_loop(tmp_path):
+    _roundtrip(SWITCH_LOOP_SRC, "SwitchInLoop", tmp_path)
+
+
+def test_switch_in_loop_while(tmp_path):
+    _roundtrip(
+        """
+class SwitchWhileLoop {
+    static function main() {
+        var i = 0;
+        while (i < 6) {
+            switch (i % 3) {
+                case 0: i += 1; continue;
+                case 1: Sys.println("one" + i); i += 1; break;
+                default: Sys.println("two" + i); i += 1; break;
+            }
+        }
+    }
+}
+""",
+        "SwitchWhileLoop",
+        tmp_path,
+    )
+
+
+def test_switch_in_loop_break(tmp_path):
+    _roundtrip(
+        """
+class SwitchLoopBreak {
+    static function main() {
+        for (i in 0...6) {
+            switch (i % 3) {
+                case 0: break;
+                case 1: Sys.println("one" + i); break;
+                default: Sys.println("two" + i); break;
+            }
+        }
+        Sys.println("after");
+    }
+}
+""",
+        "SwitchLoopBreak",
+        tmp_path,
+    )
+
+
+def test_switch_in_loop_return(tmp_path):
+    _roundtrip(
+        """
+class SwitchLoopReturn {
+    static function main() {
+        for (i in 0...6) {
+            switch (i % 3) {
+                case 0: return;
+                case 1: Sys.println("one" + i); break;
+                default: Sys.println("two" + i); break;
+            }
+        }
+        Sys.println("done");
+    }
+}
+""",
+        "SwitchLoopReturn",
+        tmp_path,
+    )
+
+
+def test_switch_in_loop_fallthrough(tmp_path):
+    _roundtrip(
+        """
+class SwitchLoopFallthrough {
+    static function main() {
+        for (i in 0...6) {
+            switch (i % 3) {
+                case 0: Sys.println("zero" + i);
+                case 1: Sys.println("one" + i); break;
+                default: Sys.println("two" + i); break;
+            }
+        }
+    }
+}
+""",
+        "SwitchLoopFallthrough",
+        tmp_path,
+    )
+
+
+def test_switch_in_loop_nested(tmp_path):
+    _roundtrip(
+        """
+class SwitchLoopNested {
+    static function main() {
+        for (i in 0...6) {
+            switch (i % 3) {
+                case 0:
+                    if (i > 2) { Sys.println("big" + i); continue; }
+                    Sys.println("small" + i);
+                    break;
+                case 1: Sys.println("one" + i); break;
+                default: Sys.println("two" + i); break;
+            }
+        }
+    }
+}
+""",
+        "SwitchLoopNested",
+        tmp_path,
+    )

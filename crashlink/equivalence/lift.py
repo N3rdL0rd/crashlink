@@ -461,14 +461,22 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
         return data
 
     def merge_blocks() -> None:
-        """Merge straight-line chains, then blocks that are copies of each other."""
+        """Merge straight-line chains, then blocks that are copies of each other.
+
+        Each round scans the reachable blocks once and merges every mergeable
+        pair it finds, instead of restarting the reachability DFS after every
+        merge — that made long images quadratic in block count. Merges within a
+        round never change a surviving block's predecessor-edge count (the
+        absorbed block's edges move to its absorber), so the round's `preds`
+        stays valid; blocks absorbed earlier in the scan are skipped, and
+        anything a merge makes newly mergeable is caught by the next round."""
         changed = True
         while changed:
             changed = False
             order, preds = reach()
             for a in order:
-                block = raw[a]
-                if block.term.kind != "jump" or block.ends_trap:
+                block = raw.get(a)
+                if block is None or block.term.kind != "jump" or block.ends_trap:
                     continue
                 b = block.term.succs[0]
                 if b == a or b == entry or preds.get(b, 0) != 1 or b not in raw:
@@ -479,16 +487,17 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                 block.ends_trap = nxt.ends_trap
                 del raw[b]
                 changed = True
-                break
         changed = True
         while changed:
             changed = False
             seen_blocks: Dict[Tuple[object, ...], int] = {}
             for start in reach()[0]:
+                block = raw.get(start)
+                if block is None:
+                    continue
                 if start == entry:
                     seen_blocks[("entry",)] = start
                     continue
-                block = raw[start]
                 term = block.term
                 key = (
                     tuple(op_bytes(op) for op in block.ops),
@@ -507,7 +516,6 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                     other.term.succs = tuple(twin if s == start else s for s in other.term.succs)
                 del raw[start]
                 changed = True
-                break
 
     merge_blocks()
     # A condition on a value built in the blocks just merged in can now be decided.

@@ -297,6 +297,33 @@ def _record_array_source(
                 global_cache[key] = (
                     elem_type if previous is None else _join_class_types(previous, elem_type, code)
                 )
+            else:
+                try:
+                    structure = expr.target.get_type().definition
+                except Exception:
+                    structure = None
+                if isinstance(structure, Virtual):
+                    _record_virtual_field_elem(code, structure, expr.field_name, elem_type)
+
+
+def _record_virtual_field_elem(
+    code: Bytecode, structure: Virtual, field_name: str, elem_type: Optional[Type]
+) -> None:
+    """Record the element type a structure's erased array field holds, from how the image uses it.
+
+    `erased_array_slots` only sees the `alloc_array(T, n)` of arrays stored into the field;
+    an array that only ever flows in through parameters or reads still has its element type
+    in the `ToVirtual`/`SafeCast` the compiler puts on each element read, which is what
+    `_record_array_source` was called with. Disagreeing uses leave the field erased."""
+    if elem_type is None or _is_uninformative(elem_type, code):
+        return
+    slots = disasm.erased_array_slots(code)
+    key = ("field", id(structure), field_name)
+    existing = slots.get(key)
+    if existing is None:
+        slots[key] = elem_type
+    elif code.type_index_of(existing.definition) != code.type_index_of(elem_type.definition):
+        slots[key] = _get_type_in_code(code, "Dyn")
 
 
 def _class_chain(typ: Type, code: Bytecode) -> List[Type]:

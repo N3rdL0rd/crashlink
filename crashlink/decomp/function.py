@@ -126,7 +126,8 @@ from .opt.strings import (
 )
 from .opt.chains import IRChainAssignFolder
 from .opt.castcheck import IRCastCheckRecovery, IRDowncastRecovery
-from .opt.postinc import IRPostIncrementRecovery
+from .opt.dynclosures import IRDynamicClosureAdapterFold
+from .opt.postinc import IRIncrementAssignRecovery, IRPostIncrementRecovery
 from .opt.strings import IRStringAllocInliner
 from .opt.pos import IRPosInfosFolder
 from .opt.arrays import (
@@ -472,8 +473,10 @@ class IRFunction:
                 IRInlineCallRecovery(self),
                 IRPosInfosFolder(self),
                 IRPostIncrementRecovery(self),
+                IRIncrementAssignRecovery(self),
                 IRCastCheckRecovery(self),
                 IRNativeArrayLiteralOptimizer(self),
+                IRDynamicClosureAdapterFold(self),
                 IRTempAssignmentInliner(self, aggressive=False, move_into_reads=True, final=True),
             ]
             # Splice in plugin optimizers gated to this bytecode (see
@@ -2094,6 +2097,7 @@ class IRFunction:
 
                 cast_expr = IRCast(self.code, float_idx, src_local)
                 cast_expr.coercion = True
+                cast_expr.is_unsigned = op.op == "ToUFloat"
                 block.statements.append(IRAssign(self.code, dst_local, cast_expr))
             elif op.op == "ToDyn" or op.op == "ToVirtual":
                 dst_local = self.locals[op.df["dst"].value]
@@ -3544,12 +3548,18 @@ class IRFunction:
                     case_block_ir = IRBlock(self.code)
                     case_block_ir.statements.append(IRContinue(self.code, synthetic=not self._trap_depth))
                 else:
-                    case_block_ir = self._lift_block(
-                        target_node,
-                        visited.copy(),
-                        stop_at=convergence_node,
-                        loop_ctx=loop_ctx,
-                    )
+                    # `_lift_loop_edge` first: an arm that leaves the loop (a `break`
+                    # out of the switch that also exits the loop, or a return/throw
+                    # past it) must keep its side-effecting prefix instead of being
+                    # collapsed to a bare `break` by `_lift_block`'s loop-exit rule.
+                    case_block_ir = self._lift_loop_edge(target_node, visited, loop_ctx)
+                    if case_block_ir is None:
+                        case_block_ir = self._lift_block(
+                            target_node,
+                            visited.copy(),
+                            stop_at=convergence_node,
+                            loop_ctx=loop_ctx,
+                        )
                 new_regs |= self._new_defined_regs
                 if edge_type.startswith("switch: case:"):
                     cases[case_keys[target_node]] = case_block_ir
@@ -4346,6 +4356,10 @@ class IRClass:
                 self.static = None
         self.methods: List[IRFunction] = []
         self.static_methods: List[IRFunction] = []
+        # (Function, Exception, is_static) for methods whose IR construction
+        # failed; the renderer emits a diagnostic stub for each instead of
+        # losing the class.
+        self.failed_methods: List[Tuple[Function, BaseException, bool]] = []
         self.fields: List[Tuple[str, Type]] = []
         self.static_fields: List[Tuple[str, Type]] = []
         self.field_elem_types: Dict[str, Type] = {}
@@ -4357,10 +4371,10 @@ class IRClass:
             )
 
         if self.dynamic:
-            self.methods += self.gather_methods(self.dynamic)
+            self.methods += self.gather_methods(self.dynamic, is_static=False)
             self.fields += self.gather_fields(self.dynamic)
         if self.static:
-            self.static_methods += self.gather_methods(self.static)
+            self.static_methods += self.gather_methods(self.static, is_static=True)
             self.static_fields += self.gather_fields(self.static)
             try:
                 self.static_field_inits = _collect_static_field_inits(self.code).get(id(self.static), {})
@@ -4376,17 +4390,28 @@ class IRClass:
 
         recover_array_element_types(self)
 
-    def gather_methods(self, obj: Obj) -> List[IRFunction]:
+    def gather_methods(self, obj: Obj, is_static: bool = False) -> List[IRFunction]:
         """
         Gathers all methods from an instance of Obj.
+
+        A method whose IR cannot be built is recorded in `failed_methods`
+        instead of aborting the whole class: the renderer emits a diagnostic
+        stub for it and every other method still decompiles.
         """
         res: List[IRFunction] = []
+
+        def _gather(fn: Function) -> None:
+            try:
+                res.append(IRFunction(self.code, fn, capture_layers=self.capture_layers))
+            except Exception as exc:
+                self.failed_methods.append((fn, exc, is_static))
+
         for proto in obj.protos:
             fn = proto.findex.resolve(self.code)
             assert isinstance(fn, Function), (
                 "Native protos aren't supported! Not even sure if this is possible tbh"
             )
-            res.append(IRFunction(self.code, fn, capture_layers=self.capture_layers))
+            _gather(fn)
         for binding in obj.bindings:
             fn = binding.findex.resolve(self.code)
             assert isinstance(fn, Function), (
@@ -4394,7 +4419,7 @@ class IRClass:
             )
             # Avoid adding duplicates if a proto is also bound
             if fn not in [r.func for r in res]:
-                res.append(IRFunction(self.code, fn, capture_layers=self.capture_layers))
+                _gather(fn)
         return res
 
     def gather_fields(self, obj: Obj) -> List[Tuple[str, Type]]:

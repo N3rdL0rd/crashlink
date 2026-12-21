@@ -511,6 +511,13 @@ class IRPostIncrement(IRExpression):
         return f"<IRPostIncrement: {self.target}{'++' if self.delta > 0 else '--'}>"
 
 
+class IRPreIncrement(IRPostIncrement):
+    """`++target` / `--target` used as a value: it bumps the field first and yields the new value."""
+
+    def __repr__(self) -> str:
+        return f"<IRPreIncrement: {self.target}{'++' if self.delta > 0 else '--'}>"
+
+
 class IRCall(IRExpression):
     """Function call expression"""
 
@@ -1196,6 +1203,10 @@ class IRBoundClosure(IRExpression):
         # The values of an anonymous capture context this closure was bound to, once the
         # renderer has taken the context apart (see pseudo._hoist_closure_contexts).
         self.captures: Optional[List[IRExpression]] = None
+        # Set when the closure is the unwrapped inner value of a Dynamic-typed
+        # function adapter (see opt.dynclosures): an arrow lambda would infer its
+        # types from the adapted signature, so it renders as `function` instead.
+        self.prefer_function_form: bool = False
 
     def get_type(self) -> Type:
         return self.fun.type.resolve(self.code)
@@ -1384,6 +1395,11 @@ class IRCast(IRExpression):
         self.coercion = False
         # The value type recovered for a map this casts out of Dynamic (see `recovery.typeargs`).
         self.map_value: Optional[str] = None
+        # Set when this cast is a `ToUFloat` (unsigned int -> float): HL has no
+        # separate UInt, so the conversion itself is the only evidence the source
+        # used `UInt`; the source local's `is_unsigned` flag does not survive
+        # inlining, this one does.
+        self.is_unsigned: bool = False
 
     def get_type(self) -> Type:
         return self.target_type_idx.resolve(self.code)

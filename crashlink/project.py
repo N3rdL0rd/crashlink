@@ -91,6 +91,9 @@ class Layout:
     main: Optional[str]
     #: Compiler defines the image was built with, where its code shows them (`-D name`).
     defines: List[str] = field(default_factory=list)
+    #: Haxe libraries the build links (`-lib name`), providing the packages
+    #: `exclude_packages` left out.
+    libs: List[str] = field(default_factory=list)
 
 
 def _bytecode_name(name: str) -> str:
@@ -171,6 +174,19 @@ def _source_file(code: Bytecode, functions: List[Function], name: str = "") -> T
     return path, first[path]
 
 
+def _reference_path(code: Bytecode, package: str, short: str, functions: List[Function]) -> Optional[str]:
+    """The name a type's source declares it under when its bytecode name dropped the
+    module (`pkg.Type` for a secondary `pkg.Module.Type`): the file its functions
+    are in names the module. `None` when no file says, or the name is unchanged."""
+    source, _ = _source_file(code, functions, short)
+    if source is None:
+        return None
+    stem = _stem(source)
+    if stem == short or not _IDENTIFIER.match(stem):
+        return None
+    return f"{package}.{stem}.{short}" if package else f"{stem}.{short}"
+
+
 def _is_std(code: Bytecode, name: str, functions: List[Function]) -> bool:
     if name in STD_TYPES:
         return True
@@ -199,8 +215,18 @@ def _main_class(code: Bytecode) -> Optional[str]:
     return main
 
 
-def layout(code: Bytecode) -> Layout:
-    """Place every non-std type of `code` in its module."""
+def layout(code: Bytecode, exclude_packages: Iterable[str] = ()) -> Layout:
+    """Place every non-std type of `code` in its module.
+
+    `exclude_packages` names package paths the project does not declare: types a
+    `-lib` the build links already provides (a library's `steam`, `hscript`, `cdb`).
+    A package entry excludes it and everything under it (`steam` excludes
+    `steam.ugc`); references to its types still render as their plain names, which
+    the library resolves."""
+    excluded = tuple(exclude_packages)
+
+    def skipped(package: str) -> bool:
+        return any(package == name or package.startswith(name + ".") for name in excluded)
     modules: Dict[str, Module] = {}
     paths: Dict[str, str] = {}
     imports: List[str] = []
@@ -225,6 +251,8 @@ def layout(code: Bytecode) -> Layout:
             if _is_std(code, name, []):
                 continue
             package, private_module, short = _split(name)
+            if skipped(package):
+                continue
             place(
                 package,
                 private_module or short,
@@ -241,16 +269,15 @@ def layout(code: Bytecode) -> Layout:
                 continue
             seen_abstracts.add(id(abstract))
             package, _, module = abstract.module.rpartition(".")
+            if skipped(package):
+                continue
             line = _source_file(code, _functions(code, abstract.obj), abstract.name)[1]
-            # A private abstract's path is `pkg._Module.Name`: declared `private` in that
-            # module, like the private types around it, so it keeps that bytecode name.
-            private = _split(abstract.path)[1] is not None
-            place(
-                package,
-                module,
-                Declaration("abstract", abstract.name, private, abstract.obj, line),
-                position,
-            )
+            # An abstract's `_Impl_` class is always named `pkg._Module.Name_Impl_`,
+            # private or not (Haxe gives every abstract's impl the module prefix), so
+            # the path can't tell a `private abstract` from a public one. Declaring it
+            # public reproduces the same bytecode name either way, and lets other
+            # modules name it (`Data.Item`), which a private one forbids.
+            place(package, module, Declaration("abstract", abstract.name, False, abstract.obj, line), position)
             continue
         if raw.endswith(abstracts.IMPL_SUFFIX) and not (
             _split(_bytecode_name(raw))[1] is not None
@@ -271,6 +298,15 @@ def layout(code: Bytecode) -> Layout:
         # private) even where its static half's name does not.
         listed = interface.name if interface is not None else name
         package, private_module, short = _split(listed)
+        if skipped(package):
+            # A `-lib` provides the type, but its bytecode name can drop the module
+            # (`steam.ugc.Result` for `steam.ugc.Query.Result`): keep the source path
+            # so references still resolve.
+            if private_module is None:
+                reference = _reference_path(code, package, short, functions)
+                if reference is not None:
+                    paths[name] = reference
+            continue
         kind = "interface" if interface is not None else "class"
         source, line = _source_file(code, functions, short)
         if private_module is not None:
@@ -390,6 +426,137 @@ def _brace_depths(lines: List[str]) -> Optional[List[int]]:
     if depth != 0 or block_comment:
         return None
     return depths
+
+
+def _dynamic_function_order(code: Bytecode, definition: Obj) -> List[str]:
+    """The class's `dynamic function` members in the order its constructor initialises
+    them: `GetThis f; ...; InstanceClosure Cls.f; SetThis f` binds each function-typed
+    field to its default method in declaration order, and the bytecode keeps that
+    order even where the renderer emits the members in binding order instead."""
+    ctor: Optional[Function] = None
+    for half in _halves(definition):
+        for member in list(half.protos) + list(half.bindings):
+            try:
+                func = member.findex.resolve(code)
+            except Exception:
+                continue
+            # A class has one `__constructor__`; it lives on the static half's
+            # name (`pk.$Dyn.__constructor__`) yet initialises the dynamic fields.
+            if isinstance(func, Function) and code.partial_func_name(func) == "__constructor__":
+                ctor = func
+                break
+        if ctor is not None:
+            break
+    ops = getattr(ctor, "ops", None)
+    if ctor is None or not ops:
+        return []
+    try:
+        this = ctor.regs[0].resolve(code).definition
+        fields = this.resolve_fields(code) if isinstance(this, Obj) else []
+    except Exception:
+        fields = []
+
+    # The register each op last wrote, so a SetThis can tell whether its value is
+    # the InstanceClosure right before it (the field's default method).
+    written: Dict[int, int] = {}
+    order: List[str] = []
+    for index, op in enumerate(ops):
+        df = op.df
+        name = str(op.op)
+        if name == "SetThis":
+            src = df.get("src")
+            def_index = written.get(src.value) if src is not None else None
+            if def_index is not None and str(ops[def_index].op) == "InstanceClosure":
+                field_index = df.get("field")
+                if field_index is not None and 0 <= field_index.value < len(fields):
+                    order.append(fields[field_index.value].name.resolve(code))
+        dst = df.get("dst")
+        if dst is not None:
+            written[dst.value] = index
+    return order
+
+
+_DYNAMIC_FUNCTION = re.compile(r"\bdynamic\s+function\s+([A-Za-z_]\w*)")
+
+
+def _dynamic_function_name(block: List[str]) -> Optional[str]:
+    for line in block:
+        found = _DYNAMIC_FUNCTION.search(line)
+        if found is not None:
+            return found.group(1)
+    return None
+
+
+def _order_dynamic_members(text: str, name: str, order: List[str]) -> str:
+    """Permute a class's `dynamic function` declarations into the constructor's
+    initialisation order (`order`), keeping every other member in place. The slots
+    are the positions the dynamic functions already occupy; a function the order
+    doesn't name (no default binding found) keeps its relative position at the end
+    of the permuted run."""
+    if len(order) < 2:
+        return text
+    rank = {member: position for position, member in enumerate(order)}
+    lines = text.split("\n")
+    depths = _brace_depths(lines)
+    if depths is None:
+        return text
+    header = next(
+        (
+            i
+            for i, line in enumerate(lines)
+            if depths[i] == 1
+            and re.search(rf"\bclass\s+{re.escape(name)}\b", line)
+            and line.rstrip().endswith("{")
+        ),
+        None,
+    )
+    if header is None:
+        return text
+    close = len(lines) - 1
+    while close > header and not lines[close].strip():
+        close -= 1
+    if lines[close].strip() != "}" or depths[close] != 0:
+        return text
+    blocks: List[Tuple[List[str], List[str], int]] = []
+    sep: List[str] = []
+    cur: Optional[List[str]] = None
+    cur_sep: List[str] = []
+    for i in range(header + 1, close):
+        line = lines[i]
+        if cur is None:
+            if not line.strip():
+                sep.append(line)
+                continue
+            cur = [line]
+            cur_sep = sep
+            sep = []
+        else:
+            cur.append(line)
+        if depths[i] == 1 and (line.rstrip().endswith(";") or line.rstrip().endswith("}")):
+            member = _dynamic_function_name(cur)
+            blocks.append((cur_sep, cur, rank.get(member, -1) if member is not None else -1))
+            cur = None
+    if cur is not None:
+        member = _dynamic_function_name(cur)
+        blocks.append((cur_sep, cur, rank.get(member, -1) if member is not None else -1))
+    trailing = sep
+    dyn = [block for block in blocks if block[2] != -1]
+    if len(dyn) < 2:
+        return text
+    slots = [i for i, block in enumerate(blocks) if block[2] != -1]
+    ordered = sorted(dyn, key=lambda block: block[2])
+    if [blocks[i][1] for i in slots] == [block[1] for block in ordered]:
+        return text
+    for slot, block in zip(slots, ordered):
+        blocks[slot] = (blocks[slot][0], block[1], blocks[slot][2])
+    out = lines[: header + 1]
+    for position, (block_sep, block_lines, _) in enumerate(blocks):
+        if position != 0:
+            out.extend(block_sep)
+        out.extend(block_lines)
+    out.extend(trailing)
+    out.extend(lines[close:])
+    return "\n".join(out)
 
 
 def _static_slots(code: Bytecode, definition: Obj) -> List[str]:
@@ -515,6 +682,7 @@ def _render(code: Bytecode, declaration: Declaration, stubs: bool, externs: "pse
             )
     if declaration.kind == "class":
         text = _order_static_members(text, declaration.name, _static_slots(code, definition))
+        text = _order_dynamic_members(text, declaration.name, _dynamic_function_order(code, definition))
     return text
 
 
@@ -533,6 +701,7 @@ def build_file(layout_: Layout) -> str:
     if layout_.main is not None:
         lines.append(f"-main {layout_.main}")
     lines.append('--macro include("", true, null, ["src"])')
+    lines.extend(f"-lib {lib}" for lib in layout_.libs)
     lines.extend(f"-D {define}" for define in layout_.defines)
     lines.append("-hl out.hl")
     return "\n".join(lines) + "\n"
@@ -854,6 +1023,8 @@ def export(
     progress: Optional[Callable[[int, int], None]] = None,
     haxe_version: Tuple[int, int] = (4, 3),
     jobs: int = 1,
+    exclude_packages: Iterable[str] = (),
+    libs: Iterable[str] = (),
 ) -> Dict[str, str]:
     """The project's files, by path relative to its root: `build.hxml` and `src/...`.
 
@@ -863,7 +1034,8 @@ def export(
     same at any `jobs`."""
     from .pseudo import render
 
-    plan = layout(code)
+    plan = layout(code, exclude_packages)
+    plan.libs = sorted(set(libs))
     modules = sorted(plan.modules.values(), key=lambda m: m.dotted)
     previous = render.HAXE_VERSION
     render.HAXE_VERSION = haxe_version

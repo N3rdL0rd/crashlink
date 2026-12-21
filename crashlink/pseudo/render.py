@@ -41,6 +41,7 @@ from ..decomp import (
     IRBoundClosure,
     IRStoreExpr,
     IRPostIncrement,
+    IRPreIncrement,
     IRFunction,
     IRBlock,
     IRNew,
@@ -659,6 +660,57 @@ def _writes_to(name: str, root: IRStatement) -> List[IRAssign]:
     return found
 
 
+def _literal_conforms_to(literal: IRObjectLiteral, target: Virtual, code: Bytecode) -> bool:
+    """Whether `literal` written under `target`'s expected type reproduces the structure the
+    compiler built it as (`literal.allocated`).
+
+    A literal typed by the structure it converts to takes each written field's type from that
+    structure and may leave out only fields the structure defaults (the nullable ones); a literal
+    built under `cast` inferred its fields from the values instead (`1` is Int, `null` is Dynamic),
+    which is exactly what the `cast` preserves."""
+    allocated = literal.allocated
+    if not isinstance(allocated, Virtual):
+        return False
+    target_fields = {f.name.resolve(code): f for f in target.fields}
+    for f in allocated.fields:
+        name = f.name.resolve(code)
+        expected = target_fields.get(name)
+        if expected is None or expected.type.value != f.type.value:
+            return False
+    written = {name for name, _ in literal.fields}
+    # A field the literal leaves out must be one the structure's rendered type marks optional:
+    # HL records no `?` on non-basic fields, so only a structure that already proves itself
+    # optional (a Null<T> field, or a field some literal demonstrably omitted) lets the bare
+    # literal compile — anything else needs the `cast` that bypasses the check.
+    if any(name not in written for name in target_fields):
+        omitted = disasm._omitted_literal_fields(code).get(id(target), set())
+        has_optional = any(
+            isinstance(f.type.resolve(code).definition, disasm.Null) for f in target.fields
+        )
+        for name, f in target_fields.items():
+            if name in written:
+                continue
+            ftype = f.type.resolve(code)
+            if ftype.kind.value in disasm._BASIC_KINDS:
+                return False
+            if name not in omitted and not has_optional:
+                return False
+    return True
+
+
+def _array_field_elem_type(expr: IRField, code: Bytecode) -> Optional[Type]:
+    """The element type an erased array field was recovered to hold, if any."""
+    try:
+        owner = expr.target.get_type().definition
+    except Exception:
+        return None
+    if isinstance(owner, Virtual):
+        return disasm.erased_array_slots(code).get(("field", id(owner), expr.field_name))
+    if isinstance(owner, Obj):
+        return code._global_field_elem_types.get((owner.name.resolve(code), expr.field_name))
+    return None
+
+
 def _cast_pushed(expr: IRCall, rendered: str, ir_function: Optional[IRFunction], code: Bytecode) -> str:
     """The value `array.push(value)` pushes, cast where it is a structure or object of another type than
     the array's elements: the structure's own signatures carry types the class's methods do not."""
@@ -669,8 +721,23 @@ def _cast_pushed(expr: IRCall, rendered: str, ir_function: Optional[IRFunction],
     declared_types = getattr(ir_function, "_local_types", {})
     if isinstance(into, IRField) and isinstance(pushed, IRObjectLiteral):
         # A literal pushed into an array field whose structure has more fields than the literal gives.
+        # One the field's element type accounts for needs no cast: it is built as that structure.
+        elem = _array_field_elem_type(into, code)
+        if (
+            elem is not None
+            and isinstance(elem.definition, Virtual)
+            and _literal_conforms_to(pushed, elem.definition, code)
+        ):
+            return rendered
         return f"cast {rendered}"
     if not isinstance(into, IRLocal) or not isinstance(pushed.get_type().definition, (Obj, Virtual)):
+        return rendered
+    if (
+        isinstance(pushed, IRObjectLiteral)
+        and into.array_elem_type is not None
+        and isinstance(into.array_elem_type.definition, Virtual)
+        and _literal_conforms_to(pushed, into.array_elem_type.definition, code)
+    ):
         return rendered
     declared_array = declared_types.get(into.name, "")
     element = declared_array[declared_array.index("<") + 1 : -1] if "<" in declared_array else ""
@@ -700,6 +767,21 @@ _ENUM_ABSTRACT_PARAMS: Dict[str, Tuple[int, ...]] = {
 
 def _is_null_const(expr: IRExpression) -> bool:
     return isinstance(expr, IRConst) and expr.const_type == IRConst.ConstType.NULL
+
+class _TypedNull:
+    """A `(null : Null<T>)` argument of a constructor call being re-rendered
+    through a synthetic `IRCall`: carries the parameter type's annotation."""
+
+    def __init__(self, code: Bytecode, typ: Type) -> None:
+        self.code = code
+        self.typ = typ
+        resolved = typ.definition
+        inner = resolved.type.resolve(code) if isinstance(resolved, Ref) else None
+        self.annotation = disasm._haxe_annotation(code, inner) if inner is not None else "Dynamic"
+
+    def get_type(self) -> Type:
+        return self.typ.resolve(self.code)
+
 
 
 def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], skip: int = 0) -> List[str]:
@@ -862,6 +944,8 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         rendered[i] = _spell_dynamic_cast(arg, rendered[i], code)
     for i, arg in enumerate(call_args):
         rendered[i] = _cast_erased_array(arg, rendered[i], ir_function, code)
+        if isinstance(arg, _TypedNull):
+            continue
         if not isinstance(arg.get_type().definition, Ref):
             continue
         # A reference made for this call only stands for the value it holds.
@@ -887,15 +971,32 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             rendered[i] = f"{rendered[i]}.get()"
     # A method read through Dynamic and called on the spot has no signature to fill an omitted argument.
     through_dynamic = isinstance(expr.target, IRField) and expr.target.dynamic
+    typed_positions = {k - skip for k in getattr(expr, "typed_null_args", set())}
     while rendered and not through_dynamic:
-        last = call_args[len(rendered) - 1]
+        last_index = len(rendered) - 1
+        if last_index in typed_positions:
+            break
+        last = call_args[last_index]
         if not (
             isinstance(last, IRConst)
             and last.const_type == IRConst.ConstType.NULL
-            and isinstance(params[len(rendered) - 1], Ref)
+            and isinstance(params[last_index], Ref)
         ):
             break
         rendered.pop()
+
+    # An argument the program wrote `(null : Null<T>)` keeps that spelling: a bare
+    # `null` is not accepted for the basic parameter it binds to. Positions are
+    # into `expr.args`; `call_args`/`rendered` start at `skip`.
+    typed_nulls = typed_positions
+    for k in typed_nulls:
+        if 0 <= k < len(rendered) and k < len(params):
+            param = params[k]
+            inner = param.type.resolve(code) if isinstance(param, Ref) else None
+            if inner is not None:
+                rendered[k] = f"(null : Null<{disasm._haxe_annotation(code, inner)}>)"
+        elif 0 <= k < len(rendered) and isinstance(call_args[k], _TypedNull):
+            rendered[k] = f"(null : Null<{call_args[k].annotation}>)"
 
     # An omitted optional basic argument that later arguments follow: the callee's own default stands in
     # for it, since `null` is not accepted for a basic type.
@@ -905,6 +1006,8 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         }
         callee_defaults.update(default_arg_regs(code, expr.target.value))
         for k in range(len(rendered)):
+            if k in typed_nulls:
+                continue
             if not (_is_null_const(call_args[k]) and k < len(params) and isinstance(params[k], Ref)):
                 continue
             entry = callee_defaults.get(skip + k)
@@ -922,6 +1025,7 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
         arg = call_args[i]
         if (
             not through_dynamic
+            and i not in typed_nulls
             and isinstance(arg, IRConst)
             and arg.const_type == IRConst.ConstType.NULL
             and isinstance(params[i], Ref)
@@ -1055,6 +1159,8 @@ def _expression_to_haxe(
     code: Bytecode,
     ir_function: Optional[IRFunction] = None,
 ) -> str:
+    if isinstance(expr, _TypedNull):
+        return "null"
     text = _render_expression(expr, code, ir_function)
     if marking() and isinstance(expr, IRExpression):
         return annotate_type(expr, annotate_expression(expr, text, code, ir_function), code)
@@ -1599,6 +1705,12 @@ def _render_expression(
         # A lambda reads its captured local when it runs; the closure bound the value when it was
         # made, so a later write to the local needs the `bind` form (a lambda would box the variable).
         stale = _written_after(expr, ir_function)
+        if getattr(expr, "prefer_function_form", False):
+            # An arrow would infer its types from the adapted signature and lose the Dynamic
+            # typing the adapter bridge needs; the `function` form keeps the declared types.
+            forced = _inline_block_closure(expr, obj_str, len(extra_args), code, ir_function)
+            if forced is not None:
+                return forced
         inline = None if stale else _inline_closure(expr, obj_str, len(extra_args), code, ir_function)
         if inline is not None:
             return inline
@@ -1633,6 +1745,14 @@ def _render_expression(
         if strip(class_text) == "hl.types.ArrayBase":
             class_text = "Array"  # the class object `Array` reaches HashLink as its base class
         return f"Std.downcast({_expression_to_haxe(expr.value, code, ir_function)}, {class_text})"
+
+    elif isinstance(expr, IRPreIncrement):
+        target_text = _expression_to_haxe(expr.target, code, ir_function)
+        step = "++" if expr.delta > 0 else "--"
+        unwrapped = _unwrap_span(target_text)
+        if unwrapped.startswith("(@:privateAccess ") and unwrapped.endswith(")"):
+            return f"{unwrapped[:-1]}{step})"  # the access wraps the whole place, not just its value
+        return f"{step}{target_text}"
 
     elif isinstance(expr, IRPostIncrement):
         target_text = _expression_to_haxe(expr.target, code, ir_function)
@@ -2181,12 +2301,19 @@ def _render_expression(
                 # Optional basic parameters arrive as references, as for any call.
                 index = fIndex()
                 index.value = ctor.findex.value
+                ctor_args_expr = list(expr.constructor_args)
+                for k in getattr(expr, "typed_null_args", set()):
+                    if k < len(ctor_args_expr):
+                        ctor_args_expr[k] = _TypedNull(code, ctor_sig.args[k + 1].resolve(code))
                 ctor_call = IRCall(
                     code,
                     IRCall.CallType.FUNC,
                     IRConst(code, IRConst.ConstType.FUN, idx=index),
-                    [IRConst(code, IRConst.ConstType.NULL), *expr.constructor_args],
+                    [IRConst(code, IRConst.ConstType.NULL), *ctor_args_expr],
                 )
+                typed = getattr(expr, "typed_null_args", set())
+                if typed:
+                    ctor_call.typed_null_args = {k + 1 for k in typed}
                 # Trailing optional arguments the program left out are not in the list: the parameters still line up.
                 setattr(ctor_call, "omitted_trailing", len(ctor_sig.args) - 1 - len(expr.constructor_args))
                 with_refs = _call_args(ctor_call, code, ir_function, skip=1)
@@ -2264,6 +2391,15 @@ def _render_expression(
             # a bare Int would be boxed as one.
             return f"({_expression_to_haxe(widened.expr, code, ir_function)} : Float)"
         inner = _expression_to_haxe(expr.expr, code, ir_function)
+        if (
+            expr.is_unsigned
+            and target_name in ("F32", "F64")
+            and source_name == "I32"
+            and not strip(inner).startswith(("cast ", "(cast "))
+        ):
+            # `ToUFloat`: the source used `UInt` (HL keeps it in an I32 register), which
+            # converts to Float unsigned; a bare Int operand would recompile to `ToSFloat`.
+            return f"({inner} : UInt)"
         boxed = expr.expr
         if (
             (
@@ -2343,7 +2479,12 @@ def _render_expression(
         ):
             # The compiler built the literal as a structure of exactly its own fields, then
             # converted it to the structure the context wants. A literal under an expected
-            # structure is built dynamically instead, so only `cast` leaves it typed by itself.
+            # structure is built dynamically instead, so only `cast` leaves it typed by itself —
+            # unless the structure it was built as is the one the expected type would give it
+            # anyway (every written field at the target's own type, only defaulted fields left
+            # out), where the bare literal recompiles to the same two steps.
+            if _literal_conforms_to(expr.expr, target_def, code):
+                return inner
             return f"cast {inner}"
         if isinstance(target_def, Null) != isinstance(source_def, Null) or (
             isinstance(target_def, Null) and isinstance(source_def, Null)
@@ -2559,6 +2700,7 @@ def _generate_statements(
     op_to_line: Optional[Dict[int, int]] = None,
     base_offset: int = 0,
     unused_static_aliases: Optional[Set[str]] = None,
+    sunk_declarations: Optional[Dict[IRStatement, List[Tuple[str, str, Optional[str]]]]] = None,
 ) -> List[str]:
     output_lines: List[str] = []
     indent = _indent_str(indent_level)
@@ -2590,6 +2732,7 @@ def _generate_statements(
             op_to_line=op_to_line,
             base_offset=base_offset + len(output_lines),
             unused_static_aliases=unused_static_aliases,
+            sunk_declarations=sunk_declarations,
         )
 
     prev_render_subs = getattr(ir_function, "_render_subs", None)
@@ -2609,6 +2752,13 @@ def _generate_statements(
             continue
         if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal) and stmt.target.name in dead_temps:
             continue  # a dead pure temporary: declaring/assigning it only costs a register
+        if sunk_declarations and stmt in sunk_declarations:
+            for decl_name, decl_type, decl_init in sunk_declarations[stmt]:
+                init_str = f" = {decl_init}" if decl_init else ""
+                output_lines.append(
+                    f"{indent}var {_local_def(decl_name, ir_function)}: {decl_type}{init_str};"
+                )
+                declared_vars_in_scope.add(decl_name)
         stmt_start_line = len(output_lines)
         # Substitutions are valid for the statement's own expressions unless a
         # local they depend on is overwritten before that expression is evaluated.
@@ -4170,6 +4320,9 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     variables: Dict[int, int] = {}
     returned_variable: Optional[int] = None
     variable_offset = 0
+    class_param_generic = None
+    class_param_bound = ""
+    class_var_name = ""
 
     core_fun_type_def = func_core.type.resolve(code).definition
     if isinstance(core_fun_type_def, Fun):
@@ -4181,6 +4334,14 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         )
         variables, returned_variable = _own_type_variables(
             code, func_core, containing, func_name_str, is_instance
+        )
+        # A `Class<T>` parameter whose callers pass `Class<X>` and cast the result
+        # to `X` is a type variable the erased `hl.Class` signature can't show
+        # (`recovery.typeargs.class_param_generics`).
+        class_param_generic = (
+            typeargs.class_param_generics(code, func_core)
+            if isinstance(core_fun_type_def, Fun) and not is_constructor
+            else None
         )
         # Slots the method's first declaring class types with one of its type parameters.
         class_obj = (
@@ -4199,6 +4360,14 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         variable_offset = (
             len(class_generics(code).params(containing.dynamic)) if containing is not None else 0
         )
+        class_var_number: Optional[int] = None
+        class_var_name = ""
+        if class_param_generic is not None:
+            used = set(variables.values())
+            if returned_variable is not None:
+                used.add(returned_variable)
+            class_var_number = variable_offset + (max(used) + 1 if used else 0)
+            class_var_name = _type_variable_name(class_var_number - variable_offset)
         for i, arg_type_idx in enumerate(core_fun_type_def.args[start_arg:]):
             arg_core_type = arg_type_idx.resolve(code)
             interface_erased = False
@@ -4209,7 +4378,13 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                 if i in erased
                 else disasm._haxe_annotation(code, arg_core_type)
             )
-            if i in class_args:
+            if (
+                class_param_generic is not None
+                and start_arg + i == class_param_generic.param
+                and class_var_name
+            ):
+                arg_haxe_type_name = f"Class<{class_var_name}>"
+            elif i in class_args:
                 arg_haxe_type_name = class_args[i]
             elif start_arg + i in variables:
                 variable = _type_variable_name(variables[start_arg + i] + variable_offset)
@@ -4341,6 +4516,10 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             code,
             ("ret", func_core.findex.value),
         )
+        if class_param_generic is not None and class_param_generic.returns_var and class_var_name:
+            # The erased return type is the variable's bound.
+            class_param_bound = return_type_str
+            return_type_str = class_var_name
         if class_ret is not None:
             return_type_str = class_ret
         elif returned_variable is not None:
@@ -4355,16 +4534,26 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     params_joined_str = ", ".join(_param_def(p, ir_func) for p in params_str_list)
     ret_decl = f": {return_type_str}" if return_type_str else ""
     constraints = typeargs.constraints(code, func_core) if variables else {}
+    class_param_decl = ""
+    if class_param_generic is not None and class_var_name:
+        bound = f":{class_param_bound}" if class_param_bound else ""
+        class_param_decl = f"{class_var_name}{bound}"
     type_params = (
         "<"
         + ", ".join(
-            _type_variable_name(n + variable_offset) + _constraint_text(code, constraints.get(n))
-            for n in sorted(
-                {*variables.values(), *([] if returned_variable is None else [returned_variable])}
-            )
+            [
+                *(
+                    _type_variable_name(n + variable_offset) + _constraint_text(code, constraints.get(n))
+                    for n in sorted(
+                        {*variables.values(), *([] if returned_variable is None else [returned_variable])}
+                    )
+                ),
+                *([class_param_decl] if class_param_decl else []),
+            ]
         )
         + ">"
-        if isinstance(core_fun_type_def, Fun) and (variables or returned_variable is not None)
+        if isinstance(core_fun_type_def, Fun)
+        and (variables or returned_variable is not None or class_param_decl)
         else ""
     )
     access_kw = "public "
@@ -4486,6 +4675,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     catch_locals = _collect_catch_local_names(ir_func.block)
     foreach_elem_names = _collect_foreach_elem_names(ir_func.block)
     inline_declarations: Dict[IRStatement, Tuple[str, str]] = {}  # stmt → (name, type_str)
+    sunk_declarations: Dict[IRStatement, List[Tuple[str, str, Optional[str]]]] = {}
     with _memoized_local_reads():
         _plan_declarations(
             ir_func,
@@ -4495,6 +4685,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             foreach_elem_names,
             inline_declarations,
             output_lines,
+            sunk_declarations,
         )
     op_to_line: Dict[int, int] = {}
     setattr(ir_func, "_read_write_counts", None)
@@ -4508,6 +4699,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         inline_declarations=inline_declarations,
         op_to_line=op_to_line,
         base_offset=len(output_lines),
+        sunk_declarations=sunk_declarations,
         unused_static_aliases=unused_static_aliases,
     )
     # Suppress trailing bare `return;` for Void functions and constructors — it's implicit.

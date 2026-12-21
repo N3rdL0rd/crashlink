@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from typing import Dict, List, Set, Tuple
 
 from ..core import Bytecode, Function
@@ -138,54 +137,76 @@ def explain(code: Bytecode, func: Function, *, strict: bool = True, depth: int =
     namer = Namer(code, _signer(code, strict, True)._anon_digest)
     lifted = lift(func.ops, [t.value for t in func.regs], namer)
     built = build(code, func, lifted, namer, strict)
-    return f"type: {namer.type_index(func.type.value)}\n" + render(built, depth)
+    return f"type: {namer.type_index(func.type.value)} strict={strict}\n" + render(built, depth)
 
 
-def render(built: Built, limit: int = 6) -> str:
+def render(built: Built, limit: int = 0) -> str:
+    """A faithful rendering of everything `digest` hashes.
+
+    Every node reachable from the block roots is printed once, as `vN = kind(attrs)(args)`;
+    references to an already-named node print its name, so shared subgraphs, memory chains,
+    phi back-edges and closure digests all appear. Two functions render identically only when
+    their value graphs — and therefore their digests — are identical. `limit` is accepted for
+    compatibility and no longer truncates anything.
+    """
     g = built.graph
+    del limit
+    # Name every node reachable from any block's roots, in a deterministic traversal:
+    # blocks in order, the exit memory first, then the term operands, each expanded
+    # depth-first through its args in order.
+    names: Dict[int, str] = {}
+    order: List[Node] = []
+
+    def visit(node: Node) -> None:
+        node = g.find(node)
+        if node.kind == "lazy":
+            raise Unsupported("an object that was never emitted")
+        if node.id in names:
+            return
+        names[node.id] = f"v{len(order)}"
+        order.append(node)
+        for a in node.args:
+            visit(a)
+
+    for b in range(len(built.lifted.blocks)):
+        if built.exit_mem[b] is not None:
+            visit(built.exit_mem[b])
+        for n in built.term_nodes[b]:
+            visit(n)
+
+    def show(node: Node) -> str:
+        return names[g.find(node).id]
+
+    def atom(node: Node) -> str:
+        attrs = "" if not node.attrs else str(node.attrs)
+        return f"{node.kind}{attrs}"
+
     lines: List[str] = []
+    for i, node in enumerate(order):
+        name = f"v{i}"
+        if node.kind in (
+            "int",
+            "str",
+            "float",
+            "null",
+            "param",
+            "global",
+            "type",
+            "entrymem",
+            "excmem",
+            "exc",
+            "undef",
+        ):
+            lines.append(f"  {name} = {atom(node)}")
+        elif node.kind == "phi":
+            lines.append(f"  {name} = phi[b{node.block}:{node.ty}]({', '.join(show(a) for a in node.args)})")
+        else:
+            lines.append(f"  {name} = {atom(node)}({', '.join(show(a) for a in node.args)})")
     for b, block in enumerate(built.lifted.blocks):
-        names: Dict[int, str] = {}
-
-        def show(node: Node, depth: int = 0) -> str:
-            node = g.find(node)
-            if node.id in names:
-                return names[node.id]
-            if node.kind == "phi":
-                return f"phi[b{node.block}:{node.ty}]"
-            if node.kind in (
-                "int",
-                "str",
-                "float",
-                "null",
-                "param",
-                "global",
-                "type",
-                "entrymem",
-                "excmem",
-                "exc",
-                "undef",
-            ):
-                return f"{node.kind}{node.attrs}".replace("'", "")
-            if depth > limit:
-                return "..."
-            inner = ", ".join(show(a, depth + 1) for a in node.args)
-            attrs = "" if not node.attrs else str(node.attrs).replace("'", "")
-            return f"{node.kind}{attrs}({inner})"
-
-        chain: List[Node] = []
-        node = g.find(built.exit_mem[b])
-        while node.kind not in ("phi", "entrymem", "excmem"):
-            chain.append(node)
-            node = g.find(node.args[0])
-        chain.reverse()
         term = block.term
-        lines.append(f"b{b}: preds={built.lifted.preds[b]}")
-        for i, e in enumerate(chain):
-            names[e.id] = f"@{i}"
-            args = ", ".join(show(a) for a in e.args[1:])
-            attrs = "" if not e.attrs else str(e.attrs).replace("'", "")
-            lines.append(f"    @{i} = {e.kind}{attrs}({args})")
         operands = ", ".join(show(n) for n in built.term_nodes[b])
-        lines.append(f"    -> {term.kind} {term.pred} ({operands}) {term.succs}")
-    return re.sub(r"\b[0-9a-f]{32}\b", lambda m: m.group(0)[:6], "\n".join(lines))
+        mem = "-" if built.exit_mem[b] is None else show(built.exit_mem[b])
+        lines.append(
+            f"b{b}: preds={built.lifted.preds[b]} -> {term.kind} {term.pred} ({operands}) {term.succs} mem={mem}"
+        )
+    return "\n".join(lines)
