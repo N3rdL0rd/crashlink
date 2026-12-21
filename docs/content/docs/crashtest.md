@@ -25,6 +25,19 @@ python -m crashtest auto
 
 `python -m crashtest run Arithmetic --no-decompiled` runs a single case; an explicit `.hx` path with a sibling `.hl` artifact is also accepted. The CLI exits nonzero when a case fails. `just test` runs pytest; use the commands above to run the full crashtest corpus.
 
+## Idiom corpus
+
+`crashtest/idioms/` holds one small Haxe program per source idiom the decompiler has to reproduce (inline helpers, ternaries, optional arguments, increments, closures, typed arrays and structs, switches, bool chains, compound assignment, UInt channels, float comparisons, try/catch, dynamic function members, private module types, ...). Each program is compiled, decompiled, recompiled and compared function by function: exact opcode match, match under the equivalence engine, and, where a HashLink runtime is available, matching behavior.
+
+```sh
+python -m crashtest idioms --haxe /path/to/haxe-4.0.5          # table per idiom; exact% / equivalent%
+python -m crashtest idioms -k Switch --out report.json         # subset, machine-readable report with the first differing hunk
+python -m crashtest idioms --check                             # exit 1 on a regression against crashtest/idioms/baseline.json
+python -m crashtest idioms --update-baseline                   # record the current results as the baseline
+```
+
+`--haxe` accepts a binary or a toolchain directory (its `std` is picked up), so the same corpus can be scored against several compiler versions; baselines are kept per version. `tests/test_roundtrip_idioms.py` wraps `--check` for pytest.
+
 ## Reproducible quality corpus
 
 `tests/quality/` contains a small self-contained behavioral corpus and a native recovery fixture. Build them with:

@@ -32,6 +32,9 @@ For anything that doesn't need a live session, there are subcommands that run on
 | `sig` | Behavioural signature of a function: equal signatures prove equal behaviour (`--relaxed`, `--explain`; see [Behavioural Signatures](/equivalence)) |
 | `info` | Summary info: version, counts, etc. |
 | `search` | Search strings by substring |
+| `explain` | Render the canonical value-graph form a behavioural signature is hashed from, for one function of one or two images (two images print a diff of the renders) |
+| `diff` | Diff same-named functions of two images: opcode text with canonicalised registers, `--semantic` for the signature/explain forms, `--census` to bucket every non-matching function by difference shape |
+| `toylab` | Compile a toy `.hx` file and print the opcodes of its functions in seconds (`CRASHLINK_HAXE` / `CRASHLINK_HAXE_STD` select another Haxe version) |
 | `inlines` | Find function bodies the compiler inlined, with their parameter types and per-site constants (`--at File.hx:line`, `--func <findex>`) |
 | `db` | Inspect a `.cldb` debug-info database (`db info`, `db check`, `db renames`, `db comments`) |
 | `hlasm` | Write a whole bytecode image as `.hlasm` source (see [Writing HashLink Bytecode by Hand](/hlasm)) |
