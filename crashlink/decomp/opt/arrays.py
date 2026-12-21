@@ -17,6 +17,7 @@ from ...core import (
     Native,
     Obj,
     Type,
+    Virtual,
 )
 from ... import disasm
 from ..ir import (
@@ -40,6 +41,7 @@ from ..ir import (
     IRNew,
     IRNativeArrayNew,
     IRNativeMapNew,
+    IRObjectLiteral,
     IRBytesNew,
     IRCast,
     IRArrayLiteral,
@@ -2101,3 +2103,350 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
             # temp must have been removed or inlined by the time this runs.
             return None
         return None
+
+
+class IRNativeArrayLiteralOptimizer(TraversingIROptimizer):
+    """
+    Fold a `hl.NativeArray<T>` schema table into an array literal.
+
+    Generated schema code (hxbit `PropTypeDesc` tables and similar) allocates a
+    raw native array, stores one anonymous-structure literal per slot, then
+    hands it to `hl.types.ArrayObj.alloc`:
+
+        var t: hl.NativeArray<{..}> = new hl.NativeArray<{..}>(N);
+        t[0] = { .. };  t[1] = { .. };  ...
+        ... ArrayObj.alloc(t) ...
+
+    Haxe compiles the source's `[{..}, {..}]` literal to exactly this shape, so
+    folding it back both shortens the output and restores the original's
+    evaluation order (the array is built where the literal sits, not before
+    the receiver load). Runs late: the stores are ordinary array writes until
+    every other array pass has had its chance.
+    """
+
+    def visit_block(self, block: IRBlock) -> None:
+        made_change = True
+        while made_change:
+            made_change = False
+            stmts = block.statements
+            for i, stmt in enumerate(stmts):
+                match = self._try_table(stmts, i)
+                if match is not None:
+                    use_stmt, consumed, literal = match
+                    # `consumed` are the alloc and store statements; the use
+                    # statement itself is rewritten in place.
+                    drop = set(consumed)
+                    block.statements = [s for j, s in enumerate(stmts) if j not in drop]
+                    made_change = True
+                    break
+            if not made_change:
+                break
+        for stmt in block.statements:
+            for child in stmt.get_children():
+                if isinstance(child, IRBlock):
+                    self.visit_block(child)
+
+    # -- matching ---------------------------------------------------------
+
+    @staticmethod
+    def _is_native_array_new(expr: IRExpression) -> bool:
+        return isinstance(expr, IRNativeArrayNew)
+
+    @staticmethod
+    def _int_value(expr: IRExpression) -> Optional[int]:
+        if not isinstance(expr, IRConst) or expr.const_type != IRConst.ConstType.INT:
+            return None
+        return _int_const_value(expr)
+
+    def _array_access_index(self, target: IRExpression) -> Optional[int]:
+        if not (isinstance(target, IRArrayAccess) and isinstance(target.array, IRLocal)):
+            return None
+        return self._int_value(target.index)
+
+    def _stmt_touches(self, stmt: IRStatement, name: str) -> bool:
+        """True if `stmt` reads or writes the local `name` anywhere."""
+        found = False
+
+        def visit(node: IRStatement) -> None:
+            nonlocal found
+            if found:
+                return
+            if isinstance(node, IRLocal) and node.name == name:
+                found = True
+                return
+            for child in node.get_children():
+                visit(child)
+
+        visit(stmt)
+        return found
+
+    def _is_anon_arrayobj_call(self, expr: IRExpression) -> bool:
+        if not (isinstance(expr, IRCall) and len(expr.args) == 1):
+            return False
+        target = expr.target
+        if not (isinstance(target, IRConst) and isinstance(target.value, Function)):
+            return False
+        try:
+            path = target.value.resolve_file(self.func.code).replace("\\", "/")
+        except Exception:
+            return False
+        if "hl/types/Array" not in path:
+            return False
+        return self._arrayobj_anon(target.value)
+
+    def _arrayobj_anon(self, func: Function) -> bool:
+        try:
+            sig = func.resolve_fun(self.func.code)
+            ret_name = disasm.type_name(self.func.code, sig.ret.resolve(self.func.code))
+        except Exception:
+            return False
+        return "ArrayObj" in ret_name or "Array" in ret_name
+
+    def _find_use(self, stmts: List[IRStatement], arr_name: str, lo: int, hi: int):
+        """Locate `alloc(arr)` (the anonymous ArrayObj factory) inside the
+        expressions of `stmts[lo:hi]`, returning (stmt_index, call)."""
+        for j in range(lo, hi):
+            stmt = stmts[j]
+            call = self._find_anon_call_in(stmt, arr_name)
+            if call is not None:
+                return j, call
+        return None
+
+    def _find_anon_call_in(self, node: Optional[IRStatement], arr_name: str) -> Optional[IRCall]:
+        if node is None:
+            return None
+        if isinstance(node, IRCall) and self._is_anon_arrayobj_call(node):
+            arg = node.args[0]
+            while isinstance(arg, IRCast):
+                arg = arg.expr
+            if isinstance(arg, IRLocal) and arg.name == arr_name:
+                return node
+        for child in node.get_children():
+            if isinstance(child, (IRStatement, IRExpression)):
+                found = self._find_anon_call_in(child, arr_name)
+                if found is not None:
+                    return found
+        return None
+
+    def _try_table(self, stmts: List[IRStatement], start: int):
+        stmt = stmts[start]
+        if not (isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal)):
+            return None
+        if not self._is_native_array_new(stmt.expr):
+            return None
+        arr = stmt.target
+        assert isinstance(stmt.expr, IRNativeArrayNew)
+        size = self._int_value(stmt.expr.size)
+        if size is None or size <= 0 or size > 4096:
+            return None
+        elem_type = stmt.expr.elem_type
+        if not isinstance(elem_type.definition, (Virtual, Obj)):
+            # Only structure tables (schema rows) — typed scalar arrays have
+            # their own recovery paths.
+            return None
+
+        # Collect the stores and prove nothing else touches the array.
+        values: Dict[int, IRExpression] = {}
+        store_idx: List[int] = []
+        end = len(stmts)
+        for j in range(start + 1, end):
+            s = stmts[j]
+            if isinstance(s, IRAssign) and isinstance(s.target, IRArrayAccess):
+                access = s.target
+                if (
+                    isinstance(access.array, IRLocal)
+                    and access.array.name == arr.name
+                    and self._int_value(access.index) is not None
+                ):
+                    idx = cast(int, self._int_value(access.index))
+                    if idx in values:
+                        return None
+                    values[idx] = s.expr
+                    store_idx.append(j)
+                    continue
+            # The array's consumer ends the scan window; anything before it
+            # that isn't a store must not touch the array.
+            if self._stmt_touches(s, arr.name):
+                use = self._find_use(stmts, arr.name, j, j + 1)
+                if use is None:
+                    return None
+                end = j + 1
+                break
+        else:
+            return None
+        if set(values) != set(range(size)):
+            return None
+
+        # The use statement must come after the last store and reference the
+        # array only through the alloc call.
+        use_j, call = self._find_use(stmts, arr.name, store_idx[-1] + 1 if store_idx else start + 1, end)
+        if use_j is None:
+            return None
+        use_stmt = stmts[use_j]
+
+        # Every statement between alloc and use that is not a store must not
+        # touch the array (checked above) — and the stored values must be safe
+        # to move to the literal's position: no observable effects and no
+        # local they read is rewritten in between.
+        literal_values = [values[i] for i in range(size)]
+        for j, val in zip(store_idx, literal_values):
+            if self._has_side_effects(val):
+                return None
+            deps: Set[IRLocal] = set()
+            self._collect(val, deps)
+            for k in range(j + 1, use_j):
+                if k in store_idx:
+                    continue
+                if self._invalidates(stmts[k], deps):
+                    return None
+        # Nothing may write the array local itself after the alloc.
+        for j in range(start + 1, use_j):
+            s = stmts[j]
+            if (
+                isinstance(s, IRAssign)
+                and isinstance(s.target, IRLocal)
+                and s.target.name == arr.name
+            ):
+                return None
+
+        # Build the literal. Its container type is the alloc call's return so
+        # downstream casts (`cast hl.types.ArrayObj.alloc(..)`) keep working.
+        fun = call.target.value if isinstance(call.target, IRConst) else None
+        assert isinstance(fun, Function)
+        sig = fun.resolve_fun(self.func.code)
+        container = sig.ret.resolve(self.func.code)
+        literal = IRArrayLiteral(self.func.code, literal_values, container)
+        literal.recovered_elem_type = elem_type
+        # Replace the alloc call inside the use statement's expression tree.
+        if not self._replace_call(use_stmt, call, literal):
+            return None
+        consumed = [start, *store_idx]
+        return use_stmt, consumed, literal
+
+    # -- helpers ----------------------------------------------------------
+
+    @staticmethod
+    def _has_side_effects(expr: IRExpression) -> bool:
+        """True if evaluating `expr` could have an observable effect.
+
+        Schema-table rows are anonymous structure literals built purely from
+        constants; anything richer (calls, casts that can fail, allocations of
+        named types) keeps the imperative form.
+        """
+        if isinstance(expr, IRObjectLiteral):
+            return any(IRNativeArrayLiteralOptimizer._has_side_effects(v) for _, v in expr.fields)
+        if isinstance(expr, IREnumConstruct):
+            # Enum construction only allocates; it cannot throw and its args are
+            # evaluated in order, so hoisting it into the literal is safe.
+            return any(IRNativeArrayLiteralOptimizer._has_side_effects(a) for a in expr.args)
+        if isinstance(expr, IRCast):
+            # Upcasts/unchecked casts and ToXxx coercions are free; a checked
+            # SafeCast can throw.
+            if expr.unsafe or expr.coercion:
+                return False
+            return expr.expr.get_type().kind.value != expr.get_type().kind.value
+        if isinstance(expr, (IRLocal, IRConst)):
+            return False
+        return True
+
+    def _collect(self, expr: IRExpression, out: Set[IRLocal]) -> None:
+        if isinstance(expr, IRLocal):
+            out.add(expr)
+            return
+        for child in expr.get_children():
+            if isinstance(child, IRExpression):
+                self._collect(child, out)
+
+    def _invalidates(self, stmt: IRStatement, locals_: Set[IRLocal]) -> bool:
+        if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal) and stmt.target in locals_:
+            return True
+        if isinstance(stmt, (IRRef, IRRefNew)) and self._expr_reads(stmt.target, locals_):
+            return True
+        return any(self._invalidates(child, locals_) for child in stmt.get_children())
+
+    def _expr_reads(self, expr: Optional[IRExpression], locals_: Set[IRLocal]) -> bool:
+        if expr is None:
+            return False
+        if isinstance(expr, IRLocal):
+            return expr in locals_
+        return any(self._expr_reads(c, locals_) for c in expr.get_children() if isinstance(c, IRExpression))
+
+    def _replace_call(self, stmt: IRStatement, call: IRCall, literal: IRArrayLiteral) -> bool:
+        """Swap `call` for `literal` inside `stmt`'s expression tree, in place."""
+        if isinstance(stmt, IRAssign):
+            if stmt.expr is call:
+                stmt.expr = literal
+                return True
+            return self._replace_in(stmt.expr, call, literal)
+        if isinstance(stmt, IRReturn):
+            if stmt.value is call:
+                stmt.value = literal
+                return True
+            return stmt.value is not None and self._replace_in(stmt.value, call, literal)
+        if isinstance(stmt, IRCall):
+            # The alloc call can sit as an argument to another call statement
+            # (e.g. `push(PObj(alloc(t)))`), not only in assign/return.
+            for i, arg in enumerate(stmt.args):
+                if arg is call:
+                    stmt.args[i] = literal
+                    return True
+                if self._replace_in(arg, call, literal):
+                    return True
+            if stmt.target is not None and self._replace_in(stmt.target, call, literal):
+                return True
+            return False
+        return False
+
+    def _replace_in(self, node: IRExpression, call: IRCall, literal: IRArrayLiteral) -> bool:
+        if node is call:
+            return False  # caller handles the root swap
+        if isinstance(node, IRCast):
+            if node.expr is call:
+                node.expr = literal
+                return True
+            return self._replace_in(node.expr, call, literal)
+        if isinstance(node, IRCall):
+            for i, arg in enumerate(node.args):
+                if arg is call:
+                    node.args[i] = literal
+                    return True
+                if self._replace_in(arg, call, literal):
+                    return True
+            if node.target is not None and self._replace_in(node.target, call, literal):
+                return True
+            return False
+        if isinstance(node, IRField):
+            return self._replace_in(node.target, call, literal)
+        if isinstance(node, IRArrayAccess):
+            return self._replace_in(node.array, call, literal) or self._replace_in(node.index, call, literal)
+        if isinstance(node, IRArithmetic):
+            return self._replace_in(node.left, call, literal) or self._replace_in(node.right, call, literal)
+        if isinstance(node, IRBoolExpr):
+            left = node.left is not None and self._replace_in(node.left, call, literal)
+            right = node.right is not None and self._replace_in(node.right, call, literal)
+            return left or right
+        if isinstance(node, IREnumConstruct):
+            for i, arg in enumerate(node.args):
+                if arg is call:
+                    node.args[i] = literal
+                    return True
+                if self._replace_in(arg, call, literal):
+                    return True
+            return False
+        if isinstance(node, IRArrayLiteral):
+            for i, e in enumerate(node.elements):
+                if e is call:
+                    node.elements[i] = literal
+                    return True
+                if self._replace_in(e, call, literal):
+                    return True
+            return False
+        if isinstance(node, IRNew):
+            for i, arg in enumerate(node.constructor_args):
+                if arg is call:
+                    node.constructor_args[i] = literal
+                    return True
+                if self._replace_in(arg, call, literal):
+                    return True
+            return False
+        return False

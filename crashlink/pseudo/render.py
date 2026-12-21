@@ -1991,6 +1991,15 @@ def _render_expression(
                 )
                 return f"(cast {receiver} : {blit_class}).blit({', '.join(blit_args)})"
 
+            # A CallMethod whose receiver local is typed as a subclass that does
+            # not override the method would recompile to a direct Call
+            # (devirtualised). Name the declaring class on the receiver instead:
+            # `(recv : Declaring).method(...)` keeps the CallMethod.
+            widened_method = _widen_virtual_method_receiver(expr, code, ir_function)
+            if widened_method is not None:
+                args_str = ", ".join(_call_args(expr, code, ir_function))
+                return f"{widened_method}({args_str})"
+
             callee_str = _expression_to_haxe(expr.target, code, ir_function)
             if strip(callee_str) == "null":
                 # A constant-propagated optional callback (an inlined `?onDone`): Haxe
@@ -4842,6 +4851,54 @@ def _rewrite_constructor_call(
         return ""
 
     return None
+
+
+def _widen_virtual_method_receiver(
+    expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction]
+) -> Optional[str]:
+    """`(recv : Declaring).method` when a CallMethod's receiver local is typed as a
+    proper subclass of the class whose method-table slot was called.
+
+    Haxe devirtualises `sub.method()` into a direct `Call` when `sub`'s static
+    type does not override `method`; the original bytecode's `CallMethod`
+    dispatched through the declaring class. Returns the callee text
+    (`(recv : Declaring).method`), or None when no widening is needed or the
+    shape is unrecognized.
+    """
+    if expr.call_type != IRCall.CallType.METHOD:
+        return None
+    target = expr.target
+    if not (isinstance(target, IRField) and target.call_method_fun is not None):
+        return None
+    receiver = target.target
+    if not (isinstance(receiver, IRLocal) and receiver.name != "this"):
+        return None
+    recv_def = receiver.get_type().definition
+    if not isinstance(recv_def, Obj):
+        return None
+    fun = target.call_method_fun
+    full = code.full_func_name(fun)
+    if not full or "." not in full:
+        return None
+    decl_name, _method = full.rsplit(".", 1)
+    decl_name = destaticify(decl_name)
+    # The declaring Obj: the class half of the qualified name, resolved back to
+    # a type so the ancestry check compares objects, not strings.
+    owner = code.get_proto_owner(fun.findex.value)
+    if owner is None:
+        return None
+    recv_obj = recv_def.dynamic if recv_def.is_static else recv_def
+    decl_obj = owner.dynamic if owner.is_static else owner
+    if recv_obj is None or decl_obj is None or recv_obj is decl_obj:
+        return None
+    if not _is_ancestor(code, decl_obj, recv_obj):
+        return None
+    recv_text = _expression_to_haxe(receiver, code, ir_function)
+    if _needs_receiver_parens(recv_text):
+        recv_text = f"({recv_text})"
+    # A private std member keeps its `@:privateAccess` wrapper.
+    access = f"({recv_text} : {decl_name}).{target.field_name}"
+    return _std_private_access(access, decl_obj, target.field_name, code, ir_function)
 
 
 def _try_instance_method_call(

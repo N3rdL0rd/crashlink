@@ -132,6 +132,7 @@ from .opt.pos import IRPosInfosFolder
 from .opt.arrays import (
     IRNativeArrayAllocOptimizer,
     IRArrayObjWrapperOptimizer,
+    IRNativeArrayLiteralOptimizer,
     IRNativeMapAllocOptimizer,
     IRBytesAllocOptimizer,
     IRArrayPatternOptimizer,
@@ -472,6 +473,7 @@ class IRFunction:
                 IRPosInfosFolder(self),
                 IRPostIncrementRecovery(self),
                 IRCastCheckRecovery(self),
+                IRNativeArrayLiteralOptimizer(self),
                 IRTempAssignmentInliner(self, aggressive=False, move_into_reads=True, final=True),
             ]
             # Splice in plugin optimizers gated to this bytecode (see
@@ -1963,6 +1965,16 @@ class IRFunction:
                     continue
                 field_expr = self._resolve_method_field(obj_local, obj_type, op.df["field"].value)
                 if field_expr is not None:
+                    # Keep the resolved method so rendering can widen a
+                    # subclass-typed receiver back to the class whose method
+                    # table slot was called (see pseudo.render).
+                    defn = obj_type.definition
+                    if isinstance(defn, Obj):
+                        proto = self.code.proto_by_pindex(defn, op.df["field"].value)
+                        if proto is not None:
+                            resolved = proto.findex.resolve(self.code)
+                            if isinstance(resolved, Function):
+                                field_expr.call_method_fun = resolved
                     call_expr = IRCall(self.code, IRCall.CallType.METHOD, field_expr, method_args)
                     call_expr.receiver_checked = receiver_check
                     if dst.get_type().kind.value == Type.Kind.VOID.value:
@@ -2081,11 +2093,13 @@ class IRFunction:
                     float_idx = self.code.find_prim_type(Type.Kind.F64)
 
                 cast_expr = IRCast(self.code, float_idx, src_local)
+                cast_expr.coercion = True
                 block.statements.append(IRAssign(self.code, dst_local, cast_expr))
             elif op.op == "ToDyn" or op.op == "ToVirtual":
                 dst_local = self.locals[op.df["dst"].value]
                 src_local = source_locals[op.df["src"].value]
                 cast_expr = IRCast(self.code, self.func.regs[op.df["dst"].value], src_local)
+                cast_expr.coercion = True
                 if op.op == "ToVirtual":
                     cast_expr.map_value = typeargs.value_type(
                         self.code, ("r", self.func.findex.value, op.df["dst"].value)
@@ -2095,6 +2109,7 @@ class IRFunction:
                 dst_local = self.locals[op.df["dst"].value]
                 src_local = source_locals[op.df["src"].value]
                 cast_expr = IRCast(self.code, self.func.regs[op.df["dst"].value], src_local)
+                cast_expr.coercion = True
                 block.statements.append(IRAssign(self.code, dst_local, cast_expr))
             elif op.op in ("SafeCast", "UnsafeCast"):
                 dst_local = self.locals[op.df["dst"].value]
