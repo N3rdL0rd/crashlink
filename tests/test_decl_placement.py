@@ -81,3 +81,32 @@ def test_branch_local_declared_inside_if_body(program: Bytecode) -> None:
     # `inner` is only read inside the true branch: its declaration must be
     # inside that block, not hoisted above the `if`.
     assert if_pos < inner_decl < else_pos
+
+
+def test_sunk_decl_with_initialiser_in_try_has_single_equals(tmp_path_factory) -> None:
+    """A local whose declaration carries an initialiser and sinks into a scope
+    must render `var x: T = init;` — never `= = init`."""
+    if not shutil.which("haxe"):
+        pytest.skip("requires Haxe")
+    src = """
+class TryInit {
+    static function fail(x:Dynamic):Void throw x;
+    static function main() {
+        try {
+            TryInit.fail(1);
+        } catch (e:Dynamic) {
+            Sys.println("caught");
+        }
+    }
+}
+"""
+    path, error = compile_haxe(src, "TryInit", tmp_path_factory.mktemp("tryinit") / "build")
+    assert error is None, error
+    code = Bytecode.from_path(str(path))
+    (func,) = [f for f in code.functions if code.full_func_name(f).lstrip("$") == "TryInit.main"]
+    text = pseudo(IRFunction(code, func))
+    assert "=  =" not in text
+    import re
+
+    for m in re.finditer(r"var (\w+): [^;=]+ = [^;]+;", text):
+        assert " =  =" not in m.group(0)
