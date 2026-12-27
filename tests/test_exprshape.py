@@ -9,16 +9,11 @@ import pytest
 
 from crashlink import Bytecode, project
 from crashlink.equivalence import signature
-from crashtest.behavior import resolve_hl_runtime
-
-
-@pytest.fixture(autouse=True)
-def _tools() -> None:
-    if not shutil.which("haxe") or resolve_hl_runtime() is None:
-        pytest.skip("project round trips require Haxe and HashLink")
 
 
 def _roundtrip(tmp_path: Path, source: str) -> Tuple[str, Bytecode, Bytecode]:
+    if not shutil.which("haxe"):
+        pytest.skip("project round trips require Haxe")
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "Main.hx").write_text(source)
     target = tmp_path / "original.hl"

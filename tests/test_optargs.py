@@ -1,6 +1,7 @@
 """Optional-argument call spelling: omitted defaults, explicit literals and
 `(null : Null<T>)` typed nulls must each recompile to the ops they came from."""
 
+import os
 import subprocess
 from pathlib import Path
 from typing import List, Optional
@@ -8,31 +9,19 @@ from typing import List, Optional
 import pytest
 
 from crashlink import Bytecode
-
-HAXE_405 = Path("/home/nerd/code/dcDecomp/toolchain/haxe-4.0.5")
-
-
-def _haxe() -> Optional[List[str]]:
-    """The opcode-faithful Haxe 4.0.5 toolchain when present."""
-    haxe = HAXE_405 / "haxe"
-    if not haxe.exists():
-        return None
-    env = {
-        "HAXE_STD_PATH": str(HAXE_405 / "std"),
-        "PATH": f"{HAXE_405}:{__import__('os').environ.get('PATH', '')}",
-    }
-    return ["env"] + [f"{k}={v}" for k, v in env.items()] + [str(haxe)]
+from crashtest.idioms import _haxe_env, resolve_haxe
 
 
 def _compile(tmp_path: Path, name: str, source: str) -> Path:
-    """Compile `name.hx` to `name.hl` with Haxe 4.0.5."""
-    prefix = _haxe()
-    if prefix is None:
-        pytest.skip("Haxe 4.0.5 toolchain not available")
+    """Compile the original and decompiled source with the same toolchain."""
+    tool = resolve_haxe(os.environ.get("CRASHTEST_HAXE"))
+    if tool is None:
+        pytest.skip("no haxe compiler found (set CRASHTEST_HAXE or install haxe)")
     (tmp_path / f"{name}.hx").write_text(source)
     out_hl = tmp_path / f"{name}.hl"
     result = subprocess.run(
-        [*prefix, "-hl", str(out_hl), "-main", name, "-cp", str(tmp_path), "-dce", "no"],
+        tool.command("-hl", str(out_hl), "-main", name, "-cp", str(tmp_path), "-dce", "no"),
+        env=_haxe_env(tool),
         capture_output=True,
         text=True,
         timeout=60,
@@ -57,19 +46,9 @@ def _decompile_main(path: Path, cls: str) -> str:
 
 def _recompile(tmp_path: Path, cls: str, source: str) -> Bytecode:
     """Recompile decompiled pseudo-Haxe and return its bytecode."""
-    prefix = _haxe()
-    assert prefix is not None
     src = tmp_path / "out"
     src.mkdir(exist_ok=True)
-    (src / f"{cls}.hx").write_text(source)
-    result = subprocess.run(
-        [*prefix, "-hl", str(src / "out.hl"), "-main", cls, "-cp", str(src), "-dce", "no"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
-    return Bytecode.from_path(str(src / "out.hl"))
+    return Bytecode.from_path(str(_compile(src, cls, source)))
 
 
 _MAIN = """
@@ -133,6 +112,29 @@ def test_typed_null_middle_among_trailing_omissions(tmp_path):
     assert "OptMix.play(null, null, (null : Null<Bool>))" in out
 
 
+def test_nullable_argument_with_non_null_path_is_not_a_typed_null(tmp_path):
+    src = """
+class OptForward {
+    static function pick(n:Int = 5):Int { return n; }
+    static function choose(flag:Bool, n:Int):Int {
+        var v:Null<Int> = flag ? null : n;
+        return pick(v);
+    }
+    static function main() {
+        Sys.println(choose(false, 9));
+        Sys.println(choose(true, 9));
+    }
+}
+"""
+    hl = _compile(tmp_path, "OptForward", src)
+    out = _decompile_main(hl, "OptForward")
+    assert "OptForward.pick((null : Null<Int>))" not in out
+    assert "OptForward.pick()" not in out
+    before = _func_ops(Bytecode.from_path(str(hl)), "OptForward.choose")
+    assert before is not None
+    assert _func_ops(_recompile(tmp_path, "OptForward", out), "OptForward.choose") == before
+
+
 def test_constructor_typed_null(tmp_path):
     # `(null : Null<Bool>)` binds the basic `lighted` parameter, skipping its
     # `false` default; a `Null<String>` parameter would erase to the same bare
@@ -183,22 +185,12 @@ class GMain {
     out_loader = _decompile_main(hl, "GLoader")
     assert "load<T:GBase>(path: String, c: Class<T>): T" in out_loader
     # The caller's decompiled call recompiles to the same UnsafeCast.
-    prefix = _haxe()
-    assert prefix is not None
     src = tmp_path / "gout"
     src.mkdir(exist_ok=True)
-    (src / "GMain.hx").write_text(_decompile_main(hl, "GMain"))
     (src / "GLoader.hx").write_text(out_loader)
     for extra in ("GBase", "GSub"):
         (src / f"{extra}.hx").write_text(_decompile_main(hl, extra))
-    result = subprocess.run(
-        [*prefix, "-hl", str(src / "out.hl"), "-main", "GMain", "-cp", str(src), "-dce", "no"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
-    recompiled = Bytecode.from_path(str(src / "out.hl"))
+    recompiled = Bytecode.from_path(str(_compile(src, "GMain", _decompile_main(hl, "GMain"))))
     before = _func_ops(code, "GMain.main")
     after = _func_ops(recompiled, "GMain.main")
     assert before == after

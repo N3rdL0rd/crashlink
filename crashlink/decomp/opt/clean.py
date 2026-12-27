@@ -75,8 +75,6 @@ from ..ir import (
     IREnumField,
     IRTernary,
     IRNullCoalesce,
-    IRPostIncrement,
-    IRPreIncrement,
 )
 
 from . import (
@@ -795,108 +793,39 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
     def _subst_local(
         cls, expr: IRExpression, local: IRLocal, replacement: IRExpression
     ) -> Optional[IRExpression]:
-        """`expr` with the reads of `local` replaced by `replacement`.
+        """Substitute only at the first, unconditional evaluation in the return.
 
-        Returns the same object when `local` does not occur, a shallow-copied
-        node along the changed spine otherwise, and None when `local` sits in a
-        node kind this folder does not model — the caller then keeps the
-        statement form rather than risk a wrong substitution.
+        The definition ran before the entire return expression. Even a single
+        use on the right of `&&` or after another call could skip or reorder it.
+        Copy only the path to the read; other expressions can be shared.
         """
         if expr == local:
             return replacement
-        if not cls._has_local(expr, local):
-            return expr
-        if isinstance(expr, IRBoolExpr):
-            node = copy.copy(expr)
-            if expr.left is not None and cls._has_local(expr.left, local):
-                node.left = cls._subst_local(expr.left, local, replacement)
-                if node.left is None:
-                    return None
-            if expr.right is not None and cls._has_local(expr.right, local):
-                node.right = cls._subst_local(expr.right, local, replacement)
-                if node.right is None:
-                    return None
-            return node
-        if isinstance(expr, IRArithmetic):
-            node = copy.copy(expr)
-            if cls._has_local(expr.left, local):
-                new_left = cls._subst_local(expr.left, local, replacement)
-                if new_left is None:
-                    return None
-                node.left = new_left
-            if cls._has_local(expr.right, local):
-                new_right = cls._subst_local(expr.right, local, replacement)
-                if new_right is None:
-                    return None
-                node.right = new_right
+        if isinstance(expr, (IRBoolExpr, IRArithmetic)):
+            attr = "left"
+        elif isinstance(expr, (IRCast, IRNeg, IRNot, IRTypeOf, IRTypeKind)):
+            attr = "expr"
+        elif isinstance(expr, IRField):
+            attr = "target"
+        elif isinstance(expr, IRArrayAccess):
+            attr = "array"
+        elif isinstance(expr, IRTernary):
+            attr = "condition"
+        elif isinstance(expr, IRNullCoalesce):
+            attr = "value"
+        else:
+            return None
+        first = getattr(expr, attr)
+        if first is None:
+            return None
+        substituted = cls._subst_local(first, local, replacement)
+        if substituted is None:
+            return None
+        node = copy.copy(expr)
+        setattr(node, attr, substituted)
+        if isinstance(node, IRArithmetic):
             node._cached_type = None
-            return node
-        if isinstance(expr, IRCall):
-            node = copy.copy(expr)
-            node.args = list(expr.args)
-            for pos, arg in enumerate(expr.args):
-                if cls._has_local(arg, local):
-                    new_arg = cls._subst_local(arg, local, replacement)
-                    if new_arg is None:
-                        return None
-                    node.args[pos] = new_arg
-            if expr.target is not None and cls._has_local(expr.target, local):
-                new_target = cls._subst_local(expr.target, local, replacement)
-                if new_target is None or not isinstance(new_target, (IRConst, IRLocal, IRField)):
-                    return None
-                node.target = new_target
-            return node
-        if isinstance(expr, (IRCast, IRNeg, IRNot, IRTypeOf, IRTypeKind)):
-            node = copy.copy(expr)
-            new_inner = cls._subst_local(expr.expr, local, replacement)
-            if new_inner is None:
-                return None
-            node.expr = new_inner
-            return node
-        if isinstance(expr, IRField):
-            node = copy.copy(expr)
-            if cls._has_local(expr.target, local):
-                new_target = cls._subst_local(expr.target, local, replacement)
-                if new_target is None:
-                    return None
-                node.target = new_target
-            return node
-        if isinstance(expr, IRArrayAccess):
-            node = copy.copy(expr)
-            if cls._has_local(expr.array, local):
-                new_array = cls._subst_local(expr.array, local, replacement)
-                if new_array is None:
-                    return None
-                node.array = new_array
-            if cls._has_local(expr.index, local):
-                new_index = cls._subst_local(expr.index, local, replacement)
-                if new_index is None:
-                    return None
-                node.index = new_index
-            return node
-        if isinstance(expr, IRTernary):
-            node = copy.copy(expr)
-            for attr in ("condition", "then_expr", "else_expr"):
-                child = getattr(expr, attr)
-                if cls._has_local(child, local):
-                    new_child = cls._subst_local(child, local, replacement)
-                    if new_child is None:
-                        return None
-                    setattr(node, attr, new_child)
-            return node
-        if isinstance(expr, IRNullCoalesce):
-            node = copy.copy(expr)
-            for attr in ("value", "default"):
-                child = getattr(expr, attr)
-                if cls._has_local(child, local):
-                    new_child = cls._subst_local(child, local, replacement)
-                    if new_child is None:
-                        return None
-                    setattr(node, attr, new_child)
-            return node
-        if isinstance(expr, (IRPostIncrement, IRPreIncrement)):
-            return None  # the place is not a value read this folder rewrites
-        return None
+        return node
 
     @classmethod
     def _demorgan_or(cls, expr: IRExpression) -> List[IRExpression]:
@@ -906,7 +835,8 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
             left = cls._demorgan_or(expr.left) if expr.left is not None else []
             right = cls._demorgan_or(expr.right) if expr.right is not None else []
             return left + right
-        if isinstance(expr, IRBoolExpr):
+        # Inverting an OR in place would also mutate its shared operands.
+        if isinstance(expr, IRBoolExpr) and expr.op != IRBoolExpr.CompareType.OR:
             inverted = copy.copy(expr)
             try:
                 inverted.invert()
@@ -933,6 +863,8 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
                     count += 1
                 continue
             if id(node) in seen:
+                if self._has_local(node, temp):
+                    return -1  # a shared subtree can evaluate the same read twice
                 continue
             seen.add(id(node))
             stack.extend(node.get_children())
@@ -1990,7 +1922,7 @@ def default_arg_regs(code: Bytecode, func: Function) -> Dict[int, Opcode]:
     ops = func.ops
     found: Dict[int, Opcode] = {}
     i = 0
-    while i + 3 < len(ops):
+    while i + 2 < len(ops):
         test, load, skip = ops[i : i + 3]
         loaded = load.df.get("dst")
         if (
@@ -1998,6 +1930,7 @@ def default_arg_regs(code: Bytecode, func: Function) -> Dict[int, Opcode]:
             and test.df["offset"].value == 2
             and test.df["reg"].value < arity
             and loaded is not None
+            and loaded.value != test.df["reg"].value
             and skip.op in ("Mov", "ToDyn")
             and skip.df["dst"].value == test.df["reg"].value
             and skip.df["src"].value == loaded.value
@@ -2027,10 +1960,11 @@ def default_arg_regs(code: Bytecode, func: Function) -> Dict[int, Opcode]:
             break
         found[test.df["reg"].value] = load
         i += 4
-    pending = set(found)
-    for op in ops[i:]:
-        if not pending:
-            break
+    # Only a dereferenced parameter must be dead. An enum is read in place.
+    pending = {reg for reg, load in found.items() if load.op != "GetGlobal"}
+    while pending and i < len(ops):
+        op = ops[i]
+        i += 1
         read = pending.intersection(_op_reads(op))
         if read:
             for reg in read:
@@ -2056,9 +1990,13 @@ def overriding_default_arg_regs(code: Bytecode, func: Function) -> Dict[int, Tup
     return _overriding_defaults(code, func)
 
 
-def _overriding_defaults(code: Bytecode, func: Function) -> Dict[int, Tuple[Function, Opcode]]:
+def _abstract_stub(func: Function) -> bool:
     # An abstract method's body is `throw null`.
-    if [op.op for op in func.ops] != ["Null", "Throw"]:
+    return len(func.ops) == 2 and func.ops[0].op == "Null" and func.ops[1].op == "Throw"
+
+
+def _overriding_defaults(code: Bytecode, func: Function) -> Dict[int, Tuple[Function, Opcode]]:
+    if not _abstract_stub(func):
         return {}
     wanted = set(range(1, 16))
     owner = next(
@@ -2175,9 +2113,9 @@ class IRNullableDefaultRecovery(IROptimizer):
         if not (isinstance(given, IRAssign) and given.target == cond.left):
             return None
         value = given.expr
-        while isinstance(value, IRCast):  # boxing the default into `Null<T>`
+        while isinstance(value, IRCast) and value.coercion:  # boxing into `Null<T>`
             value = value.expr
-        if isinstance(value, IREnumConstruct):
+        if isinstance(value, IREnumConstruct) and not value.args:
             # `p: SomeEnum = SomeEnum.Constructor` — a constant the signature spells.
             return cond.left, value
         if not (
@@ -2214,7 +2152,10 @@ class IRDefaultArgumentRecovery(IROptimizer):
     def _drop_reference_copies(self) -> None:
         """A parameter register reused to pass the value on by reference leaves `param = ref` copies
         where flows join; the parameter is a plain value now, and the reference is dead."""
-        regs = set(default_arg_regs(self.func.code, self.func.func))
+        regs = {
+            reg for reg, load in default_arg_regs(self.func.code, self.func.func).items()
+            if load.op != "GetGlobal"
+        }
         if not regs:
             return
         pending: List[IRBlock] = [self.func.block]
@@ -2239,19 +2180,29 @@ class IRDefaultArgumentRecovery(IROptimizer):
             for stmt in block.statements:
                 pending.extend(child for child in stmt.get_children() if isinstance(child, IRBlock))
 
-    def _strip_prologue(self) -> None:
-        regs = set(default_arg_regs(self.func.code, self.func.func))
-        # Parameters `optional_parameters` proves optional on the leading
-        # null-test prologue (an enum-typed default like `pos = Direction.Down`
-        # arrives as `GetGlobal`+`Mov`, which `default_arg_regs` does not claim
-        # since the parameter register stays live in the body) may also open
-        # with an in-place `if (p == null) p = K`; the signature and the
-        # call-site drop must agree on the same predicate.
+    @staticmethod
+    def _in_place_defaults(code: Bytecode, func: Function) -> Set[int]:
+        """Only omit arguments whose constants the signature can actually spell."""
+        if not func.ops or func.ops[0].op != "JNotNull":
+            return set()
         from ...recovery.typeargs import optional_parameters
 
-        for index, param in optional_parameters(self.func.code, self.func.func).items():
-            if param.has_default:
-                regs.add(index)
+        regs: Set[int] = set()
+        for index, param in optional_parameters(code, func).items():
+            if param.shape == "ref" or param.default_op_index is None:
+                continue
+            load = func.ops[param.default_op_index]
+            if load.op == "GetGlobal" and not _enum_global_default(code, load):
+                try:
+                    code.const_str(load.df["global"].value)
+                except (ValueError, TypeError):
+                    continue
+            regs.add(index)
+        return regs
+
+    def _strip_prologue(self) -> None:
+        regs = set(default_arg_regs(self.func.code, self.func.func))
+        regs.update(self._in_place_defaults(self.func.code, self.func.func))
         stmts = self.func.block.statements
         # The defaults of reference types (`s = ""`) are set in place ahead of or between these.
         skipped = 0
@@ -2267,6 +2218,7 @@ class IRDefaultArgumentRecovery(IROptimizer):
                     param, const = in_place
                     assert param.reg_idx is not None
                     self.func.default_args[param.reg_idx] = (param, const)
+                    regs.remove(param.reg_idx)
                     stmts.pop(skipped)
                     continue
                 if self._is_in_place_default(stmts[skipped]):
@@ -2283,6 +2235,7 @@ class IRDefaultArgumentRecovery(IROptimizer):
             for value in values:
                 value.name = param.name
             self.func.default_args[param.reg_idx] = (values[0], const)
+            regs.remove(param.reg_idx)
             stmts.pop(skipped)
             stmts[skipped:skipped] = copies
 
@@ -2301,46 +2254,26 @@ class IRDefaultArgumentRecovery(IROptimizer):
             return None
         if not isinstance(cond.left, IRLocal) or cond.left.reg_idx not in regs:
             return None
-        arms = [arm for arm in (stmt.true_block, stmt.false_block) if arm is not None and arm.statements]
-        if len(arms) != 1:
+        arm, other = stmt.true_block, stmt.false_block
+        if cond.op == IRBoolExpr.CompareType.NOT_NULL:
+            arm, other = other, arm
+        if not arm or not arm.statements or (other and other.statements):
             return None
-        stmts = arms[0].statements
-        if not stmts or not all(isinstance(s, IRAssign) for s in stmts):
-            return None
-        # The arm is a copy chain the compiler emits for the in-place default:
-        # `v = K; ...; p = v`. The value written into the parameter must trace
-        # back through local copies to one constant.
-        last = cast(IRAssign, stmts[-1])
-        if not (
-            isinstance(last.target, IRLocal) and last.target.reg_idx == cond.left.reg_idx
-        ):
-            return None
-        defs = {
-            s.target: s.expr
-            for s in stmts
-            if isinstance(s.target, IRLocal)
-        }
-        value: IRExpression = last.expr
-        visited: Set[int] = set()
-        consumed: Set[int] = set()
-        while True:
-            while isinstance(value, IRCast):
+        # Match the whole copy chain backwards in execution order. A map of
+        # last definitions would hide overwritten writes and non-local stores.
+        value: IRExpression = cond.left
+        for assign in reversed(arm.statements):
+            if not isinstance(assign, IRAssign) or not isinstance(assign.target, IRLocal):
+                return None
+            if value is cond.left:
+                if assign.target.reg_idx != cond.left.reg_idx:
+                    return None
+            elif assign.target is not value:
+                return None
+            value = assign.expr
+            while isinstance(value, IRCast) and value.coercion:
                 value = value.expr
-            if not isinstance(value, IRLocal):
-                break
-            if id(value) in visited:
-                return None
-            visited.add(id(value))
-            key = next((t for t in defs if t == value), None)
-            if key is None:
-                return None
-            consumed.add(id(key))
-            value = defs[key]
-        # Every statement in the arm must feed the parameter's copy chain:
-        # nothing else may be assigned (its value would be lost with the guard).
-        if any(id(t) not in consumed and t is not last.target for t in defs):
-            return None
-        if isinstance(value, IREnumConstruct) or (
+        if (isinstance(value, IREnumConstruct) and not value.args) or (
             isinstance(value, IRConst)
             and value.const_type
             in (
@@ -2574,29 +2507,22 @@ class IRDefaultArgumentRecovery(IROptimizer):
                 defaults.setdefault(reg, load)
         omitted: List[int] = []
         nulls: Dict[int, IRConst] = {}
-        abstract = callee is not None and [op.op for op in callee.ops] == ["Null", "Throw"]
-        # `(null : Null<T>)` arguments keep their spelling: the bytecode shows
-        # the null-check-and-ref they lower to, not the bare `Null` op an omitted
-        # default passes. Marked before the value is resolved, which folds them
-        # to the same `null` an omission does.
-        typed_nulls = {
-            i for i in range(len(call.args)) if self._explicit_typed_null(call, i, first)
-        }
-        if typed_nulls:
-            call.typed_null_args = getattr(call, "typed_null_args", set()) | typed_nulls
-        resolved: Set[int] = set()
+        abstract = callee is not None and _abstract_stub(callee)
+        in_place = self._in_place_defaults(self.func.code, callee) if callee is not None else set()
         for i, arg in enumerate(call.args):
             load = defaults.get(i + first)
+            if i + first in in_place:
+                # Unlike a basic default a reference accepts a bare null in the middle.
+                if self._bare_null(arg, stmts, j, writes):
+                    omitted.append(i)
+                continue
             if load is None and not abstract:
                 continue
-            resolved.add(i)
-            value = self._passed_value(arg, stmts, j, writes) if isinstance(arg, IRLocal) else arg
-            if i in typed_nulls:
-                # Passed as the null it holds; rendering spells it `(null : Null<T>)`.
-                call.args[i] = value
-                if isinstance(arg, IRLocal):
-                    rewritten[id(arg)] = rewritten.get(id(arg), 0) + 1
-                continue
+            value: Optional[IRExpression] = arg
+            if isinstance(arg, IRLocal):
+                value, typed_null = self._passed_value(arg, stmts, j, writes)
+                if typed_null:
+                    call.typed_null_args = getattr(call, "typed_null_args", set()) | {i}
             if load is None:
                 # An abstract method nothing overrides has no default to name: a
                 # reference is still how the optional argument was passed.
@@ -2642,7 +2568,6 @@ class IRDefaultArgumentRecovery(IROptimizer):
             omitted.pop()
             # The parameters line up with the arguments from the front once some were left out.
             setattr(call, "omitted_trailing", getattr(call, "omitted_trailing", 0) + 1)
-        self._drop_trailing_nulls(call, callee, first, defaults, nulls, typed_nulls, stmts, j, writes, resolved)
         # A skipped optional argument that is not trailing stays the null it was passed as when no later
         # argument could be taken for it (the call is written without it); else its default is spelled out.
         if nulls and callee is not None:
@@ -2650,76 +2575,9 @@ class IRDefaultArgumentRecovery(IROptimizer):
             if isinstance(fun_type, Fun):
 
                 def is_null(arg: IRExpression) -> bool:
-                    value = self._passed_value(arg, stmts, j, writes) if isinstance(arg, IRLocal) else arg
-                    return isinstance(value, IRConst) and value.const_type == IRConst.ConstType.NULL
+                    return self._bare_null(arg, stmts, j, writes)
 
                 self._restore_skipped_nulls(call, nulls, fun_type, first, is_null)
-
-    def _drop_trailing_nulls(
-        self,
-        call: IRCall,
-        callee: Optional[Function],
-        first: int,
-        defaults: Dict[int, Opcode],
-        nulls: Dict[int, IRConst],
-        typed_nulls: Set[int],
-        stmts: List[IRStatement],
-        j: int,
-        writes: Dict[int, List[IRAssign]],
-        resolved: Set[int],
-    ) -> None:
-        """Drop the trailing run of bare-`null` arguments when every parameter
-        it binds is provably optional or nullable, with at least one provable
-        member anchoring the run as an omission tail.
-
-        A `null` the program wrote for a nullable parameter (`f(a, null)` on a
-        `Null<T>` or class parameter) lowers to the same `Null` op an omitted
-        default does; only the parameter's shape tells them apart, and a
-        required nullable parameter at the tail is the accepted residual risk.
-        """
-        if callee is None:
-            return
-        fun_type = callee.type.resolve(self.func.code).definition
-        if not isinstance(fun_type, Fun):
-            return
-        from ...recovery.typeargs import optional_parameters
-
-        code = self.func.code
-        # Only parameters the emitted signature will declare optional may lose
-        # their argument: a `Null<T>`/class parameter's erased type cannot tell
-        # an omitted `= null` default from a required parameter's explicit
-        # `null`, and dropping the latter leaves the call short an argument.
-        provable = set(defaults) | {
-            index
-            for index, param in optional_parameters(code, callee).items()
-            if param.has_default
-        }
-
-        typed = getattr(call, "typed_null_args", set()) | typed_nulls
-
-        def is_bare_null(i: int) -> bool:
-            if i in typed or i >= len(call.args):
-                return False
-            if i in nulls:
-                return True
-            if i in resolved:
-                # Already resolved above and not a null (else it would be in `nulls`).
-                return False
-            a = call.args[i]
-            v = self._passed_value(a, stmts, j, writes) if isinstance(a, IRLocal) else a
-            return isinstance(v, IRConst) and v.const_type == IRConst.ConstType.NULL
-
-        # Drop the trailing run of bare nulls on provably-optional parameters.
-        run: List[int] = []
-        for i in range(len(call.args) - 1, -1, -1):
-            if not is_bare_null(i) or (i + first) not in provable:
-                break
-            run.append(i)
-        if not run:
-            return
-        for _ in run:
-            call.args.pop()
-        setattr(call, "omitted_trailing", getattr(call, "omitted_trailing", 0) + len(run))
 
     def _restore_skipped_nulls(
         self,
@@ -2748,102 +2606,59 @@ class IRDefaultArgumentRecovery(IROptimizer):
             ):
                 call.args[i] = null
 
-    def _explicit_typed_null(self, call: IRCall, i: int, first: int) -> bool:
-        """Whether argument `i` was written `(null : Null<T>)` in the source.
+    def _last_write(
+        self, temp: IRLocal, stmts: List[IRStatement], j: int, writes: Dict[int, List[IRAssign]]
+    ) -> Optional[int]:
+        """Find the last statement that may write `temp` before this use."""
+        defs = writes.get(id(temp))
+        if not defs:
+            return None
+        for k in range(j - 1, -1, -1):
+            prior = stmts[k]
+            if isinstance(prior, IRAssign):
+                if prior.target is temp:
+                    return k
+            elif not isinstance(prior, IRExpression):
+                nested = self._writes_under(prior)
+                if any(id(d) in nested for d in defs):
+                    return k
+        return None
 
-        An omitted optional argument and an explicit typed null both lower to a
-        `null` the IR cannot tell apart, but their bytecode differs: the omitted
-        one passes the bare `Null` op, while the typed null passes the
-        `Null`/`JNotNull`/`SafeCast`/`Ref` chain the spelling emits for a basic
-        parameter. Traces the argument register's reaching definitions at the
-        call opcode; True when they bottom out in a `Ref` of a null chain rather
-        than a bare `Null`."""
-        code_ops = self.func.ops
-        call_idxs = [
-            idx
-            for idx in call.src_op_idxs
-            if 0 <= idx < len(code_ops) and code_ops[idx].op.startswith("Call")
-        ]
-        if not call_idxs:
-            return False
-        from ...recovery.typeargs import _call_args, _register_webs
-
-        op = code_ops[min(call_idxs)]
-        regs = _call_args(op)
-        if regs is None or i + first >= len(regs):
-            return False
-        reg = regs[i + first]
-        webs = getattr(self, "_arg_webs", None)
-        if webs is None:
-            webs = _register_webs(self.func.func, set(range(len(self.func.func.regs))))
-            self._arg_webs = webs
-        def_web, read_web = webs
-        ops = self.func.func.ops
-
-        def reaches_null(reg: int, at: int, depth: int) -> bool:
-            """The definitions of `reg` reaching op `at` include a `Null`, possibly
-            through the unbox-and-ref chain of a typed null."""
-            if depth > 8:
+    def _bare_null(
+        self, arg: IRExpression, stmts: List[IRStatement], j: int, writes: Dict[int, List[IRAssign]]
+    ) -> bool:
+        """A null write must dominate the use, not merely reach it on one path."""
+        if isinstance(arg, IRLocal):
+            k = self._last_write(arg, stmts, j, writes)
+            if k is None:
                 return False
-            web = read_web.get((at, reg))
-            if web is None:
+            prior = stmts[k]
+            if not isinstance(prior, IRAssign):
                 return False
-            for (r, d), w in def_web.items():
-                if r != reg or w != web:
-                    continue
-                dop = ops[d]
-                if dop.op == "Null":
-                    return True
-                src = dop.df.get("src")
-                if src is not None and dop.op in (
-                    "SafeCast",
-                    "UnsafeCast",
-                    "Mov",
-                    "ToDyn",
-                    "ToSFloat",
-                    "ToUFloat",
-                    "Ref",
-                ):
-                    if reaches_null(src.value, d, depth + 1):
-                        return True
-            return False
-
-        # A `Ref` in the reaching definitions means the argument went through the
-        # typed-null lowering; a bare `Null` definition is the omitted form. Trace
-        # through that `Ref` specifically: the same web can also hold the bare
-        # `Null` the null-check's other arm writes.
-        web = read_web.get((min(call_idxs), reg))
-        if web is None:
-            return False
-        for (r, d), w in def_web.items():
-            if r != reg or w != web or ops[d].op != "Ref":
-                continue
-            src = ops[d].df.get("src")
-            if src is not None and reaches_null(src.value, d, 0):
-                return True
-        return False
+            arg = prior.expr
+        return isinstance(arg, IRConst) and arg.const_type == IRConst.ConstType.NULL
 
     def _passed_value(
         self, temp: IRLocal, stmts: List[IRStatement], j: int, writes: Dict[int, List[IRAssign]]
-    ) -> Optional[IRExpression]:
-        """What `temp` passes at `stmts[j]`: its only write's value, or else
-        the nearest write before it in the block. A `Null<T>` local forwarded
-        as `if (v == null) temp = null else { x = v; temp = new Ref(x); }`
-        passes `v` itself."""
-        defs = writes.get(id(temp), [])
-        if len(defs) == 1:
-            return defs[0].expr
-        for prior in reversed(stmts[:j]):
-            if isinstance(prior, IRAssign) and prior.target is temp:
-                return prior.expr
+    ) -> Tuple[Optional[IRExpression], bool]:
+        """Return the passed value and whether it is an explicit typed null.
+
+        Only `if (v == null) temp = null else { x = v; temp = new Ref(x); }`
+        forwards a nullable value. A typed null additionally needs a definite
+        `v = null` before that test. One null alternative in a register web
+        does not prove that the other paths pass null.
+        """
+        k = self._last_write(temp, stmts, j, writes)
+        if k is not None:
+            prior = stmts[k]
+            if isinstance(prior, IRAssign):
+                return prior.expr, False
             if isinstance(prior, IRConditional):
                 forwarded = self._forwarded(prior, temp)
                 if forwarded is not None:
                     self._forwards.append(prior)
-                    return forwarded
-            if any(id(d) in self._writes_under(prior) for d in defs):
-                return None
-        return None
+                    return forwarded, self._bare_null(forwarded, stmts, k, writes)
+        return None, False
 
     @staticmethod
     def _writes_under(node: IRStatement) -> Set[int]:
@@ -5819,19 +5634,12 @@ class IRTypedCatchOptimizer(IROptimizer):
                 return None
             built.append(clause)
         if catch_all is not None:
-            # No ValueException wrapper exists in this lowering: the catch
-            # register *is* the Dynamic value the catch-all clause binds, so the
-            # clause local is `e` itself and body references stay valid.
-            dyn = next(
-                (i for i, t in enumerate(self.func.code.types) if t.kind.value == Type.Kind.DYN.value),
-                None,
-            )
-            if dyn is None:
-                return None
-            catch_all_local = IRLocal("e", tIndex(dyn), self.func.code)
+            # This lowering has no wrapper. The catch-all body still reads
+            # the original trap local, not a new, unrelated local named "e".
             catch_all_block = IRBlock(self.func.code)
-            catch_all_block.statements = list(catch_all)
-            built.append((catch_all_local, catch_all_block))
+            catch_all_block.statements = catch_all
+            binding = e if self._references_local(catch_all_block, e) else IRLocal("e", e.type, e.code)
+            built.append((binding, catch_all_block))
         tc.catch_local = built[0][0]
         tc.catch_block = built[0][1]
         tc.extra_catches = built[1:]
@@ -5886,12 +5694,16 @@ class IRTypedCatchOptimizer(IROptimizer):
                 # Not a chain: the else is the catch-all body.
                 clauses.append((typ, arm))
                 return clauses, list(else_stmts), i + 2
+            # A flat check only dispatches exclusively if the matched arm
+            # cannot fall through into the following check or handler.
+            if i + 2 < len(stmts) and not self._terminates(arm.statements):
+                return None
             clauses.append((typ, arm))
             i += 2
-        # `stmts[i:]` is the catch-all body (possibly empty).
+        # The catch-all owns this tail; it is not also a post-try continuation.
         if not clauses:
             return None
-        return clauses, list(stmts[i:]), i
+        return clauses, stmts[i:], len(stmts)
 
     def _make_direct_clause(
         self, typ: Type, body: IRBlock, e: IRLocal
@@ -5931,28 +5743,8 @@ class IRTypedCatchOptimizer(IROptimizer):
             except ValueError:
                 return None
             return IRLocal("e", tIndex(idx), self.func.code), body
-        names = {local.name for local in self.func.all_locals}
-        base = (source.name if source is not None and not source.name.startswith("var") else "caught")
-        name, suffix = base, 1
-        while name in names:
-            name = f"{base}{suffix}"
-            suffix += 1
-        binding = IRLocal(name, tIndex(self.func.code.types.index(inst)), self.func.code)
-        memo: Dict[int, Any] = {id(self.func.code): self.func.code, id(e): binding}
-        if source is not None:
-            memo[id(source)] = binding
-        memo.update({cid: binding for cid in strip})
-        for value in [
-            *self.func.code.types,
-            *self.func.code.functions,
-            *self.func.code.natives,
-            *self.func.all_locals,
-        ]:
-            memo.setdefault(id(value), value)
-        new_block = IRBlock(self.func.code)
-        new_block.statements = self.func._clone_value(rest, memo)
-        self.func.all_locals.append(binding)
-        return binding, new_block
+        strip.add(id(e))
+        return self._bind_clause(inst, source or e, rest, strip)
 
     def _contains_type_dispatch(self, stmts: List[IRStatement], e: IRLocal) -> bool:
         """True when `stmts` still holds catch-dispatch plumbing: a `check`/
@@ -6364,7 +6156,7 @@ class IRTypedCatchOptimizer(IROptimizer):
         return IRLocal("e", tIndex(idx), self.func.code), body
 
     def _bind_clause(
-        self, typ: Type, source: IRLocal, statements: List[IRStatement]
+        self, typ: Type, source: IRLocal, statements: List[IRStatement], aliases: Optional[Set[int]] = None
     ) -> Tuple[IRLocal, IRBlock]:
         """A catch binding is scoped storage, not a rename of a reused HL register."""
         names = {local.name for local in self.func.all_locals}
@@ -6374,17 +6166,9 @@ class IRTypedCatchOptimizer(IROptimizer):
             name = f"{base}{suffix}"
             suffix += 1
         binding = IRLocal(name, tIndex(self.func.code.types.index(typ)), self.func.code)
-        memo = {
-            id(value): value
-            for value in [
-                self.func.code,
-                *self.func.code.types,
-                *self.func.code.functions,
-                *self.func.code.natives,
-                *self.func.all_locals,
-            ]
-        }
-        memo[id(source)] = binding
+        memo: Dict[int, Any] = {id(source): binding}
+        if aliases:
+            memo.update(dict.fromkeys(aliases, binding))
         body = IRBlock(self.func.code)
         body.statements = self.func._clone_value(statements, memo)
         self.func.all_locals.append(binding)

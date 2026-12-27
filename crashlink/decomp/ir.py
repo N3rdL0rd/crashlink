@@ -515,7 +515,7 @@ class IRPreIncrement(IRPostIncrement):
     """`++target` / `--target` used as a value: it bumps the field first and yields the new value."""
 
     def __repr__(self) -> str:
-        return f"<IRPreIncrement: {self.target}{'++' if self.delta > 0 else '--'}>"
+        return f"<IRPreIncrement: {'++' if self.delta > 0 else '--'}{self.target}>"
 
 
 class IRCall(IRExpression):

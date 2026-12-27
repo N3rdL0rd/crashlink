@@ -1842,10 +1842,10 @@ class IRFunction:
         return null_checked[receiver], op_idx
 
     def _resolve_method_field(
-        self, obj_local: "IRLocal", obj_type: Type, field_idx: int
+        self, obj_local: "IRLocal", obj_type: Type, field_idx: int, *, closure: bool = False
     ) -> Optional["IRField"]:
         """Build the `obj.method` IRField targeted by a CallMethod/CallThis/
-        InstanceClosure `field` operand.
+        VirtualClosure `field` operand.
 
         For an ``Obj`` the operand indexes the virtual method table, so the
         proto is looked up by ``pindex`` across the class hierarchy. For a
@@ -1858,7 +1858,15 @@ class IRFunction:
             if proto is None:
                 return None
             fun = proto.findex.resolve(self.code)
-            return IRField(self.code, obj_local, proto.name.resolve(self.code), fun.type)
+            field = IRField(self.code, obj_local, proto.name.resolve(self.code), fun.type)
+            # A subclass-typed receiver can devirtualise on recompile. Keep the
+            # slot's declaring function so rendering can widen the receiver.
+            if isinstance(fun, Function):
+                if closure:
+                    field.virtual_dispatch_fun = fun
+                else:
+                    field.call_method_fun = fun
+            return field
         if isinstance(defn, Virtual):
             if field_idx >= len(defn.fields):
                 return None
@@ -1971,16 +1979,6 @@ class IRFunction:
                     continue
                 field_expr = self._resolve_method_field(obj_local, obj_type, op.df["field"].value)
                 if field_expr is not None:
-                    # Keep the resolved method so rendering can widen a
-                    # subclass-typed receiver back to the class whose method
-                    # table slot was called (see pseudo.render).
-                    defn = obj_type.definition
-                    if isinstance(defn, Obj):
-                        proto = self.code.proto_by_pindex(defn, op.df["field"].value)
-                        if proto is not None:
-                            resolved = proto.findex.resolve(self.code)
-                            if isinstance(resolved, Function):
-                                field_expr.call_method_fun = resolved
                     call_expr = IRCall(self.code, IRCall.CallType.METHOD, field_expr, method_args)
                     call_expr.receiver_checked = receiver_check
                     if dst.get_type().kind.value == Type.Kind.VOID.value:
@@ -2323,23 +2321,8 @@ class IRFunction:
                 dst_local = self.locals[op.df["dst"].value]
                 obj_local = source_locals[op.df["obj"].value]
                 obj_type = obj_local.get_type()
-                field_expr = self._resolve_method_field(obj_local, obj_type, op.df["field"].value)
+                field_expr = self._resolve_method_field(obj_local, obj_type, op.df["field"].value, closure=True)
                 if field_expr is not None:
-                    # Unlike InstanceClosure, this opcode means the original Haxe
-                    # source resolved the closure through a statically-typed
-                    # receiver that required virtual dispatch (e.g. the receiver
-                    # was typed as a base class). The lifted local's type is the
-                    # concrete allocated type, which would make the recompiled
-                    # closure bind directly instead of virtually — record the
-                    # declaring function so pseudo-rendering can widen the
-                    # receiver's declared type back to where dispatch is virtual.
-                    defn = obj_type.definition
-                    if isinstance(defn, Obj):
-                        proto = self.code.proto_by_pindex(defn, op.df["field"].value)
-                        if proto is not None:
-                            resolved_fun = proto.findex.resolve(self.code)
-                            if isinstance(resolved_fun, Function):
-                                field_expr.virtual_dispatch_fun = resolved_fun
                     block.statements.append(IRAssign(self.code, dst_local, field_expr))
                 else:
                     block.statements.append(IRAssign(self.code, dst_local, IRUnliftedOpcode(self.code, op)))
@@ -2948,7 +2931,9 @@ class IRFunction:
         vid = id(value)
         if vid in memo:
             return memo[vid]
-        if isinstance(value, IRLocal):
+        if isinstance(value, (IRLocal, Bytecode, Type, Function, Native)):
+            # Lifted method fields, closures and constants retain references
+            # into the image. Only clone the IR, never its backing metadata.
             return value
         if isinstance(value, list):
             new_list: List[Any] = []
@@ -3179,7 +3164,10 @@ class IRFunction:
         arm_reach: List[Tuple[CFNode, Dict[CFNode, int]]] = []
         tops: Set[CFNode] = set()
         lpdoms = self._loop_post_dominators(loop_ctx)
-        for target, _ in node.branches:
+        # Jump-table aliases are one arm, not several votes for its own body.
+        for target in dict.fromkeys(target for target, _ in node.branches):
+            if target is header or target not in loop_ctx.nodes:
+                continue
             reach = self._shortest_distances(target, loop_ctx.nodes, {header})
             arm_reach.append((target, reach))
             top: Optional[CFNode] = target
@@ -3220,6 +3208,7 @@ class IRFunction:
                 best_key = key
                 best = candidate
         return best
+
     def _only_returns(self, start: CFNode, loop_nodes: Set[CFNode]) -> bool:
         """Whether every path from `start` ends in a return or throw without re-entering `loop_nodes`:
         a branch out of a loop that is only a return, however many blocks it takes. Only a region
@@ -3547,27 +3536,16 @@ class IRFunction:
         elif last_op and last_op.op == "Switch":
             allowed_nodes = loop_ctx.nodes if loop_ctx else None
             loop_header = loop_ctx.header if loop_ctx else None
-            convergence_node = self._find_convergence_node(
-                node.branches[0][0] if node.branches else None,
-                node.branches[1][0] if len(node.branches) > 1 else None,
-                allowed_nodes=allowed_nodes,
-                stop_nodes={loop_ctx.header} if loop_ctx else None,
-            )
-            # The nearest node the first two targets share is only a merge point if the
-            # other cases pass it too: in `case 1, 2: a; case 3: b;` it is the shared body
-            # of 1 and 2, and lifting case 3 up to it runs through the rest of the function.
-            # Merge where every case goes when there is such a node, and never past the
-            # enclosing boundary.
             case_targets = tuple(target for target, _ in node.branches)
             if loop_ctx is not None:
-                # Arms that `continue`/`break`/`return` bypass the merge the
-                # fall-through arms share; `_find_convergence_node` only sees the
-                # first two targets and finds nothing. `_switch_loop_merge` picks
-                # the node most arms still reach before the header.
-                merge = self._switch_loop_merge(node, loop_ctx)
-                if merge is not None:
-                    convergence_node = merge
-            if loop_ctx is None:
+                convergence_node = self._switch_loop_merge(node, loop_ctx)
+            else:
+                # The nearest node the first two targets share is only a merge
+                # point if the other cases pass it too.
+                convergence_node = self._find_convergence_node(
+                    case_targets[0] if case_targets else None,
+                    case_targets[1] if len(case_targets) > 1 else None,
+                )
                 post_dominator = cfg.immediate_post_dominators.get(node)
                 if post_dominator is not None and (
                     convergence_node is None
@@ -3577,9 +3555,10 @@ class IRFunction:
                     )
                 ):
                     convergence_node = post_dominator
-            if (
+            # Even a switch with a single live arm is bounded by the enclosing
+            # region. Otherwise that arm lifts the enclosing continuation twice.
+            if convergence_node is None or (
                 stop_at is not None
-                and convergence_node is not None
                 and convergence_node is not stop_at
                 and self._reaches_bypassing(
                     case_targets, stop_at, convergence_node, allowed_nodes, loop_header
@@ -4469,8 +4448,12 @@ class IRClass:
         stub for it and every other method still decompiles.
         """
         res: List[IRFunction] = []
+        seen: Set[int] = set()
 
         def _gather(fn: Function) -> None:
+            if fn.findex.value in seen:
+                return
+            seen.add(fn.findex.value)
             try:
                 res.append(IRFunction(self.code, fn, capture_layers=self.capture_layers))
             except Exception as exc:
@@ -4487,9 +4470,7 @@ class IRClass:
             assert isinstance(fn, Function), (
                 "Native bindings aren't supported! Not even sure if this is possible tbh"
             )
-            # Avoid adding duplicates if a proto is also bound
-            if fn not in [r.func for r in res]:
-                _gather(fn)
+            _gather(fn)
         return res
 
     def gather_fields(self, obj: Obj) -> List[Tuple[str, Type]]:
