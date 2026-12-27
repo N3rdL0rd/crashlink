@@ -355,7 +355,7 @@ class Builder:
         self.facts_out: Dict[int, Set[int]] = {}
         self.edge_facts: Dict[Tuple[int, int], Set[int]] = {}
         self.facts: Set[int] = set()
-        self.overrides: Dict[int, Dict[Var, Node]] = {}
+        self.reducible = False
         self.has_setglobal = any(op.op == "SetGlobal" for b in lifted.blocks for op in b.ops)
         self.cells: Dict[int, int] = {}
         self.pending: Dict[int, _Pending] = {}
@@ -609,14 +609,23 @@ class Builder:
             node = self.g.find(node)
             if node.id in self.pending:
                 node = self.materialise(node, b)
-            self.cell_pending[r] = node  # held back: only a reference to the cell can observe it
+            self.cell_pending[r] = node
+            if self.enclosing.get(b):
+                # A handler may read the cell through an alias, even when the
+                # register itself isn't live on entry to the handler.
+                self.flush_cell(r, b)
         else:
             enclosing = [t for t in self.enclosing.get(b, ()) if r in self.trap_writes[t]]
             if enclosing and self.g.find(node).id in self.pending:
                 node = self.materialise(self.g.find(node), b)
             self.write(r, b, node)
             for trap_id in enclosing:
-                self.trap_writes[trap_id][r].append((self.read(MEM, b), node))
+                # Pure writes on different branches (or successive writes on one
+                # branch) can have identical memory histories. Keep the site and
+                # order when the digest groups a handler's possible values.
+                writes = self.trap_writes[trap_id][r]
+                site = self.g.pure("catchwrite", (b, len(writes)), self.read(MEM, b))
+                writes.append((site, node))
 
     def effect(
         self, b: int, kind: str, attrs: Tuple[object, ...], *args: Node, nonnull: bool = False, ty: str = ""
@@ -1749,18 +1758,18 @@ class Builder:
         return spec
 
     def _handler_state(self, trap_id: int) -> Dict[Var, Node]:
-        """What the handler of a trap sees on entry: the exception, a history that is one of those
-        the protected region can have when something is raised, and for each register the region
-        writes that the handler reads, the value last written before that point."""
+        """The histories and register values visible before assigning the caught exception."""
         info = self.lifted.traps[trap_id]
         if not info.region <= self.processed:
             raise Unsupported("a catch handler that runs before its protected block")
         g = self.g
-        exc_reg = self.lifted.blocks[trap_id].term.regs[0]
-        state: Dict[Var, Node] = {exc_reg: g.pure("exc", (trap_id,), nonnull=True, ty=self.reg_desc[exc_reg])}
         mems = list({g.find(m).id: g.find(m) for m in self.trap_mems[trap_id]}.values())
-        state[MEM] = g.pure("catchmem", (trap_id,), *mems) if mems else g.pure("excmem", (trap_id,))
+        state: Dict[Var, Node] = {
+            MEM: g.pure("catchmem", (trap_id,), *mems) if mems else g.pure("excmem", (trap_id,))
+        }
         for r in sorted(info.needed):
+            if r in self.cells:
+                continue  # recovered from the memory history
             pairs: List[Node] = []
             for mem, value in [(self.read(MEM, trap_id), self.read(r, trap_id))] + self.trap_writes[trap_id][
                 r
@@ -1773,9 +1782,8 @@ class Builder:
 
     def process(self, b: int) -> None:
         block: Block = self.lifted.blocks[b]
-        if b in self.handler_of:
-            self.overrides[b] = self._handler_state(self.handler_of[b])
-        self.cur[b] = dict(self.overrides.get(b, {}))
+        trap_id = self.handler_of.get(b)
+        self.cur[b] = self._handler_state(trap_id) if trap_id is not None else {}
         # A value that was non-null at the end of every predecessor already processed is non-null
         # here; the ones not processed yet are back edges, which only add to what the loop entry knew.
         # A predecessor that branches on a value refines what its edge to this block knows: the
@@ -1783,8 +1791,17 @@ class Builder:
         # Redefinition needs no explicit kill: facts name SSA nodes, so a rewritten register's
         # new node is simply absent until something proves it again.
         known = [self.edge_facts.get((p, b), self.facts_out[p]) for p in self.preds[b] if p in self.facts_out]
-        self.facts = set.intersection(*known) if known else set()
+        # A cycle with multiple entries can arrive via an unprocessed edge
+        # without ever taking a known incoming path. Keep the check in that
+        # case. SSA values still use all predecessors when the block seals.
+        complete = self.reducible or len(known) == len(self.preds[b])
+        self.facts = set.intersection(*known) if known and complete else set()
         self.cell_pending = {}
+        if trap_id is not None:
+            # An enclosing handler or a reference to the register can observe
+            # this assignment just like an explicit write in the handler.
+            exc = self.lifted.blocks[trap_id].term.regs[0]
+            self.put(exc, b, self.g.pure("exc", (trap_id,), nonnull=True, ty=self.reg_desc[exc]))
         if b == 0:
             start = self.cur[START]
             for r in sorted(self.cells, key=lambda reg: self.cells[reg]):
@@ -1880,7 +1897,7 @@ def processing_order(lifted: Lifted, order: List[int]) -> List[int]:
     return result
 
 
-def check_reducible(lifted: Lifted, order: List[int]) -> None:
+def is_reducible(lifted: Lifted, order: List[int]) -> bool:
     """Every edge that goes back in reverse post-order must lead to a block that dominates its
     source. The facts carried into a loop header (what is known non-null) are only valid then."""
     position = {b: i for i, b in enumerate(order)}
@@ -1914,7 +1931,8 @@ def check_reducible(lifted: Lifted, order: List[int]) -> None:
                 while walk != s and walk != idom[walk]:
                     walk = idom[walk]
                 if walk != s:
-                    raise Unsupported("irreducible control flow")
+                    return False
+    return True
 
 
 def build(
@@ -1937,7 +1955,7 @@ def build(
         if builder.unprocessed_preds[0] == 0:
             builder.seal(0)
         order = rpo(lifted)
-        check_reducible(lifted, order)
+        builder.reducible = is_reducible(lifted, order)
         for b in processing_order(lifted, order):
             builder.process(b)
         g.simplify_phis()

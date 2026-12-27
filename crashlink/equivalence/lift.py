@@ -390,9 +390,8 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             raw_succs[start] = [target, fall]
         else:
             raw_succs[start] = list(block.term.succs)
-    if not any(
-        op.op == "Trap" for op in ops
-    ):  # a handler reads registers the body wrote, which liveness over normal edges misses
+    has_traps = any(op.op == "Trap" for op in ops)
+    if not has_traps:  # a handler reads registers the body wrote, which liveness over normal edges misses
         _drop_dead_values(raw, raw_succs, address_taken, {s: c[1] for s, c in pending_cond.items()})
 
     # -- thread empty jump-only blocks ----------------------------------------------------------
@@ -548,12 +547,30 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
     # to opposite constants, the arms have the comparison as their only predecessor,
     # the join has only the arms as predecessors, and the join branches on that
     # register with nothing before the branch. Anything else keeps its shape.
+    def live_after_join(reg: int, successors: Tuple[int, ...]) -> bool:
+        """A removed Bool store must not feed a later read on any path."""
+        pending = list(successors)
+        seen: Set[int] = set()
+        while pending:
+            start = pending.pop()
+            if start in seen:
+                continue
+            seen.add(start)
+            block = raw[start]
+            for op in block.ops:
+                uses, defs = uses_defs(op)
+                if reg in uses:
+                    return True
+                if reg in defs:
+                    break
+            else:
+                if reg in block.term.regs:
+                    return True
+                pending.extend(block.term.succs)
+        return False
+
     def fold_materialized() -> bool:
-        reachable, _counts = reach()
-        preds_of: Dict[int, Set[int]] = {s: set() for s in reachable}
-        for s in reachable:
-            for t in dict.fromkeys(raw[s].term.succs):
-                preds_of[t].add(s)
+        reachable, counts = reach()
         for c in reachable:
             cb = raw[c]
             cterm = cb.term
@@ -587,9 +604,9 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             reg, join = arms[0][0], arms[0][2]
             if reg in address_taken or join in (c, cterm.succs[0], cterm.succs[1]):
                 continue
-            if preds_of.get(cterm.succs[0]) != {c} or preds_of.get(cterm.succs[1]) != {c}:
-                continue
-            if preds_of.get(join) != {cterm.succs[0], cterm.succs[1]}:
+            # The two edges to the arms and both edges to the join are known.
+            # Count the implicit entry edge too: none of these blocks may be entry.
+            if counts[cterm.succs[0]] != 1 or counts[cterm.succs[1]] != 1 or counts[join] != 2:
                 continue
             jb = raw.get(join)
             if (
@@ -613,6 +630,8 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                 ):
                     continue
                 negate = True
+            if live_after_join(reg, jb.term.succs):
+                continue
             s_true, s_false = jb.term.succs
             via = []
             for _reg, value, _j in arms:
@@ -627,7 +646,8 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             return True
         return False
 
-    while fold_materialized():
+    # Normal successors omit exceptional reads in an enclosing handler.
+    while not has_traps and fold_materialized():
         pass
 
     order: List[int] = []
@@ -653,8 +673,26 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
     for i, b in enumerate(blocks):
         for s in b.term.succs:
             preds_list[s].add(i)
+    # A catch target can be shared with normal flow (e.g. an empty catch) or
+    # another trap. The exception register and catch history belong to the
+    # exceptional edge alone. Give each such edge a private landing pad and
+    # let ordinary SSA phis merge its state at the original destination.
+    for i, block in enumerate(blocks):
+        if block.term.kind != "trap":
+            continue
+        body, handler = block.term.succs
+        if handler != 0 and handler != body and preds_list[handler] == {i}:
+            continue
+        pad = len(blocks)
+        blocks.append(Block(-1, term=Term("jump", succs=(handler,))))
+        block.term.succs = (body, pad)
+        preds_list.append({i})
+        if body != handler:
+            preds_list[handler].remove(i)
+        preds_list[handler].add(pad)
     lifted = Lifted(blocks, [sorted(p) for p in preds_list])
-    lifted.traps = trap_regions(lifted)
+    if has_traps:
+        lifted.traps = trap_regions(lifted)
     return lifted
 
 
@@ -700,6 +738,7 @@ def trap_regions(lifted: Lifted) -> Dict[int, TrapInfo]:
     blocks = lifted.blocks
     live_in, _live_out, defs = liveness(lifted)
     infos: Dict[int, TrapInfo] = {}
+    trap_count = sum(block.term.kind == "trap" for block in blocks)
     for trap_id, block in enumerate(blocks):
         if block.term.kind != "trap":
             continue
@@ -710,6 +749,8 @@ def trap_regions(lifted: Lifted) -> Dict[int, TrapInfo]:
         stack = [(body, 0)]
         while stack:
             cur, depth = stack.pop()
+            if depth >= trap_count:
+                raise Unsupported("a loop re-enters a trap without leaving it")
             if (cur, depth) in seen:
                 continue
             seen.add((cur, depth))
@@ -721,6 +762,8 @@ def trap_regions(lifted: Lifted) -> Dict[int, TrapInfo]:
                     continue
                 depth -= 1
             if cb.term.kind == "trap":
+                # Entering the inner handler writes the caught exception.
+                written.add(cb.term.regs[0])
                 stack.append((cb.term.succs[0], depth + 1))
                 stack.append((cb.term.succs[1], depth))
             else:

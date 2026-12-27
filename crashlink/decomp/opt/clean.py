@@ -707,7 +707,47 @@ class IRBoolMaterializationCollapser(TraversingIROptimizer):
         block.statements = new_statements
 
 
-class IRShortCircuitValueRecovery(TraversingIROptimizer):
+class _TemporaryUseRecovery(_ReferenceAwareOptimizer):
+    """Prove that removing a temporary won't strand another read or an alias."""
+
+    _mentions: Optional[Dict[Union[str, Tuple[int, Optional[int]]], int]] = None
+
+    def optimize(self) -> None:
+        super().optimize()
+        self._mentions = None
+
+    def _only_refs(self, local: IRLocal, count: int) -> bool:
+        if (
+            local.reg_idx is None
+            or not re.fullmatch(r"var[0-9]+", local.name)
+            or self._is_address_taken(local)
+        ):
+            return False
+        if self._mentions is None:
+            # These passes only remove uses. Index the function once, counting each
+            # path into a shared expression, not just its first incoming edge. Four
+            # visits suffice: no pattern accepts more than three occurrences.
+            mentions: Dict[Union[str, Tuple[int, Optional[int]]], int] = {}
+            visits: Dict[int, int] = {}
+            pending: List[IRStatement] = [self.func.block]
+            while pending:
+                item = pending.pop()
+                if isinstance(item, IRLocal):
+                    mentions[item.name] = mentions.get(item.name, 0) + 1
+                    if item.reg_idx is not None:
+                        key = item.reg_idx, item.web
+                        mentions[key] = mentions.get(key, 0) + 1
+                    continue
+                seen = visits.get(id(item), 0)
+                if seen == 4:
+                    continue
+                visits[id(item)] = seen + 1
+                pending.extend(item.get_children())
+            self._mentions = mentions
+        return self._mentions.get(local.name) == self._mentions.get((local.reg_idx, local.web)) == count
+
+
+class IRShortCircuitValueRecovery(_TemporaryUseRecovery):
     """
     Recovers `&&` and `||` used as values. HL lowers `v = a && b` to
     `if (a) { v = b; } else { v = false; }`, and `return a || b` to a branch
@@ -949,6 +989,12 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
         """The statement replacing `stmts[i]` and how many statements it spans."""
         stmt = stmts[i]
         assert isinstance(stmt, IRConditional)
+        compared = self._guarded_comparison(stmt)
+        if compared is not None:
+            return compared, 1
+        recovered = self._shared_guard(stmt)
+        if recovered is not None:
+            return recovered, 1
         code = self.func.code
         folded = self._bool_phi_return(stmts, i)
         if folded is not None:
@@ -966,6 +1012,22 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
             pair = self._value_arm(value_arm, const_arm)
             if pair is not None:
                 # `if (c) { v = b; } else { v = K; }`, or the same with returns.
+                # When HL materialised a Boolean before testing it, a ternary
+                # retains that boundary. An OR would jump directly to the arm.
+                if (
+                    isinstance(value_arm, IRAssign)
+                    and isinstance(value_arm.target, IRLocal)
+                    and re.fullmatch(r"var[0-9]+", value_arm.target.name)
+                    and not const_on_true
+                    and pair[0]
+                    and isinstance(stmt.condition, IRBoolExpr)
+                    and stmt.condition.op == IRBoolExpr.CompareType.AND
+                    and isinstance(nxt, IRConditional)
+                    and self._tests_first(nxt.condition, value_arm.target)
+                    and isinstance(const_arm, IRAssign)
+                ):
+                    value = IRTernary(code, stmt.condition, pair[1], const_arm.expr, value_arm.target.type)
+                    return IRAssign(code, value_arm.target, value), 1
                 combined = self._combine(stmt.condition, const_on_true, pair[0], pair[1])
                 if isinstance(value_arm, IRReturn):
                     return IRReturn(code, combined), 1
@@ -1019,6 +1081,281 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
             return IRAssign(code, rebuilt, combined), span
         return None
 
+    @staticmethod
+    def _tests_first(cond: Optional[IRExpression], target: IRLocal) -> bool:
+        """The first operand of a short-circuit conjunction runs unconditionally."""
+        while isinstance(cond, IRBoolExpr) and cond.op == IRBoolExpr.CompareType.AND:
+            cond = cond.left
+        return (
+            isinstance(cond, IRBoolExpr) and cond.op == IRBoolExpr.CompareType.ISTRUE and cond.left == target
+        )
+
+    def _indexed_test(self, block: Optional[IRBlock]) -> Optional[IRStatement]:
+        """Undo array lowering residue before looking for a shared guard.
+
+        a = m.data, w = m.width, a[x + y*m.width] & mask ...
+        Require the exact same width load in the index, not a later reread.
+        """
+        if not block:
+            return None
+        if len(block.statements) == 1:
+            return self._single(block)
+        if len(block.statements) == 2:
+            # A single array access may also have been staged as a unit.
+            load, branch = block.statements
+            if not (
+                isinstance(load, IRAssign)
+                and isinstance(load.target, IRLocal)
+                and isinstance(load.expr, IRArrayAccess)
+                and isinstance(branch, IRConditional)
+                and isinstance(branch.condition, IRBoolExpr)
+                and isinstance(branch.condition.left, IRArithmetic)
+                and branch.condition.left.left == load.target
+                and self._only_refs(load.target, 2)
+            ):
+                return None
+            nested = copy.copy(branch)
+            nested.condition = copy.copy(branch.condition)
+            nested.condition.left = copy.copy(branch.condition.left)
+            nested.condition.left.left = load.expr
+            return nested
+        if len(block.statements) != 3:
+            return None
+        data, width, tail = block.statements
+        if not isinstance(data, IRAssign) or not isinstance(width, IRAssign):
+            return None
+        if not (
+            isinstance(data.target, IRLocal)
+            and isinstance(data.expr, IRField)
+            and isinstance(width.target, IRLocal)
+            and isinstance(width.expr, IRField)
+            and isinstance(data.expr.target, IRLocal)
+            and isinstance(width.expr.target, IRLocal)
+            and not data.expr.dynamic
+            and not width.expr.dynamic
+        ):
+            return None
+        if data.expr.target != width.expr.target or data.target == width.target:
+            return None
+        if isinstance(tail, IRConditional):
+            cond = tail.condition
+        elif isinstance(tail, IRAssign):
+            cond = tail.expr
+        else:
+            return None
+        if not isinstance(cond, IRBoolExpr) or not isinstance(cond.left, IRArithmetic):
+            return None
+        read = cond.left.left
+        if not isinstance(read, IRArrayAccess) or read.array != data.target:
+            return None
+        idx = read.index
+        if not (
+            isinstance(idx, IRArithmetic)
+            and isinstance(idx.left, IRLocal)
+            and isinstance(idx.right, IRArithmetic)
+            and isinstance(idx.right.left, IRLocal)
+        ):
+            return None
+        field = idx.right.right
+        if not (
+            isinstance(field, IRField)
+            and len(field.src_op_idxs) == 1
+            and field.src_op_idxs == width.expr.src_op_idxs
+            and _ir_structurally_equal(field, width.expr)
+        ):
+            return None
+        if not self._only_refs(data.target, 2) or not self._only_refs(width.target, 1):
+            return None
+        # Speculate on copies. A later mismatch must leave the block intact.
+        result = copy.copy(tail)
+        value = copy.copy(cond)
+        value.left = copy.copy(cond.left)
+        value.left.left = copy.copy(read)
+        value.left.left.array = data.expr
+        if isinstance(result, IRConditional):
+            result.condition = value
+        else:
+            result.expr = value
+        return result
+
+    def _checked_store(self, load: IRStatement, store: IRStatement) -> Optional[IRAssign]:
+        """Keep the receiver null check ahead of a nullable field read."""
+        if not (
+            isinstance(load, IRAssign)
+            and isinstance(load.target, IRLocal)
+            and isinstance(load.expr, IRField)
+            and isinstance(store, IRAssign)
+            and isinstance(store.target, IRField)
+            and isinstance(store.target.target, IRLocal)
+            and isinstance(store.expr, IRCast)
+            and store.expr.expr == load.target
+            and isinstance(load.target.get_type().definition, Null)
+            and load.src_op_idxs
+            and store.src_op_idxs
+        ):
+            return None
+        reg = store.target.target.reg_idx
+        start, end = min(load.src_op_idxs) - 1, max(store.src_op_idxs)
+        ops = self.func.func.ops
+        if start < 0 or end <= start + 2 or end >= len(ops):
+            return None
+        if not (
+            ops[start].op == "NullCheck"
+            and ops[start].df["reg"].value == reg
+            and ops[end].op == "SetField"
+            and ops[end].df["obj"].value == reg
+            and ops[end - 1].op == "SafeCast"
+        ):
+            return None
+        for op in ops[start + 1 : end]:
+            if op.op == "NullCheck":
+                continue
+            if op.op not in ("Field", "GetThis", "EnumField", "SafeCast") or op.df["dst"].value == reg:
+                return None
+        if not self._only_refs(load.target, 2):
+            return None
+        value = copy.copy(store.expr)
+        value.expr = load.expr
+        return IRAssign(self.func.code, store.target, value).adopt(load, store)
+
+    def _guarded_comparison(self, stmt: IRConditional) -> Optional[IRAssign]:
+        """if (p) { v = call(); ok = bound >= v; } else ok = false.
+
+        Put the call first in the last comparison. Swapping >= to <= keeps
+        both evaluation order and the result for unordered floats.
+        """
+        cmp = IRBoolExpr.CompareType
+        fallback = self._single(stmt.false_block)
+        if not (
+            isinstance(fallback, IRAssign)
+            and isinstance(fallback.target, IRLocal)
+            and self._bool_const(fallback.expr) is False
+            and stmt.true_block
+            and len(stmt.true_block.statements) == 2
+            and isinstance(stmt.condition, IRBoolExpr)
+            and stmt.condition.op == cmp.AND
+        ):
+            return None
+        call, write = stmt.true_block.statements
+        if not (
+            isinstance(call, IRAssign)
+            and isinstance(call.target, IRLocal)
+            and isinstance(call.expr, IRCall)
+            and isinstance(write, IRAssign)
+            and write.target == fallback.target
+            and isinstance(write.expr, IRBoolExpr)
+            and write.expr.op == cmp.GTE
+            and write.expr.right == call.target
+            and isinstance(write.expr.left, IRArithmetic)
+            and call.target.get_type().kind.value == Type.Kind.F64.value
+            and write.expr.left.get_type().kind.value == Type.Kind.F64.value
+            and self._only_refs(call.target, 2)
+        ):
+            return None
+        code = self.func.code
+        last = IRBoolExpr(code, cmp.LTE, call.expr, write.expr.left).adopt(call, write.expr)
+        value = IRBoolExpr(code, cmp.AND, stmt.condition, last)
+        return IRAssign(code, write.target, value).adopt(stmt, write, fallback)
+
+    def _same_indexed_arm(self, first: IRBlock, second: IRBlock) -> bool:
+        """One traversal can attribute inlined Int/Mul ops to their parent.
+
+        Compare a temporary copy with just those extra parent annotations
+        removed. Every expression, statement endpoint and branch must agree.
+        """
+        ops = self.func.func.ops
+
+        memo: Dict[Tuple[int, int], IRBlock] = {}
+
+        def align(a: IRBlock, b: IRBlock) -> IRBlock:
+            key = id(a), id(b)
+            if key in memo:
+                return memo[key]
+            if a is b or len(a.statements) != len(b.statements):
+                return a
+            result = copy.copy(a)
+            memo[key] = result
+            result.statements = []
+            for left, right in zip(a.statements, b.statements):
+                node = copy.copy(left)
+                if isinstance(left, (IRAssign, IRConditional)) and type(left) is type(right):
+                    x, y = left.src_op_idxs, right.src_op_idxs
+                    if (
+                        y
+                        and y < x
+                        and max(y) == max(x)
+                        and all(0 <= i < len(ops) and ops[i].op in ("Int", "Mul") for i in x - y)
+                    ):
+                        node.src_op_idxs = y
+                if (
+                    isinstance(node, IRConditional)
+                    and isinstance(left, IRConditional)
+                    and isinstance(right, IRConditional)
+                ):
+                    if left.true_block and right.true_block:
+                        node.true_block = align(left.true_block, right.true_block)
+                    if left.false_block and right.false_block:
+                        node.false_block = align(left.false_block, right.false_block)
+                result.statements.append(node)
+            return result
+
+        return _ir_structurally_equal(align(first, second), second)
+
+    def _shared_guard(self, outer: IRConditional) -> Optional[IRConditional]:
+        """Recover (!a || ((b ? c : true) && d)) before folding b into an OR.
+
+        The false edge of a and the success edge of d reach the same arm.
+        Keep the ternary inside the guard so its reads remain conditional.
+        """
+        if not outer.true_block or len(outer.true_block.statements) != 2 or not outer.false_block:
+            return None
+        choose, test = outer.true_block.statements
+        if not isinstance(choose, IRConditional) or not isinstance(test, IRConditional):
+            return None
+        cmp = IRBoolExpr.CompareType
+        cond = test.condition
+        indexed = isinstance(cond, IRBoolExpr) and cond.op == cmp.ISTRUE
+        if indexed:
+            assignment = self._indexed_test(choose.true_block)
+            nested = self._indexed_test(test.true_block)
+            if not isinstance(assignment, IRAssign) or not isinstance(nested, IRConditional):
+                return None
+            if not test.false_block or not _ir_structurally_equal(test.false_block, nested.false_block):
+                return None
+            choose = copy.copy(choose)
+            choose.true_block = IRBlock(self.func.code)
+            choose.true_block.statements = [assignment]
+            cond = IRBoolExpr(self.func.code, cmp.AND, cond, nested.condition)
+            test = nested
+        if not isinstance(cond, IRBoolExpr) or cond.op != cmp.AND or not isinstance(cond.left, IRBoolExpr):
+            return None
+        if cond.left.op != cmp.ISTRUE or not isinstance(cond.left.left, IRLocal):
+            return None
+        temp = cond.left.left
+        yes, no = self._single(choose.true_block), self._single(choose.false_block)
+        if not isinstance(yes, IRAssign) or not isinstance(no, IRAssign):
+            return None
+        if yes.target != temp or no.target != temp or self._bool_const(no.expr) is not True:
+            return None
+        if not isinstance(yes.expr, IRBoolExpr) or not re.fullmatch(r"var[0-9]+", temp.name):
+            return None
+        if not test.true_block or not test.false_block or not isinstance(cond.right, IRBoolExpr):
+            return None
+        if not _ir_structurally_equal(outer.false_block, test.true_block):
+            if not indexed or not self._same_indexed_arm(outer.false_block, test.true_block):
+                return None
+        if IRElseFlattener._first_op(outer.false_block) is None:
+            return None
+        if not self._only_refs(temp, 3):
+            return None
+        code = self.func.code
+        value = IRTernary(code, choose.condition, yes.expr, no.expr, temp.type)
+        right = IRBoolExpr(code, cmp.AND, self._as_bool_expr(value), cond.right)
+        left = IRBoolExpr(code, cmp.NOT, outer.condition)
+        guard = IRBoolExpr(code, cmp.OR, left, right)
+        success = outer.false_block if indexed else test.true_block
+        return IRConditional(code, guard, success, test.false_block).adopt(outer, choose, yes, no, test)
+
     def visit_block(self, block: IRBlock) -> None:
         stmts = block.statements
         new_statements: List[IRStatement] = []
@@ -1026,6 +1363,13 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
         i = 0
         while i < len(stmts):
             stmt = stmts[i]
+            if isinstance(stmt, IRAssign) and i + 1 < len(stmts):
+                folded = self._checked_store(stmt, stmts[i + 1])
+                if folded is not None:
+                    new_statements.append(folded)
+                    i += 2
+                    changed = True
+                    continue
             rewritten = self._rewrite(stmts, i) if isinstance(stmt, IRConditional) else None
             if rewritten is None:
                 new_statements.append(stmt)
@@ -1040,6 +1384,186 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
             changed = True
         if changed:
             block.statements = new_statements
+
+
+class IRBranchValueRecovery(_TemporaryUseRecovery):
+    """Recover local expression results after the final temporary inliner."""
+
+    def visit_block(self, block: IRBlock) -> None:
+        out: List[IRStatement] = []
+        for stmt in block.statements:
+            if isinstance(stmt, IRConditional):
+                # The last inliner may have removed a staged field read
+                # between the guards. Retry only the bare nested case.
+                cond = stmt.condition
+                if (
+                    isinstance(cond, IRBoolExpr)
+                    and cond.op == IRBoolExpr.CompareType.GTE
+                    and isinstance(cond.left, IRConst)
+                    and cond.left.const_type == IRConst.ConstType.INT
+                    and isinstance(cond.right, IRField)
+                    and cond.right.get_type().kind.value == Type.Kind.I32.value
+                    and stmt.true_block
+                    and len(stmt.true_block.statements) == 1
+                    and stmt.false_block
+                    and stmt.false_block.statements
+                ):
+                    inner = stmt.true_block.statements[0]
+                    if (
+                        isinstance(inner, IRConditional)
+                        and inner.true_block
+                        and inner.false_block
+                        and IRElseFlattener._first_op(stmt.false_block) is not None
+                        and _ir_structurally_equal(stmt.false_block.statements, inner.true_block.statements)
+                    ):
+                        # The simple arm comparator does not handle a
+                        # nested conditional. Require full tree equality,
+                        # including the source positions of both copies.
+                        inv = IRBoolExpr(self.func.code, IRBoolExpr.CompareType.LT, cond.left, cond.right)
+                        inv.adopt(cond)
+                        either = IRBoolExpr(self.func.code, IRBoolExpr.CompareType.OR, inv, inner.condition)
+                        merged = IRConditional(self.func.code, either, inner.true_block, inner.false_block)
+                        merged.adopt(stmt, inner)
+                        stmt = merged
+                self._array_fallback(stmt)
+            if out and isinstance(out[-1], IRConditional) and isinstance(stmt, IRAssign):
+                if self._join(out[-1], stmt):
+                    stmt.adopt(out.pop())
+            out.append(stmt)
+        block.statements = out
+
+    @staticmethod
+    def _array_fallback(stmt: IRConditional) -> None:
+        # A negated short circuit guarding a computation, with a single
+        # array read as fallback. Preserve operand order under De Morgan.
+        c = stmt.condition
+        cmp = IRBoolExpr.CompareType
+        if not (
+            isinstance(c, IRBoolExpr)
+            and c.op == cmp.AND
+            and isinstance(c.left, IRBoolExpr)
+            and c.left.op == cmp.ISFALSE
+            and isinstance(c.right, IRBoolExpr)
+            and c.right.op == cmp.ISFALSE
+            and isinstance(c.left.left, IRLocal)
+            and isinstance(c.right.left, IRField)
+            and stmt.true_block
+            and stmt.false_block
+            and len(stmt.true_block.statements) > 1
+            and len(stmt.false_block.statements) == 1
+        ):
+            return
+        first = stmt.true_block.statements[0]
+        last = stmt.true_block.statements[-1]
+        fallback = stmt.false_block.statements[0]
+        if not (
+            isinstance(fallback, IRAssign)
+            and isinstance(fallback.target, IRLocal)
+            and isinstance(fallback.expr, IRArrayAccess)
+            and isinstance(first, IRAssign)
+            and isinstance(first.expr, IRArrayAccess)
+            and isinstance(first.expr.array, IRLocal)
+            and first.expr.array == fallback.expr.array
+            and isinstance(first.expr.index, IRConst)
+            and isinstance(fallback.expr.index, IRConst)
+            and first.expr.index.const_type == fallback.expr.index.const_type == IRConst.ConstType.INT
+            and first.expr.index.value == fallback.expr.index.value
+            and isinstance(last, IRAssign)
+            and last.target == fallback.target
+        ):
+            return
+        stmt.condition = IRBoolExpr(
+            c.code,
+            cmp.OR,
+            IRBoolExpr(c.code, cmp.ISTRUE, c.left.left),
+            IRBoolExpr(c.code, cmp.ISTRUE, c.right.left),
+        )
+        stmt.true_block, stmt.false_block = stmt.false_block, stmt.true_block
+
+    def _join(self, branch: IRConditional, use: IRAssign) -> bool:
+        if not (
+            isinstance(use.target, IRLocal)
+            and branch.true_block
+            and branch.false_block
+            and len(branch.true_block.statements) == len(branch.false_block.statements) == 1
+        ):
+            return False
+        yes, no = branch.true_block.statements[0], branch.false_block.statements[0]
+        if not (
+            isinstance(yes, IRAssign)
+            and isinstance(no, IRAssign)
+            and isinstance(yes.target, IRLocal)
+            and yes.target == no.target
+            and re.fullmatch(r"var[0-9]+", yes.target.name)
+        ):
+            return False
+        temp = yes.target
+        c = branch.condition
+        # Keep conversions in their original lazy arms. The only consumer
+        # must be the immediately following copy to another Float.
+        numeric = (
+            use.expr == temp
+            and isinstance(yes.expr, IRCast)
+            and isinstance(no.expr, IRLocal)
+            and temp.get_type().kind.value == Type.Kind.F64.value
+            and use.target.get_type().kind.value == Type.Kind.F64.value
+            and yes.expr.get_type().kind.value == Type.Kind.F64.value
+            and no.expr.get_type().kind.value == Type.Kind.F64.value
+        )
+        receiver = None
+        if not numeric:
+            # Null-preserving string conversion used as a receiver. Descend
+            # only through casts and first arguments of direct calls. A literal
+            # prefix of String.__add__ is the only allowed preceding argument.
+            if not (
+                isinstance(c, IRBoolExpr)
+                and c.op == IRBoolExpr.CompareType.NULL
+                and isinstance(c.left, IRLocal)
+                and isinstance(yes.expr, IRConst)
+                and yes.expr.const_type == IRConst.ConstType.NULL
+                and isinstance(no.expr, IRCall)
+                and self._direct(no.expr, "$Std.string")
+                and no.expr.args == [c.left]
+            ):
+                return False
+            node = use.expr
+            while isinstance(node, IRCast):
+                node = node.expr
+            if not (isinstance(node, IRCall) and self._direct(node, "$Std.parseInt") and len(node.args) == 1):
+                return False
+            concat = node.args[0]
+            if not (
+                isinstance(concat, IRCall)
+                and self._direct(concat, "$String.__add__")
+                and len(concat.args) == 2
+                and isinstance(concat.args[0], IRConst)
+                and concat.args[0].const_type in (IRConst.ConstType.STRING, IRConst.ConstType.GLOBAL_STRING)
+            ):
+                return False
+            receiver = concat.args[1]
+            if not (
+                isinstance(receiver, IRCall)
+                and self._direct(receiver, "String.substr")
+                and receiver.args
+                and receiver.args[0] == temp
+            ):
+                return False
+        if not self._only_refs(temp, 3):
+            return False
+        value = IRTernary(self.func.code, c, yes.expr, no.expr, temp.type)
+        if receiver is None:
+            use.expr = value
+        else:
+            receiver.args[0] = value
+        return True
+
+    def _direct(self, expr: IRExpression, name: str) -> bool:
+        return (
+            isinstance(expr, IRCall)
+            and isinstance(expr.target, IRConst)
+            and isinstance(expr.target.value, Function)
+            and self.func.code.full_func_name(expr.target.value) == name
+        )
 
 
 class IRTernaryRecovery(TraversingIROptimizer):
@@ -2555,6 +3079,8 @@ class IRDefaultArgumentRecovery(IROptimizer):
                 call.args[i] = value.target
             elif isinstance(value, IRConst) and value.const_type == IRConst.ConstType.NULL:
                 call.args[i] = default_arg_value(self.func.code, load)
+                # Keep evidence of omission distinct from an explicit default literal.
+                setattr(call.args[i], "from_omitted_ref", True)
                 omitted.append(i)
                 nulls[i] = value
             elif isinstance(value, IRLocal):
