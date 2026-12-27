@@ -36,7 +36,6 @@ from typing import (
     Tuple,
     TypeVar,
     Union,
-    cast,
 )
 
 T = TypeVar("T", bound="VarInt")  # easier than reimplementing deserialise for each subclass
@@ -52,18 +51,6 @@ from .opcodes import opcodes, simple_calls
 _OPCODE_NAMES = tuple(opcodes)
 _OPCODE_IDS = {name: index for index, name in enumerate(_OPCODE_NAMES)}
 _SIMPLE_CALLS = frozenset(simple_calls)
-
-# Opcode-operand interning. An opcode's operands are small value objects
-# (`Reg(3)`, `VarInt(-2)`, `fIndex(4711)`, ...) and the same values repeat
-# millions of times across a large image — on Dead Cells' hlboot.dat that is
-# ~7M operand objects, over a third of the heap a load costs. None of these
-# classes is ever written to after `deserialise` (the few places that patch an
-# opcode build fresh operands, and `fieldRef.obj`/`Regs.value`/`VarInts.value`
-# are mutable, so those types are deliberately not interned), so the first
-# deserialised instance of each (class, value) can serve every later use.
-# Resolution always goes through the `code` argument, never stored state, so
-# sharing across images is sound.
-_OPERAND_INTERN: Dict[Tuple[type, int], Serialisable] = {}
 
 BUILD_ID_SIZE = 16
 """
@@ -466,22 +453,6 @@ class Reg(ResolvableVarInt):
         return code.types[self.value]
 
 
-T_operand = TypeVar("T_operand", bound="Serialisable")
-
-
-def _intern_operand(operand: T_operand) -> T_operand:
-    """Return the canonical instance for an opcode operand's (class, value).
-
-    Only called on operands straight out of `deserialise`; the classes involved
-    are never mutated afterwards (see `_OPERAND_INTERN`)."""
-    key = (type(operand), operand.value)
-    cached = _OPERAND_INTERN.get(key)
-    if cached is None:
-        _OPERAND_INTERN[key] = operand
-        return operand
-    return cast(T_operand, cached)
-
-
 class InlineBool(Serialisable):
     """
     Inline boolean value.
@@ -518,7 +489,7 @@ class VarInts(Serialisable):
         self.n.deserialise(f)
         _check_count(f, self.n.value)
         for _ in range(self.n.value):
-            self.value.append(_intern_operand(VarInt().deserialise(f)))
+            self.value.append(VarInt().deserialise(f))
         return self
 
     def serialise(self) -> bytes:
@@ -541,7 +512,7 @@ class Regs(Serialisable):
         self.n.deserialise(f)
         _check_count(f, self.n.value)
         for _ in range(self.n.value):
-            self.value.append(_intern_operand(Reg().deserialise(f)))
+            self.value.append(Reg().deserialise(f))
         return self
 
     def serialise(self) -> bytes:
@@ -1618,13 +1589,6 @@ class Native(Serialisable):
         )
 
 
-# Operand classes safe to canonicalise (see `_OPERAND_INTERN`): every one is a
-# plain (class, int/bool) value wrapper after deserialisation. `fieldRef` is
-# excluded because `resolve_obj` caches the owning object on it, and `Regs` /
-# `VarInts` because their `value` lists are mutable.
-_OPERAND_INTERNABLE = frozenset({Reg, VarInt, InlineBool, fIndex, tIndex, gIndex, strRef, intRef, floatRef})
-
-
 class Opcode(Serialisable):
     """
     Represents an opcode.
@@ -1679,8 +1643,7 @@ class Opcode(Serialisable):
                     raise InvalidOpCode(f"Negative reference in {op}.{param}")
             elif sign_check == _SIGN_REGS and any(reg.value < 0 for reg in operand.value):
                 raise InvalidOpCode(f"Negative register in {op}.{param}")
-            if type(operand) in _OPERAND_INTERNABLE:
-                operand = _intern_operand(operand)
+            # Operand wrappers are mutable: each occurrence must be independently editable.
             df[param] = operand
         return self
 
@@ -1980,7 +1943,7 @@ class Function(Serialisable):
         self.nops.deserialise(f)
         _check_count(f, self.nregs.value)
         _check_count(f, self.nops.value)
-        self.regs = [_intern_operand(tIndex().deserialise(f)) for _ in range(self.nregs.value)]
+        self.regs = [tIndex().deserialise(f) for _ in range(self.nregs.value)]
         ops = self.ops = [Opcode().deserialise(f) for _ in range(self.nops.value)]
         self.calls = [op.df["fun"] for op in ops if op.op in _SIMPLE_CALLS and "fun" in op.df]
         if self.version >= 7:
@@ -2219,6 +2182,8 @@ class Bytecode(Serialisable):
         """
         self._findex_map = None
         self._callers_map = None
+        self.__dict__.pop("_string_alloc", None)
+        self.__dict__.pop("_signers", None)
         # The decompiler's global -> enum-constructor map is traced out of the
         # static initializers' opcodes, so mutating functions invalidates it too.
         self._enum_global_map = None
@@ -2256,7 +2221,6 @@ class Bytecode(Serialisable):
         self.invalidate_code_caches()
         self.invalidate_proto_field_cache()
         self._type_index_by_def = None
-        self._signers = {}
         self._plugin_optimizer_classes = None
         self.cached_all = None
 
@@ -2275,6 +2239,10 @@ class Bytecode(Serialisable):
         self._field_map = None
         self._proto_owner_map = None
         self._field_owner_map = None
+        self.__dict__.pop("_type_names", None)
+        self.__dict__.pop("_subclass_memo", None)
+        self.__dict__.pop("_string_alloc", None)
+        self.__dict__.pop("_signers", None)
 
     def _build_proto_field_maps(self) -> None:
         proto_map: Dict[int, "Proto"] = {}

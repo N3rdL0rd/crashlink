@@ -1,6 +1,6 @@
-"""Robustness tests: batch decompile never raises, Bytecode.close() frees
-indexes, and operand interning keeps semantics."""
+"""Batch decompilation, cache invalidation and independent bytecode edits."""
 
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -25,13 +25,8 @@ def test_function_pseudo_never_raises_on_garbage():
     func = next(f for f in code.functions if f.ops)
     # Corrupt the function's type index so IR/signature resolution fails.
     func.type.value = 10**9
-    try:
-        out = function_pseudo(code, func)
-    finally:
-        # Restore is impossible (interned/shared caches aside, type index is
-        # per-function); the image is fixture-scoped per test anyway.
-        pass
-    assert "decompilation failed" in out or "function" in out
+    out = function_pseudo(code, func)
+    assert "decompilation failed" in out
 
 
 def test_pseudo_returns_stub_when_render_fails():
@@ -126,17 +121,27 @@ def test_bytecode_context_manager():
     assert code._search_index is None
 
 
-def test_interned_operands_share_identity():
-    code = _image(ARITH)
-    regs = set()
-    for f in code.functions:
-        for op in f.ops:
-            for v in op.df.values():
-                from crashlink.core import Reg
+def test_opcode_edits_are_local_to_one_operand():
+    from crashlink.core import Opcode, Reg
 
-                if isinstance(v, Reg):
-                    regs.add(id(v))
-        if len(regs) > 50:
-            break
-    # With interning, distinct Reg objects are bounded by register count, not op count.
-    assert len(regs) < 200
+    mov = Opcode("Mov")
+    mov.df = {"dst": Reg(2), "src": Reg(2)}
+    raw = mov.serialise()
+    a = Opcode().deserialise(BytesIO(raw))
+    b = Opcode().deserialise(BytesIO(raw))
+    a.df["dst"].value = 7
+    assert a.df["src"].value == 2
+    assert b.serialise() == raw
+    assert Opcode().deserialise(BytesIO(raw)).df["dst"].value == 2
+
+
+def test_invalidating_code_recomputes_strict_signature():
+    from crashlink.equivalence import signature
+
+    code = _image(CLAZZ)
+    func = next(f for f in code.functions if code.full_func_name(f) == "Clazz.method")
+    before = signature(code, func)
+    assert before
+    func.ops = [func.ops[-1]]
+    code.invalidate_code_caches()
+    assert not before.matches(signature(code, func))

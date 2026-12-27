@@ -269,9 +269,7 @@ def test_wrapper_does_not_narrow_public_array_with_mixed_allocation_lifetimes():
 def test_wrapper_signature_without_backing_installation_does_not_forward_type():
     code, types, backing, wrapper = _array_provenance_fixture()
     shapes = IRLocal("shapes", types["hl.types.ArrayObj"], code)
-    # Operands deserialised from a bytecode are interned value objects; replace
-    # rather than mutate so the shared canonical instance is untouched.
-    wrapper.target.value.ops[1].df["src"] = type(wrapper.target.value.ops[1].df["src"])(1)
+    wrapper.target.value.ops[1].df["src"].value = 1
     block = _block(
         code,
         IRAssign(
