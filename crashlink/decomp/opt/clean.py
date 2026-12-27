@@ -707,7 +707,47 @@ class IRBoolMaterializationCollapser(TraversingIROptimizer):
         block.statements = new_statements
 
 
-class IRShortCircuitValueRecovery(TraversingIROptimizer):
+class _TemporaryUseRecovery(_ReferenceAwareOptimizer):
+    """Prove that removing a temporary won't strand another read or an alias."""
+
+    _mentions: Optional[Dict[Union[str, Tuple[int, Optional[int]]], int]] = None
+
+    def optimize(self) -> None:
+        super().optimize()
+        self._mentions = None
+
+    def _only_refs(self, local: IRLocal, count: int) -> bool:
+        if (
+            local.reg_idx is None
+            or not re.fullmatch(r"var[0-9]+", local.name)
+            or self._is_address_taken(local)
+        ):
+            return False
+        if self._mentions is None:
+            # These passes only remove uses. Index the function once, counting each
+            # path into a shared expression, not just its first incoming edge. Four
+            # visits suffice: no pattern accepts more than three occurrences.
+            mentions: Dict[Union[str, Tuple[int, Optional[int]]], int] = {}
+            visits: Dict[int, int] = {}
+            pending: List[IRStatement] = [self.func.block]
+            while pending:
+                item = pending.pop()
+                if isinstance(item, IRLocal):
+                    mentions[item.name] = mentions.get(item.name, 0) + 1
+                    if item.reg_idx is not None:
+                        key = item.reg_idx, item.web
+                        mentions[key] = mentions.get(key, 0) + 1
+                    continue
+                seen = visits.get(id(item), 0)
+                if seen == 4:
+                    continue
+                visits[id(item)] = seen + 1
+                pending.extend(item.get_children())
+            self._mentions = mentions
+        return self._mentions.get(local.name) == self._mentions.get((local.reg_idx, local.web)) == count
+
+
+class IRShortCircuitValueRecovery(_TemporaryUseRecovery):
     """
     Recovers `&&` and `||` used as values. HL lowers `v = a && b` to
     `if (a) { v = b; } else { v = false; }`, and `return a || b` to a branch
@@ -774,6 +814,99 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
             return None
         return const, value
 
+    def _rewrite(self, stmts: List[IRStatement], i: int) -> Optional[Tuple[IRStatement, int]]:
+        """The statement replacing `stmts[i]` and how many statements it spans."""
+        stmt = stmts[i]
+        assert isinstance(stmt, IRConditional)
+        compared = self._guarded_comparison(stmt)
+        if compared is not None:
+            return compared, 1
+        recovered = self._shared_guard(stmt)
+        if recovered is not None:
+            return recovered, 1
+        code = self.func.code
+        t, f = self._single(stmt.true_block), self._single(stmt.false_block)
+        nxt = stmts[i + 1] if i + 1 < len(stmts) else None
+        if t is None:
+            return None
+        for const_on_true, const_arm, value_arm, const_block, value_block in (
+            (True, t, f, stmt.true_block, stmt.false_block),
+            (False, f, t, stmt.false_block, stmt.true_block),
+        ):
+            if const_arm is None or value_arm is None or not self._const_after(const_block, value_block):
+                continue
+            pair = self._value_arm(value_arm, const_arm)
+            if pair is not None:
+                # `if (c) { v = b; } else { v = K; }`, or the same with returns.
+                # When HL materialised a Boolean before testing it, a ternary
+                # retains that boundary. An OR would jump directly to the arm.
+                if (
+                    isinstance(value_arm, IRAssign)
+                    and isinstance(value_arm.target, IRLocal)
+                    and re.fullmatch(r"var[0-9]+", value_arm.target.name)
+                    and not const_on_true
+                    and pair[0]
+                    and isinstance(stmt.condition, IRBoolExpr)
+                    and stmt.condition.op == IRBoolExpr.CompareType.AND
+                    and isinstance(nxt, IRConditional)
+                    and self._tests_first(nxt.condition, value_arm.target)
+                    and isinstance(const_arm, IRAssign)
+                ):
+                    value = IRTernary(code, stmt.condition, pair[1], const_arm.expr, value_arm.target.type)
+                    return IRAssign(code, value_arm.target, value), 1
+                combined = self._combine(stmt.condition, const_on_true, pair[0], pair[1])
+                if isinstance(value_arm, IRReturn):
+                    return IRReturn(code, combined), 1
+                assert isinstance(value_arm, IRAssign)
+                return IRAssign(code, value_arm.target, combined), 1
+            if (
+                isinstance(const_arm, IRReturn)
+                and isinstance(value_arm, IRAssign)
+                and isinstance(value_arm.target, IRLocal)
+                and isinstance(nxt, IRReturn)
+                and nxt.value == value_arm.target
+                and isinstance(value_arm.expr, IRExpression)
+                and self._is_bool(value_arm.expr)
+                and (const := self._bool_const(const_arm.value)) is not None
+            ):
+                # `if (c) { v = b; } else { return K; } return v;`
+                return IRAssign(
+                    code,
+                    value_arm.target,
+                    self._combine(stmt.condition, const_on_true, const, value_arm.expr),
+                ), 1
+        if (
+            isinstance(t, IRReturn)
+            and (const := self._bool_const(t.value)) is not None
+            and not (stmt.false_block and stmt.false_block.statements)
+            and nxt is not None
+        ):
+            # Flattened: `if (c) { return K; } return b;` or `... v = b; return v;`
+            after = stmts[i + 2] if i + 2 < len(stmts) else None
+            if isinstance(nxt, IRReturn) and nxt.value is not None:
+                value, span, rebuilt = nxt.value, 2, None
+            elif (
+                isinstance(nxt, IRAssign)
+                and isinstance(nxt.target, IRLocal)
+                and isinstance(after, IRReturn)
+                and after.value == nxt.target
+                and isinstance(nxt.expr, IRExpression)
+            ):
+                value, span, rebuilt = nxt.expr, 2, nxt.target
+            else:
+                return None
+            if self._bool_const(value) is not None or not self._is_bool(value):
+                return None
+            value_part = IRBlock(code)
+            value_part.statements = [nxt]
+            if not self._const_after(stmt.true_block, value_part):
+                return None
+            combined = self._combine(stmt.condition, True, const, value)
+            if rebuilt is None:
+                return IRReturn(code, combined), span
+            return IRAssign(code, rebuilt, combined), span
+        return None
+
     @staticmethod
     def _tests_first(cond: Optional[IRExpression], target: IRLocal) -> bool:
         """The first operand of a short-circuit conjunction runs unconditionally."""
@@ -782,26 +915,6 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
         return (
             isinstance(cond, IRBoolExpr) and cond.op == IRBoolExpr.CompareType.ISTRUE and cond.left == target
         )
-
-    def _only_refs(self, local: IRLocal, count: int) -> bool:
-        if local.reg_idx is None or not re.fullmatch(r"var[0-9]+", local.name):
-            return False
-        todo: List[IRStatement] = [self.func.block]
-        seen: Set[int] = set()
-        while todo:
-            item = todo.pop()
-            if not isinstance(item, IRLocal):
-                if id(item) in seen:
-                    continue
-                seen.add(id(item))
-            if isinstance(item, IRLocal):
-                if item == local or item.same_register(local):
-                    count -= 1
-                    if count < 0:
-                        return False
-            else:
-                todo.extend(item.get_children())
-        return count == 0
 
     def _indexed_test(self, block: Optional[IRBlock]) -> Optional[IRStatement]:
         """Undo array lowering residue before looking for a shared guard.
@@ -1059,22 +1172,7 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
                 return None
         if IRElseFlattener._first_op(outer.false_block) is None:
             return None
-        # Removing both writes is legal only if the test is the sole reader.
-        # Count edges to locals before deduplicating shared subtrees.
-        pending: List[IRStatement] = [self.func.block]
-        seen: Set[int] = set()
-        refs = 0
-        while pending:
-            node = pending.pop()
-            if isinstance(node, IRLocal):
-                if node == temp:
-                    refs += 1
-                continue
-            if id(node) in seen:
-                continue
-            seen.add(id(node))
-            pending.extend(node.get_children())
-        if refs != 3:
+        if not self._only_refs(temp, 3):
             return None
         code = self.func.code
         value = IRTernary(code, choose.condition, yes.expr, no.expr, temp.type)
@@ -1083,99 +1181,6 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
         guard = IRBoolExpr(code, cmp.OR, left, right)
         success = outer.false_block if indexed else test.true_block
         return IRConditional(code, guard, success, test.false_block).adopt(outer, choose, yes, no, test)
-
-    def _rewrite(self, stmts: List[IRStatement], i: int) -> Optional[Tuple[IRStatement, int]]:
-        """The statement replacing `stmts[i]` and how many statements it spans."""
-        stmt = stmts[i]
-        assert isinstance(stmt, IRConditional)
-        compared = self._guarded_comparison(stmt)
-        if compared is not None:
-            return compared, 1
-        recovered = self._shared_guard(stmt)
-        if recovered is not None:
-            return recovered, 1
-        code = self.func.code
-        t, f = self._single(stmt.true_block), self._single(stmt.false_block)
-        nxt = stmts[i + 1] if i + 1 < len(stmts) else None
-        if t is None:
-            return None
-        for const_on_true, const_arm, value_arm, const_block, value_block in (
-            (True, t, f, stmt.true_block, stmt.false_block),
-            (False, f, t, stmt.false_block, stmt.true_block),
-        ):
-            if const_arm is None or value_arm is None or not self._const_after(const_block, value_block):
-                continue
-            pair = self._value_arm(value_arm, const_arm)
-            if pair is not None:
-                # `if (c) { v = b; } else { v = K; }`, or the same with returns.
-                # When HL materialised a Boolean before testing it, a ternary
-                # retains that boundary. An OR would jump directly to the arm.
-                if (
-                    isinstance(value_arm, IRAssign)
-                    and isinstance(value_arm.target, IRLocal)
-                    and re.fullmatch(r"var[0-9]+", value_arm.target.name)
-                    and not const_on_true
-                    and pair[0]
-                    and isinstance(stmt.condition, IRBoolExpr)
-                    and stmt.condition.op == IRBoolExpr.CompareType.AND
-                    and isinstance(nxt, IRConditional)
-                    and self._tests_first(nxt.condition, value_arm.target)
-                    and isinstance(const_arm, IRAssign)
-                ):
-                    value = IRTernary(code, stmt.condition, pair[1], const_arm.expr, value_arm.target.type)
-                    return IRAssign(code, value_arm.target, value), 1
-                combined = self._combine(stmt.condition, const_on_true, pair[0], pair[1])
-                if isinstance(value_arm, IRReturn):
-                    return IRReturn(code, combined), 1
-                assert isinstance(value_arm, IRAssign)
-                return IRAssign(code, value_arm.target, combined), 1
-            if (
-                isinstance(const_arm, IRReturn)
-                and isinstance(value_arm, IRAssign)
-                and isinstance(value_arm.target, IRLocal)
-                and isinstance(nxt, IRReturn)
-                and nxt.value == value_arm.target
-                and isinstance(value_arm.expr, IRExpression)
-                and self._is_bool(value_arm.expr)
-                and (const := self._bool_const(const_arm.value)) is not None
-            ):
-                # `if (c) { v = b; } else { return K; } return v;`
-                return IRAssign(
-                    code,
-                    value_arm.target,
-                    self._combine(stmt.condition, const_on_true, const, value_arm.expr),
-                ), 1
-        if (
-            isinstance(t, IRReturn)
-            and (const := self._bool_const(t.value)) is not None
-            and not (stmt.false_block and stmt.false_block.statements)
-            and nxt is not None
-        ):
-            # Flattened: `if (c) { return K; } return b;` or `... v = b; return v;`
-            after = stmts[i + 2] if i + 2 < len(stmts) else None
-            if isinstance(nxt, IRReturn) and nxt.value is not None:
-                value, span, rebuilt = nxt.value, 2, None
-            elif (
-                isinstance(nxt, IRAssign)
-                and isinstance(nxt.target, IRLocal)
-                and isinstance(after, IRReturn)
-                and after.value == nxt.target
-                and isinstance(nxt.expr, IRExpression)
-            ):
-                value, span, rebuilt = nxt.expr, 2, nxt.target
-            else:
-                return None
-            if self._bool_const(value) is not None or not self._is_bool(value):
-                return None
-            value_part = IRBlock(code)
-            value_part.statements = [nxt]
-            if not self._const_after(stmt.true_block, value_part):
-                return None
-            combined = self._combine(stmt.condition, True, const, value)
-            if rebuilt is None:
-                return IRReturn(code, combined), span
-            return IRAssign(code, rebuilt, combined), span
-        return None
 
     def visit_block(self, block: IRBlock) -> None:
         stmts = block.statements
@@ -1207,7 +1212,7 @@ class IRShortCircuitValueRecovery(TraversingIROptimizer):
             block.statements = new_statements
 
 
-class IRBranchValueRecovery(TraversingIROptimizer):
+class IRBranchValueRecovery(_TemporaryUseRecovery):
     """Recover local expression results after the final temporary inliner."""
 
     def visit_block(self, block: IRBlock) -> None:
@@ -1234,7 +1239,7 @@ class IRBranchValueRecovery(TraversingIROptimizer):
                         isinstance(inner, IRConditional)
                         and inner.true_block
                         and inner.false_block
-                        and _origin_ops(stmt.false_block.statements)
+                        and IRElseFlattener._first_op(stmt.false_block) is not None
                         and _ir_structurally_equal(stmt.false_block.statements, inner.true_block.statements)
                     ):
                         # The simple arm comparator does not handle a
@@ -1369,7 +1374,7 @@ class IRBranchValueRecovery(TraversingIROptimizer):
                 and receiver.args[0] == temp
             ):
                 return False
-        if _count_mentions(self.func.block, temp) != 3:
+        if not self._only_refs(temp, 3):
             return False
         value = IRTernary(self.func.code, c, yes.expr, no.expr, temp.type)
         if receiver is None:

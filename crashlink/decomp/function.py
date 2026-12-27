@@ -850,6 +850,7 @@ class IRFunction:
         keeps a single local.
         """
         self._web_of_def: Dict[int, int] = {}
+        self._escaping_refs: Dict[int, List[int]] = {}
         self._web_locals: Dict[int, IRLocal] = {}
         self._web_names: Dict[int, int] = {}
         self._web_numbers: Set[int] = set()
@@ -889,7 +890,9 @@ class IRFunction:
                 # An out-parameter is only written through during the call itself,
                 # which reaching definitions already attribute to the right web.
                 if not out_param(i):
-                    eligible.discard(op.df["src"].value)
+                    source = op.df["src"].value
+                    self._escaping_refs.setdefault(source, []).append(i)
+                    eligible.discard(source)
             elif op.op == "Trap":
                 # The exception register belongs to the catch (lifted separately).
                 eligible.discard(op.df["exc"].value)
@@ -2865,6 +2868,17 @@ class IRFunction:
         callee = call.df["fun"].resolve(self.code)
         if not isinstance(callee, Function) or disasm.is_static(self.code, callee):
             return None
+        # Only an instance call checks its receiver before evaluating the arguments.
+        # Unbound functions are not marked static either.
+        owner = self.code.get_proto_owner(callee.findex.value)
+        signature = callee.type.resolve(self.code).definition
+        if (
+            owner is None
+            or not isinstance(signature, Fun)
+            or not signature.args
+            or signature.args[0].resolve(self.code).definition is not owner
+        ):
+            return None
         args = (
             [r.value for r in call.df["args"].value]
             if call.op == "CallN"
@@ -2905,6 +2919,19 @@ class IRFunction:
             return None
         writes = {o.df["dst"].value for n in region for o in n.ops if "dst" in o.df}
         if base in writes or any(self._register_live_at(n, reg) for n in (shared, other) for reg in writes):
+            return None
+        # Normal exits miss reads through escaped references and by a handler
+        # after a throwing field access or call. Only the default-argument refs
+        # proved above can be discarded along with the diamond.
+        if any(
+            not join.base_offset <= idx < join.base_offset + len(join.ops)
+            for reg in writes
+            for idx in self._escaping_refs.get(reg, ())
+        ):
+            return None
+        if self._trap_depth and any(
+            self._op_id_to_idx[id(o)] not in self._web_of_def for n in region for o in n.ops if "dst" in o.df
+        ):
             return None
 
         saved = self.locals.copy(), self._new_defined_regs.copy()
