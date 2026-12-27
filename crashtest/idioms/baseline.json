@@ -2,7 +2,7 @@
  "versions": {
   "4.0.5": {
    "haxe": "4.0.5",
-   "runtime": "/home/nerd/code/hlmod/dist/linux/hl",
+   "runtime": "hl",
    "idioms": [
     {
      "slug": "ArrayBool",
@@ -2978,7 +2978,7 @@
   },
   "4.3.7": {
    "haxe": "4.3.7",
-   "runtime": "/home/nerd/code/hlmod/dist/linux/hl",
+   "runtime": "hl",
    "idioms": [
     {
      "slug": "ArrayBool",

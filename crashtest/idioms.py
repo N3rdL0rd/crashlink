@@ -40,7 +40,6 @@ IDIOMS_DIR = Path(__file__).resolve().parent / "idioms"
 BASELINE_PATH = IDIOMS_DIR / "baseline.json"
 
 _HAXE_TIMEOUT = 60.0
-_CASE_TIMEOUT = 180.0
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +75,8 @@ def resolve_haxe(spec: Optional[str] = None) -> Optional[HaxeTool]:
     candidates: List[Tuple[str, Dict[str, str]]] = []
     if spec:
         p = Path(spec).expanduser()
+        if p.exists():
+            p = p.resolve()
         if p.is_dir():
             binary = p / "haxe"
             env = {}
@@ -99,6 +100,8 @@ def resolve_haxe(spec: Optional[str] = None) -> Optional[HaxeTool]:
                 env=_haxe_env(HaxeTool(argv0, env, "", (0, 0))),
             )
         except (OSError, subprocess.TimeoutExpired):
+            continue
+        if out.returncode or not (out.stdout or out.stderr).strip():
             continue
         version = (out.stdout or out.stderr).strip().splitlines()[0].strip()
         m = re.search(r"(\d+)\.(\d+)", version)
@@ -328,7 +331,7 @@ def evaluate_idiom(
         # behaviour first: it is the ground truth the opcode metrics support.
         if runtime:
             try:
-                comp = compare_programs(orig_hl, recomp_hl, idiom.class_name, timeout=10.0)
+                comp = compare_programs(orig_hl, recomp_hl, idiom.class_name, timeout=10.0, runtime=runtime)
                 result.behavior = comp.passed
                 if not comp.passed:
                     result.behavior_error = comp.error or "behavior differs"
@@ -394,12 +397,11 @@ def run_corpus(
         tool = resolve_haxe()
         if tool is None:
             raise RuntimeError("no haxe compiler found (set --haxe or PATH)")
-    if runtime is None:
-        runtime = resolve_hl_runtime()
     if jobs <= 0:
         jobs = min(8, os.cpu_count() or 4)
     if work_root is None:
-        work_root = Path(tempfile.mkdtemp(prefix="crashtest-idioms-"))
+        with tempfile.TemporaryDirectory(prefix="crashtest-idioms-") as tmp:
+            return run_corpus(idioms, tool, jobs, root, runtime, Path(tmp))
     work_root.mkdir(parents=True, exist_ok=True)
 
     # `project.export` takes the compiler's feature level: `??` needs 4.3,
@@ -477,7 +479,6 @@ def report_json(results: List[IdiomResult], tool: HaxeTool, runtime: Optional[st
 # Fields whose improvement counts as progress; a True->False or decrease is a
 # regression. `behavior` is tri-state: only True->False regresses.
 _REGRESS_FIELDS = ("compile_ok", "decompile_ok", "recompile_ok")
-_COUNT_FIELDS = ("functions", "exact", "equivalent_count", "missing")
 
 
 def regressions(current: List[IdiomResult], baseline: List[IdiomResult]) -> List[str]:
@@ -503,16 +504,15 @@ def regressions(current: List[IdiomResult], baseline: List[IdiomResult]) -> List
                 problems.append(f"{r.slug}: {f} dropped {getattr(b, f)} -> {getattr(r, f)}")
         if r.missing > b.missing:
             problems.append(f"{r.slug}: missing functions {b.missing} -> {r.missing}")
-    for slug in base:
-        if slug not in {r.slug for r in current}:
-            problems.append(f"{slug}: idiom removed from corpus")
+    for slug in sorted(base.keys() - {r.slug for r in current}):
+        problems.append(f"{slug}: idiom removed from corpus")
     return problems
 
 
 def load_baseline(path: Path = BASELINE_PATH) -> Dict[str, Any]:
     if not path.is_file():
         return {}
-    return json.loads(path.read_text())
+    return json.loads(path.read_bytes())
 
 
 def baseline_results(data: Dict[str, Any], version: Optional[str] = None) -> List[IdiomResult]:
@@ -520,7 +520,7 @@ def baseline_results(data: Dict[str, Any], version: Optional[str] = None) -> Lis
     versions = data.get("versions", {})
     if version and version in versions:
         return [IdiomResult.from_json(d) for d in versions[version]["idioms"]]
-    if len(versions) == 1:
+    if version is None and len(versions) == 1:
         return [IdiomResult.from_json(d) for d in next(iter(versions.values()))["idioms"]]
     return []
 
@@ -535,10 +535,10 @@ def save_baseline(
     versions = data.setdefault("versions", {})
     versions[tool.version] = {
         "haxe": tool.version,
-        "runtime": runtime,
+        "runtime": Path(runtime).name if runtime else None,
         "idioms": [r.to_json() for r in results],
     }
-    path.write_text(json.dumps(data, indent=1) + "\n")
+    path.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -552,8 +552,9 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--filter", "-k", help="only idioms whose slug contains this")
     p.add_argument("--list", action="store_true", help="list idioms and exit")
     p.add_argument("--out", type=Path, help="write the JSON report here")
-    p.add_argument("--check", action="store_true", help="exit 1 on regression vs baseline")
-    p.add_argument("--update-baseline", action="store_true", help="record results as the baseline")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="exit 1 on regression vs baseline")
+    mode.add_argument("--update-baseline", action="store_true", help="record results as the baseline")
     p.add_argument("--baseline", type=Path, default=BASELINE_PATH)
     p.add_argument("--no-runtime", action="store_true", help="skip HashLink behaviour checks")
 
@@ -562,6 +563,9 @@ def main(args: argparse.Namespace) -> int:
     idioms = discover_idioms()
     if args.filter:
         idioms = [i for i in idioms if args.filter in i.slug]
+    if not idioms or (args.filter and args.update_baseline):
+        print("Select at least one idiom; baseline updates require the entire corpus", file=sys.stderr)
+        return 2
     if args.list:
         for i in idioms:
             print(f"{i.slug:40} {i.rel}  main={i.main}")
@@ -591,6 +595,8 @@ def main(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        if args.filter:
+            base = [r for r in base if args.filter in r.slug]
         problems = regressions(results, base)
         if problems:
             print("\nREGRESSIONS vs baseline:")
