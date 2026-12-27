@@ -157,16 +157,17 @@ def render(built: Built, limit: int = 0) -> str:
     names: Dict[int, str] = {}
     order: List[Node] = []
 
-    def visit(node: Node) -> None:
-        node = g.find(node)
-        if node.kind == "lazy":
-            raise Unsupported("an object that was never emitted")
-        if node.id in names:
-            return
-        names[node.id] = f"v{len(order)}"
-        order.append(node)
-        for a in node.args:
-            visit(a)
+    def visit(root: Node) -> None:
+        stack = [root]
+        while stack:
+            node = g.find(stack.pop())
+            if node.kind == "lazy":
+                raise Unsupported("an object that was never emitted")
+            if node.id in names:
+                continue
+            names[node.id] = f"v{len(order)}"
+            order.append(node)
+            stack.extend(reversed(node.args))
 
     for b in range(len(built.lifted.blocks)):
         if built.exit_mem[b] is not None:
@@ -184,22 +185,10 @@ def render(built: Built, limit: int = 0) -> str:
     lines: List[str] = []
     for i, node in enumerate(order):
         name = f"v{i}"
-        if node.kind in (
-            "int",
-            "str",
-            "float",
-            "null",
-            "param",
-            "global",
-            "type",
-            "entrymem",
-            "excmem",
-            "exc",
-            "undef",
-        ):
-            lines.append(f"  {name} = {atom(node)}")
-        elif node.kind == "phi":
+        if node.kind == "phi":
             lines.append(f"  {name} = phi[b{node.block}:{node.ty}]({', '.join(show(a) for a in node.args)})")
+        elif not node.args:
+            lines.append(f"  {name} = {atom(node)}")
         else:
             lines.append(f"  {name} = {atom(node)}({', '.join(show(a) for a in node.args)})")
     for b, block in enumerate(built.lifted.blocks):

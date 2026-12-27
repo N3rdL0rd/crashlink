@@ -21,23 +21,22 @@ from __future__ import annotations
 import struct
 from typing import Dict, List, Optional, Set, Tuple
 
-from .build import Graph, Node
+from .build import ARITH, Builder, Graph, Node, _wrap
 from .lift import Term
 
-# A constant is a tagged tuple: ("i", desc, int), ("f", desc, float), ("s", text),
-# ("b", bytes), ("n",) for null, ("t", index) for a type object, ("p",) for a position marker.
+# Store floats by spelling so NaNs converge and opposite signed zeros stay distinct
+# at a phi. Compare them as numbers only when evaluating a predicate.
 Const = Tuple[object, ...]
 
 _INT_DESCS = {"I32": 32, "I64": 64, "U8": 8, "U16": 16, "Bool": 1}
 _FLOAT_DESCS = {"F32", "F64"}
-_ARITH = {"Add", "Sub", "Mul", "SDiv", "UDiv", "SMod", "UMod", "Shl", "SShr", "UShr", "And", "Or", "Xor"}
-_SHIFT = {"Shl", "SShr", "UShr"}
 _FLOAT_ARITH = {"Add", "Sub", "Mul", "SDiv", "Neg"}
 
 
-def _wrap(value: int, width: int) -> int:
-    value &= (1 << width) - 1
-    return value - (1 << width) if value >> (width - 1) else value
+def _float_const(desc: object, value: float) -> Const:
+    if desc == "F32":
+        value = struct.unpack("f", struct.pack("f", value))[0]
+    return ("f", desc, repr(value))
 
 
 def _leaf_const(node: Node) -> Optional[Const]:
@@ -48,20 +47,11 @@ def _leaf_const(node: Node) -> Optional[Const]:
             return ("i", desc, value)
     elif kind == "float":
         desc, text = node.attrs
-        try:
-            return ("f", desc, float(str(text)))
-        except ValueError:
-            return None
-    elif kind == "str":
-        return ("s", str(node.attrs[0]))
+        return _float_const(desc, float(str(text)))
     elif kind == "null":
         return ("n",)
-    elif kind == "bytes":
-        return ("b", node.attrs[0])
-    elif kind == "type":
-        return ("t", node.attrs[0])
-    elif kind == "position":
-        return ("p",)
+    # A string, bytes or type node can prove non-nullness, but its canonical
+    # spelling does not tell us whether two references are the same pointer.
     return None
 
 
@@ -70,54 +60,13 @@ def _int_width(desc: object) -> Optional[int]:
 
 
 def _eval_arith(name: str, desc: object, args: List[Const]) -> Optional[Const]:
-    """Constant-fold one pure integer node; mirrors `Builder.arith`/`Builder._fold`."""
-    if len(args) != 2 and name != "Neg":
-        return None
-    if any(a[0] != "i" for a in args):
-        return None
+    # Match the builder's signed-width arithmetic. A U8/U16 result with its high
+    # bit set is positive, not a sign-extended negative value.
     width = _int_width(desc)
-    if width is None:
+    if width not in (32, 64) or any(a[0] != "i" for a in args):
         return None
-    if name == "Neg":
-        return ("i", desc, _wrap(-args[0][2], width))  # type: ignore[index]
-    a, b = args[0], args[1]
-    x, y = a[2], b[2]  # type: ignore[index]
-    mask = (1 << width) - 1
-    xu, yu = x & mask, y & mask
-    if name == "Add":
-        return ("i", desc, _wrap(x + y, width))
-    if name == "Sub":
-        return ("i", desc, _wrap(x - y, width))
-    if name == "Mul":
-        return ("i", desc, _wrap(x * y, width))
-    if name == "And":
-        return ("i", desc, _wrap(xu & yu, width))
-    if name == "Or":
-        return ("i", desc, _wrap(xu | yu, width))
-    if name == "Xor":
-        return ("i", desc, _wrap(xu ^ yu, width))
-    if name in ("UDiv", "UMod"):
-        if yu == 0:
-            return ("i", desc, 0)
-        return ("i", desc, _wrap(xu // yu if name == "UDiv" else xu % yu, width))
-    if name in ("SDiv", "SMod"):
-        if y == 0:
-            return ("i", desc, 0)
-        if y == -1:
-            return ("i", desc, _wrap(x * y, width) if name == "SDiv" else 0)
-        q = abs(x) // abs(y) * (1 if (x < 0) == (y < 0) else -1)
-        return ("i", desc, _wrap(q if name == "SDiv" else x - q * y, width))
-    if name in _SHIFT:
-        if not 0 <= y < width:
-            return None
-        if name == "Shl":
-            return ("i", desc, _wrap(x << y, width))
-        if name == "SShr":
-            return ("i", desc, _wrap(x >> y, width))
-        return ("i", desc, _wrap(xu >> y, width))
-    if name == "Not":
-        return ("i", desc, 0 if x else 1)
-    return None
+    value = Builder._fold(name, args[0][2], args[1][2], width)
+    return None if value is None else ("i", desc, value)
 
 
 def _eval_float(name: str, desc: object, args: List[Const]) -> Optional[Const]:
@@ -125,7 +74,7 @@ def _eval_float(name: str, desc: object, args: List[Const]) -> Optional[Const]:
     if desc not in _FLOAT_DESCS or any(a[0] != "f" for a in args):
         return None
     try:
-        vals = [a[2] for a in args]  # type: ignore[index]
+        vals = [float(str(a[2])) for a in args]
         if name == "Neg":
             value = -vals[0]
         elif name == "Add":
@@ -140,12 +89,7 @@ def _eval_float(name: str, desc: object, args: List[Const]) -> Optional[Const]:
             return None
     except (ZeroDivisionError, OverflowError):
         return None
-    if desc == "F32":
-        value = struct.unpack("f", struct.pack("f", value))[0]
-    return ("f", desc, float(value))
-
-
-_NULLABLE_CONSTS = frozenset({"n"})
+    return _float_const(desc, value)
 
 
 def _eval_pred(
@@ -168,7 +112,7 @@ def _eval_pred(
         if v[0] == "i":
             return v[2] != 0  # type: ignore[index]
         if v[0] == "f":
-            return v[2] != 0.0  # type: ignore[index]
+            return float(str(v[2])) != 0.0
         return None
     if pred == "null":
         c = operands[0]
@@ -201,7 +145,7 @@ def _eval_pred(
         a, b = operands[0], operands[1]
         assert a is not None and b is not None
         if a[0] == "f" and b[0] == "f":
-            x, y = a[2], b[2]  # type: ignore[index]
+            x, y = float(str(a[2])), float(str(b[2]))
             return x < y if pred == "lt" else x <= y
         return None
     # ugt e and anything unrecognised stays undecided.
@@ -211,14 +155,11 @@ def _eval_pred(
 def _const_eq(a: Const, b: Const) -> Optional[bool]:
     if a[0] == "n" or b[0] == "n":
         return a[0] == "n" and b[0] == "n"
-    if a[0] != b[0]:
-        return False
-    if a[0] == "i":
-        return a[2] == b[2]  # type: ignore[index]
-    if a[0] == "f":
-        x, y = a[2], b[2]  # type: ignore[index]
-        return x == y  # NaN != NaN, matching IEEE
-    return a == b
+    if a[0] == b[0] == "i":
+        return a[2] == b[2]
+    if a[0] == b[0] == "f":
+        return float(str(a[2])) == float(str(b[2]))
+    return None
 
 
 def _eval_pure(node: Node, args: List[Const]) -> Optional[Const]:
@@ -230,10 +171,10 @@ def _eval_pure(node: Node, args: List[Const]) -> Optional[Const]:
         if a[0] != "i":
             return None
         return ("i", a[1], 0 if a[2] else 1)
-    if kind in _ARITH:
-        return _eval_arith(kind, desc, args)
-    if kind in _FLOAT_ARITH:
+    if desc in _FLOAT_DESCS and kind in _FLOAT_ARITH:
         return _eval_float(kind, desc, args)
+    if kind in ARITH:
+        return _eval_arith(kind, desc, args)
     if kind == "lin":
         # attrs = (desc, base, coeffs); args are the atoms
         _desc, base, coeffs = node.attrs
@@ -421,16 +362,15 @@ class Canon:
         # ops list means end-of-block state equals entry state, so the predecessor can take
         # the successor's terminator directly and the block disappears. This removes the
         # single-predecessor `-> jump`/cond shells a differently-laid-out spelling leaves.
-        preds_count: Dict[int, int] = {}
-        for b in range(n):
-            for s in lifted.blocks[b].term.succs:
-                preds_count[s] = preds_count.get(s, 0) + 1
+        # Track which old block supplied each outgoing edge. A newly single-entry
+        # join must first have its phis pruned; merge it on the following pass.
+        origin = list(range(n))
         for b in range(n):
             block = lifted.blocks[b]
             if block.term.kind != "jump" or len(block.term.succs) != 1:
                 continue
             t = block.term.succs[0]
-            if t == b or t == 0 or preds_count.get(t, 0) != 1:
+            if t == b or t == 0 or len(self.builder.preds[t]) != 1:
                 continue
             nxt = lifted.blocks[t]
             if nxt.ops or nxt.ends_trap or nxt.term.kind == "trap":
@@ -441,56 +381,28 @@ class Canon:
             block.ends_trap = nxt.ends_trap
             # The old jump had no operand nodes; the adopted terminator's operands are the
             # ones recorded for t.
-            self.builder.term_nodes[b] = list(self.builder.term_nodes[t])
+            self.builder.term_nodes[b] = self.builder.term_nodes[t]
+            origin[b] = origin[t]
             changed = True
-        # Reachable set over the updated successors.
-        succs = [list(lifted.blocks[b].term.succs) for b in range(n)]
-        live = {0}
-        stack = [0]
-        while stack:
-            cur = stack.pop()
-            for s in succs[cur]:
-                if s not in live:
-                    live.add(s)
-                    stack.append(s)
-        if len(live) != n:
-            changed = True
-        if not changed:
-            return False
-        self._rebuild(live)
-        return True
+        if changed:
+            self._rebuild(origin)
+        return changed
 
-    def _rebuild(self, live: Set[int]) -> None:
-        """Remove dead blocks, re-align phi operands to live predecessors in canonical order,
-        and renumber blocks by a canonical DFS from the entry."""
-        g = self.g
+    def _rebuild(self, origin: List[int]) -> None:
+        """Remove dead blocks and realign phi inputs to the surviving incoming edges."""
         lifted = self.lifted
-        old_preds = self.builder.preds  # per old block: [-1]+preds for block 0, else preds
-        # Snapshot each live phi's operands keyed by the predecessor they belong to.
-        argmaps: Dict[int, Optional[Dict[int, object]]] = {}
-        for node in g.nodes:
-            if node.kind != "phi":
-                continue
-            b = node.block
-            if b not in live or not node.args:
-                continue
-            preds = old_preds[b] if 0 <= b < len(old_preds) else []
-            if len(preds) != len(node.args):
-                argmaps[node.id] = None
-                continue
-            argmaps[node.id] = dict(zip(preds, node.args))
         # Canonical DFS order over live blocks, successors in term order.
         order: List[int] = []
         seen: Set[int] = set()
         stack = [0]
         while stack:
             cur = stack.pop()
-            if cur in seen or cur not in live:
+            if cur in seen:
                 continue
             seen.add(cur)
             order.append(cur)
             for s in reversed(lifted.blocks[cur].term.succs):
-                if s in live and s not in seen:
+                if s not in seen:
                     stack.append(s)
         new_id = {old: i for i, old in enumerate(order)}
         blocks = [lifted.blocks[old] for old in order]
@@ -509,29 +421,23 @@ class Canon:
             for s in block.term.succs:
                 if i not in preds_list[s]:
                     preds_list[s].append(i)
-        lifted.preds = [sorted(p) for p in preds_list]
-        # Re-thread phi operands: for each phi, emit args in the order of its (new) preds.
-        for node in g.nodes:
+        lifted.preds = preds_list
+        # Phi arguments are indexed by the OLD predecessors, not the new DFS
+        # numbers. Translate through both renumbering and terminator forwarding.
+        positions: Dict[int, List[int]] = {}
+        for node in self.g.nodes:
             if node.kind != "phi":
                 continue
-            old_b = node.block
-            if old_b not in new_id:
+            old = node.block
+            node.block = new_id.get(old, -1)
+            if node.block == -1:
                 continue
-            node.block = new_id[old_b]
-            amap = argmaps.get(node.id)
-            if amap is None:
-                continue
-            new_preds = ([-1] + lifted.preds[node.block]) if node.block == 0 else lifted.preds[node.block]
-            args: List[Node] = []
-            ok = True
-            for p in new_preds:
-                arg = amap.get(p)
-                if arg is None or not isinstance(arg, Node):
-                    ok = False
-                    break
-                args.append(arg)
-            if ok and len(args) == len(new_preds):
-                node.args = args
+            if old not in positions:
+                slots = {p: i for i, p in enumerate(self.builder.preds[old])}
+                indices = [slots[-1]] if old == 0 else []
+                indices.extend(slots[origin[order[p]]] for p in lifted.preds[node.block])
+                positions[old] = indices
+            node.args = [node.args[i] for i in positions[old]]
         lifted.blocks = blocks
         # Compact the builder's per-block tables the same way.
         self.builder.exit_mem = [self.builder.exit_mem[old] for old in order]
@@ -552,7 +458,7 @@ def canonicalise(builder) -> None:  # noqa: ANN001
         return
     canon = Canon(builder)
     g = builder.g
-    for _ in range(16):
+    while True:
         before = len(g._alias)
         changed = canon.pass_once()
         g.simplify_phis()

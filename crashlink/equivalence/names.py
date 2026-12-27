@@ -50,6 +50,14 @@ def _destatic(name: str) -> str:
     return f"{head}{dot}{last.lstrip(chr(36))}" if dot else last.lstrip(chr(36))
 
 
+def _public_spelling(name: str) -> str:
+    parts = name.split(".")
+    if len(parts) >= 2 and parts[-2].startswith("_") and len(parts[-2]) > 1:
+        del parts[-2]
+        return ".".join(parts)
+    return name
+
+
 class Namer:
     """Stable names for the references of one bytecode image."""
 
@@ -68,6 +76,7 @@ class Namer:
         cached = code.__dict__.get("_type_names")
         if cached is None:
             names: Set[str] = set()
+            private: Dict[str, str] = {}
             for typ in code.types:
                 defn = typ.definition
                 if isinstance(defn, (Obj, Enum, Abstract)):
@@ -75,8 +84,13 @@ class Namer:
                         raw = defn.name.resolve(code)
                     except Exception:
                         continue
-                    names.add(raw)
-                    names.add(_destatic(raw))
+                    name = _destatic(raw)
+                    names.add(name)
+                    # Two modules may each define a private type of this name.
+                    # Neither may claim the public spelling in that case.
+                    public = _public_spelling(name)
+                    if public != name and private.setdefault(public, name) != name:
+                        names.add(public)
             code.__dict__["_type_names"] = names
             cached = names
         self._type_names: Set[str] = cached
@@ -88,11 +102,9 @@ class Namer:
         The segment is dropped only when the stripped name denotes no other type
         in this image, so a private and a public type of one short name in one
         image are never merged."""
-        parts = name.split(".")
-        if len(parts) >= 2 and parts[-2].startswith("_") and len(parts[-2]) > 1:
-            stripped = ".".join([*parts[:-2], parts[-1]])
-            if stripped not in self._type_names and _destatic(stripped) not in self._type_names:
-                return stripped
+        stripped = _public_spelling(name)
+        if stripped != name and _destatic(stripped) not in self._type_names:
+            return stripped
         return name
 
     # -- types --------------------------------------------------------------------------------
@@ -199,10 +211,9 @@ class Namer:
         proto = self.code.proto_by_pindex(defn, field)
         if proto is None:
             return None
-        name = proto.name.resolve(self.code)
         for sub in self._subclasses(defn):
             for other in sub.protos:
-                if other.name.resolve(self.code) == name and other.findex.value != proto.findex.value:
+                if other.pindex.value == field and other.findex.value != proto.findex.value:
                     return None
         return self.function(proto.findex.value)
 

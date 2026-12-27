@@ -14,7 +14,6 @@ reported as unproven (the normalisation may still be too strong).
 from __future__ import annotations
 
 import os
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -22,7 +21,7 @@ from typing import Dict, List, Optional, Tuple
 from crashlink import Bytecode
 from crashlink.equivalence import Signature, signature
 
-from .behavior import resolve_hl_runtime
+from .behavior import Execution, execute, resolve_hl_runtime, strip_runtime_banner
 
 HL_TIMEOUT = 30.0
 RUN_TIMEOUT = 10.0
@@ -51,22 +50,24 @@ class PairResult:
     sig_a: Optional[Signature]
     sig_b: Optional[Signature]
     engine_equal: bool
-    runtime_differs: bool
+    runtime_differs: Optional[bool]
     runtime_detail: str = ""
     hl_a: Optional[Path] = None
     hl_b: Optional[Path] = None
 
     @property
     def ok(self) -> bool:
-        if self.case.expect == "equiv":
-            return self.engine_equal and not self.runtime_differs
-        return not self.engine_equal and self.runtime_differs
+        return self.verdict == "ok"
 
     @property
     def verdict(self) -> str:
+        if not self.sig_a or not self.sig_b:
+            return "no-signature"
+        if self.case.expect == "equiv" and not self.engine_equal:
+            return "engine-miss"
+        if self.runtime_differs is None:
+            return "runtime-error" if self.runtime_detail else "not-run"
         if self.case.expect == "equiv":
-            if not self.engine_equal:
-                return "engine-miss"
             if self.runtime_differs:
                 return "UNSOUND"
             return "ok"
@@ -112,13 +113,13 @@ class Main {{
             var i5 = s; s = s * 1103515245 + 12345;
             var i6 = s; s = s * 1103515245 + 12345;
             var i7 = s; s = s * 1103515245 + 12345;
-            var p = i0;
-            var q = i1;
+            var p = {p};
+            var q = {q};
             var x = fvals[(i2 ^ (i2 >> 7) ^ (i2 >> 15)) & 15];
             var y = fvals[(i3 ^ (i3 >> 7) ^ (i3 >> 15)) & 15];
             var o = new Box(i4);
             var arr = (i5 & 3) == 0 ? [i4, i5, i6] : [];
-            var str = svals[(i6 ^ (i6 >> 7) ^ (i6 >> 15)) & 15];
+            var str = svals[((i6 ^ (i6 >> 7) ^ (i6 >> 15)) & 0x7FFFFFFF) % svals.length];
             var dyn:Dynamic = (i7 & 7) == 0 ? null : ((i7 & 15) == 1 ? new Box(i7) : i7);
             var nul:Null<Int> = (i7 & 1) == 0 ? null : i7;
             log = [];
@@ -154,10 +155,17 @@ def program_source(
     extra_after: str = "",
     extra_top: str = "",
     nseeds: int = 0,
+    bounded_inputs: bool = False,
 ) -> str:
     if nseeds <= 0:
         nseeds = int(os.environ.get("ORACLE_SEEDS", "200"))
+    if nseeds <= 0:
+        raise ValueError("ORACLE_SEEDS must be positive")
     return TEMPLATE.format(
+        # The loop cases use these as trip counts. Bound the generated inputs,
+        # not the function being compared.
+        p="i0 % 101" if bounded_inputs else "i0",
+        q="i1 % 103" if bounded_inputs else "i1",
         params=params,
         ret=ret,
         body=body,
@@ -176,41 +184,38 @@ def program_source(
 
 def compile_source(source: str, directory: Path) -> Tuple[Optional[Path], str]:
     """Compile one self-contained Haxe module; returns (.hl path, error)."""
+    directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "Main.hx").write_text(source, encoding="utf-8")
     target = directory / "program.hl"
-    result = subprocess.run(
+    result = execute(
         ["haxe", "-cp", str(directory), "-main", "Main", "-dce", "no", "-hl", str(target)],
-        capture_output=True,
-        text=True,
+        str(directory),
         timeout=HL_TIMEOUT,
     )
+    if result.error:
+        return None, result.error
     if result.returncode != 0 or not target.exists():
         return None, (result.stderr or result.stdout).strip()[:2000]
     return target, ""
 
 
-def run_program(hl: Path, args: List[str], timeout: float = RUN_TIMEOUT) -> Tuple[str, str]:
-    """Run `hl program.hl args...`; returns (stdout, stderr_or_error)."""
+def run_program(hl: Path, args: List[str], timeout: float = RUN_TIMEOUT) -> Execution:
+    """Run the oracle harness, keeping execution failure separate from program output."""
     runtime = resolve_hl_runtime()
     if runtime is None:
-        return "", "no HashLink runtime"
-    try:
-        result = subprocess.run(
-            [runtime, str(hl), *args],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            stdin=subprocess.DEVNULL,
-        )
-    except subprocess.TimeoutExpired:
-        return "", f"timeout after {timeout}s"
-    # The hlmod runtime prints `[hlmod] ...` banner/progress lines on stdout that
-    # differ between runs (hashes, proxy generation); strip them from the compared
-    # output. Program output never starts with that marker.
-    out = "\n".join(line for line in result.stdout.splitlines() if not line.startswith("[hlmod]"))
-    err = "\n".join(line for line in result.stderr.splitlines() if not line.startswith("[hlmod]"))
-    return out, err
+        return Execution(error="no HashLink runtime")
+    hl = hl.resolve()
+    result = execute([runtime, str(hl), *args], str(hl.parent), timeout)
+    if result.error:
+        return result
+    if result.returncode != 0:
+        result.error = f"HashLink exited with {result.returncode}: {(result.stderr or result.stdout)[:200]}"
+        return result
+    result.stdout = strip_runtime_banner(result.stdout)
+    if not result.stdout:
+        result.error = "no oracle observations"
+    return result
 
 
 def load_code(hl: Path) -> Bytecode:
@@ -246,7 +251,7 @@ def evaluate(
             Signature(None, err_a),
             Signature(None, err_b),
             engine_equal=False,
-            runtime_differs=False,
+            runtime_differs=None,
             runtime_detail=f"compile failed: {err_a or err_b}",
         )
     code_a, code_b = load_code(hl_a), load_code(hl_b)
@@ -254,25 +259,23 @@ def evaluate(
     sig_b = func_signature(code_b, case.func)
     engine_equal = bool(sig_a) and sig_a.matches(sig_b)
 
-    runtime_differs = False
-    detail = ""
-    if check_runtime and engine_equal:
-        out_a, err_a2 = run_program(hl_a, [])
-        out_b, err_b2 = run_program(hl_b, [])
-        if out_a != out_b:
-            runtime_differs = True
-            detail = _first_diff(out_a, out_b)
-        elif (err_a2 or err_b2) and err_a2 != err_b2:
-            runtime_differs = True
-            detail = f"stderr differs: {err_a2[:200]!r} vs {err_b2[:200]!r}"
-    elif check_runtime and case.expect == "diff" and not engine_equal:
-        # Still sample runtime: a diff pair that never diverges is a weak negative.
-        out_a, _ = run_program(hl_a, [])
-        out_b, _ = run_program(hl_b, [])
-        runtime_differs = out_a != out_b
-        if not runtime_differs:
-            detail = "no runtime divergence observed"
-    return PairResult(case, sig_a, sig_b, engine_equal, runtime_differs, detail, hl_a, hl_b)
+    result = PairResult(case, sig_a, sig_b, engine_equal, None, hl_a=hl_a, hl_b=hl_b)
+    if not sig_a or not sig_b:
+        result.runtime_detail = f"signatures: {sig_a} vs {sig_b}"
+    elif check_runtime and (engine_equal or case.expect == "diff"):
+        a = run_program(hl_a, [])
+        b = run_program(hl_b, [])
+        if a.error or b.error:
+            result.runtime_detail = f"execution failed: A={a.error!r} B={b.error!r}"
+        elif a.stdout != b.stdout:
+            result.runtime_differs = True
+            result.runtime_detail = _first_diff(a.stdout, b.stdout)
+        elif a.stderr != b.stderr:
+            result.runtime_differs = True
+            result.runtime_detail = f"stderr differs: {a.stderr[:200]!r} vs {b.stderr[:200]!r}"
+        else:
+            result.runtime_differs = False
+    return result
 
 
 def _first_diff(a: str, b: str) -> str:

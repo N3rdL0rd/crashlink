@@ -103,7 +103,8 @@ def uses_defs(op: Opcode) -> Tuple[List[int], List[int]]:
     """Registers an opcode reads and writes."""
     name = op.op
     assert name is not None
-    uses: List[int] = []
+    # These opcodes use r0 as their receiver without encoding it in the schema.
+    uses: List[int] = [0] if name in ("GetThis", "SetThis", "CallThis") else []
     defs: List[int] = []
     for field_name, kind, role in _uses_defs_plan(name):
         value = op.df[field_name]
@@ -675,10 +676,6 @@ def liveness(lifted: Lifted) -> Tuple[List[Set[int]], List[Set[int]], List[Set[i
     # change when a successor's do, so re-examining predecessors of changed blocks reaches
     # the same least fixed point as rescanning every block until quiet, without the
     # quadratic rescan on long chains.
-    preds_of: List[List[int]] = [[] for _ in range(n)]
-    for i, block in enumerate(blocks):
-        for s in set(block.term.succs):
-            preds_of[s].append(i)
     worklist = list(range(n))
     in_work = [True] * n
     while worklist:
@@ -691,7 +688,7 @@ def liveness(lifted: Lifted) -> Tuple[List[Set[int]], List[Set[int]], List[Set[i
         live_out[i] = out
         if new != live_in[i]:
             live_in[i] = new
-            for p in preds_of[i]:
+            for p in lifted.preds[i]:
                 if not in_work[p]:
                     in_work[p] = True
                     worklist.append(p)

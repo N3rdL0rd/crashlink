@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from crashtest.behavior import resolve_hl_runtime
 from crashtest.oracle import Case, evaluate, program_source, report
 
 pytestmark = pytest.mark.skipif(not shutil.which("haxe"), reason="Haxe is required")
@@ -73,14 +74,14 @@ CASES = [
     ),
     Case(
         "e-loop-rename",
-        P("var s = 0; var i = 0; while (i < p) { s += i * q; i++; } return s;"),
-        P("var acc = 0; var k = 0; while (k < p) { acc += k * q; k++; } return acc;"),
+        P("var s = 0; var i = 0; while (i < p) { s += i * q; i++; } return s;", bounded_inputs=True),
+        P("var acc = 0; var k = 0; while (k < p) { acc += k * q; k++; } return acc;", bounded_inputs=True),
         "equiv",
     ),
     Case(
         "e-for-while",
-        P("var s = 0; for (i in 0...p) s += i * q; return s;"),
-        P("var s4 = 0; var j = 0; while (j < p) { s4 += j * q; j++; } return s4;"),
+        P("var s = 0; for (i in 0...p) s += i * q; return s;", bounded_inputs=True),
+        P("var s4 = 0; var j = 0; while (j < p) { s4 += j * q; j++; } return s4;", bounded_inputs=True),
         "equiv",
     ),
     Case("e-float-const", P("return Std.int(x * 2 + 1.5 * 2);"), P("return Std.int(x * 2 + 3.0);"), "equiv"),
@@ -237,8 +238,8 @@ CASES = [
     ),
     Case(
         "e-nested-loop",
-        P("var s = 0; for (i in 0...p) { for (j in 0...q) s += i * j; } return s;"),
-        P("var s2 = 0; for (i in 0...p) { for (j in 0...q) s2 += j * i; } return s2;"),
+        P("var s = 0; for (i in 0...p) { for (j in 0...q) s += i * j; } return s;", bounded_inputs=True),
+        P("var s2 = 0; for (i in 0...p) { for (j in 0...q) s2 += j * i; } return s2;", bounded_inputs=True),
         "equiv",
     ),
     # -- near-identical but WRONG: engine must distinguish AND runtime must diverge
@@ -444,30 +445,35 @@ def test_oracle(tmp_path: Path) -> None:
     if not cases:
         pytest.skip("no cases selected")
     workers = int(os.environ.get("ORACLE_WORKERS", "4"))
-    runtime = os.environ.get("HL_RUNTIME") or shutil.which("hl")
-    if runtime is None:
-        pytest.skip("no HashLink runtime (HL_RUNTIME unset, no hl on PATH)")
-    results = []
+    check_runtime = resolve_hl_runtime() is not None
+
+    def run(case: Case):
+        return evaluate(case, tmp_path / case.id, check_runtime=check_runtime)
+
     if workers > 1 and len(cases) > 1:
         import concurrent.futures
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(lambda c: evaluate(c, tmp_path / c.id), cases))
+            results = list(pool.map(run, cases))
     else:
-        results = [evaluate(c, tmp_path / c.id) for c in cases]
+        results = [run(c) for c in cases]
     text = report(results)
     print("\n" + text)
-    failures = [r for r in results if r.verdict in ("UNSOUND", "engine-miss")]
+    if check_runtime:
+        failures = [r for r in results if not r.ok]
+    else:
+        failures = [
+            r for r in results if r.verdict != "not-run" or r.engine_equal != (r.case.expect == "equiv")
+        ]
     assert not failures, "\n".join(
         f"{r.case.id}: {r.verdict} engine_equal={r.engine_equal} runtime_differs={r.runtime_differs} {r.runtime_detail}"
         for r in failures
     )
-    # Every diff pair must actually diverge at runtime to be a meaningful negative.
-    weak = [r for r in results if r.verdict == "weak-negative"]
-    assert not weak, "\n".join(f"{r.case.id}: no runtime divergence" for r in weak)
-    unproven = [r for r in results if r.verdict == "unproven"]
-    if unproven:
-        print(
-            "unproven (engine equivalent, runtime agrees on samples): "
-            + ", ".join(r.case.id for r in unproven)
-        )
+
+
+def test_matching_execution_failures_are_not_agreement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HL_RUNTIME", str(tmp_path / "missing-hl"))
+    src = P("return p;")
+    result = evaluate(Case("runtime-error", src, src, "equiv"), tmp_path)
+    assert result.engine_equal
+    assert not result.ok and result.verdict == "runtime-error"
