@@ -1048,7 +1048,10 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                 found = True
             elif not found and (
                 _has_observable_effects(child)
-                or (isinstance(expr, IRBoolExpr) and expr.op in (IRBoolExpr.CompareType.AND, IRBoolExpr.CompareType.OR))
+                or (
+                    isinstance(expr, IRBoolExpr)
+                    and expr.op in (IRBoolExpr.CompareType.AND, IRBoolExpr.CompareType.OR)
+                )
             ):
                 return False
         return found
@@ -1315,9 +1318,12 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                             new_statements.append(current_stmt)
                             i += 1
                             continue
-                        if move_only and used_outside:
-                            # Keeping the assignment alive for that later read
-                            # would evaluate the read twice.
+                        if move_only and (
+                            used_outside
+                            or not self._unconditional_read(conditional_stmt.condition, assigned_local)
+                        ):
+                            # A field or array read can throw. It must still run
+                            # once, even when the condition short-circuits.
                             new_statements.append(current_stmt)
                             i += 1
                             continue
@@ -1561,7 +1567,9 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                             )
                             # The generic rewriter only descends into known
                             # operands. A read in another argument can remain.
-                            if _ScopedLocalLifetime(self.func.block).reads(modified_next_expr, assigned_local):
+                            if _ScopedLocalLifetime(self.func.block).reads(
+                                modified_next_expr, assigned_local
+                            ):
                                 new_statements.append(current_stmt)
                             else:
                                 modified_next_expr.adopt(current_stmt, next_stmt)
@@ -2668,6 +2676,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                 IRTypeOf,
                 IRTypeKind,
                 IRCall,
+                IRStringConvert,
             ),
         ):
             return [(op, False) for op in self._expr_operands(expr)]
@@ -2721,7 +2730,11 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             if isinstance(target, IRLocal):
                 pass
             elif isinstance(target, IRField):
-                if not self._is_effect_free(target.target) or self._expr_contains_local(target.target, temp):
+                # `t = a[i]; t.field = v` still reads a[i] first. The
+                # occurrence count above rules out another read in v.
+                if self._expr_contains_local(target.target, temp):
+                    return self._reaches_unconditionally(target.target, temp)
+                if not self._is_effect_free(target.target):
                     return False
             elif isinstance(target, IRArrayAccess):
                 if not (
@@ -4379,9 +4392,7 @@ class IRRecomputeUseFolder(_ReferenceAwareOptimizer):
                     break
                 # Terminators evaluate their value unconditionally too.
                 if isinstance(nxt, (IRReturn, IRThrow)):
-                    if nxt.value is not None and not self._stmt_kills_any(
-                        nxt.value, local, free
-                    ):
+                    if nxt.value is not None and not self._stmt_kills_any(nxt.value, local, free):
                         self._fold_recomputes(nxt.value, local, expr)
                     break
                 # Stop at anything else that isn't a plain statement: branches
@@ -4452,9 +4463,7 @@ class IRRecomputeUseFolder(_ReferenceAwareOptimizer):
             # IRStoreExpr exposes its operands, not the IRAssign node.
             if isinstance(node, (IRAssign, IRStoreExpr)) and isinstance(node.target, IRLocal):
                 t = node.target
-                if t.name == local.name or (
-                    local.reg_idx is not None and t.reg_idx == local.reg_idx
-                ):
+                if t.name == local.name or (local.reg_idx is not None and t.reg_idx == local.reg_idx):
                     return True
                 if t.name in free or (t.reg_idx is not None and f"reg:{t.reg_idx}" in free):
                     return True
@@ -4495,7 +4504,9 @@ class IRRecomputeUseFolder(_ReferenceAwareOptimizer):
                     pending.append(value)
         return made
 
-    def _subst_expr(self, node: IRExpression, local: IRLocal, expr: IRExpression) -> Tuple[IRExpression, bool]:
+    def _subst_expr(
+        self, node: IRExpression, local: IRLocal, expr: IRExpression
+    ) -> Tuple[IRExpression, bool]:
         """Bottom-up: replace the largest matching subtrees with `local`."""
         # Don't descend into the definition's own RHS position markers; plain
         # structural walk over expression operands.
@@ -4525,10 +4536,25 @@ class IRRecomputeUseFolder(_ReferenceAwareOptimizer):
             return [a for a in ("left", "right") if getattr(node, a, None) is not None]
         if isinstance(node, IRCall):
             return ["target", "args"] if node.target is not None else ["args"]
-        if isinstance(node, (IRField, IRArrayAccess, IRCast, IRNeg, IRNot, IRTypeOf, IRTypeKind,
-                           IRStringConvert, IRBoundClosure)):
-            return ["target"] if isinstance(node, IRField) else (
-                ["array", "index"] if isinstance(node, IRArrayAccess) else ["expr"])
+        if isinstance(
+            node,
+            (
+                IRField,
+                IRArrayAccess,
+                IRCast,
+                IRNeg,
+                IRNot,
+                IRTypeOf,
+                IRTypeKind,
+                IRStringConvert,
+                IRBoundClosure,
+            ),
+        ):
+            return (
+                ["target"]
+                if isinstance(node, IRField)
+                else (["array", "index"] if isinstance(node, IRArrayAccess) else ["expr"])
+            )
         if isinstance(node, IRTernary):
             return ["condition", "then_expr", "else_expr"]
         if isinstance(node, IRNew):
