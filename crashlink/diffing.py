@@ -47,7 +47,10 @@ def _fmt_operand(val: object, code: Bytecode) -> str:
         if isinstance(val, tIndex):
             return type_name(code, val.resolve(code))
         if isinstance(val, gIndex):
-            return f"global[{type_name(code, val.resolve(code))}]"
+            name = type_name(code, val.resolve(code))
+            if name == "String" and val.value in code.initialized_globals:
+                return f"global[{name}] {code.const_str(val.value)!r}"
+            return f"global[{name}]"
         if isinstance(val, bytesRef):
             return repr(val.resolve(code))
     except Exception:
