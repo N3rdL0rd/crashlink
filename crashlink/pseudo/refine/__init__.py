@@ -7,12 +7,11 @@ and signature comparison against the reference image before acceptance.
 import collections
 import json
 import re
-import shutil
 import textwrap
 import zlib
 
 from ..paired import paired as rules
-from ..paired.locations import index
+from ..paired.locations import copy_project, index, lookup
 from . import (
     callbacks,
     castshape,
@@ -56,18 +55,17 @@ def prepare(
     selected = set(targets) if include is None else set(include)
     if not selected <= targets.keys() or not set(primary) <= selected:
         raise ValueError("Invalid inclusion or first-stage method list")
-    paths = index(root, targets)
-    if targets.keys() != paths.keys():
-        raise ValueError(("Unlocated methods", targets.keys() - paths.keys()))
+    selected.difference_update(exclude)
+    paths = index(root, selected)
+    if selected != paths.keys():
+        raise ValueError(("Unlocated methods", selected - paths.keys()))
     signatures = rules.construction.index(root)
     edits = collections.defaultdict(list)
     proposed = {}
     override_edits = {}
-    for name in sorted(targets):
+    for name in sorted(selected):
         rel, a, b = paths[name]
-        if name in exclude or name not in selected:
-            continue
-        module = (root / rel).read_text()
+        module = (root / rel).read_text(encoding="utf-8")
         src = textwrap.dedent(module[a:b])
         left = _lookup(reference, name)
         right = _lookup(rebuilt, name)
@@ -91,15 +89,13 @@ def prepare(
         if src != text or "overrides" in applied:
             edits[rel].append((a, b, name, textwrap.indent(text, "    ")))
             proposed[name] = applied
-    shutil.copytree(base, destination, ignore=shutil.ignore_patterns("bin", ".git"))
-    (destination / "bin").mkdir()
+    copy_project(base, destination)
     game = destination / "src/game"
-    shared = []
     for rel in sorted(edits):
         path = game / rel
         if not path.is_file():
             continue
-        src = path.read_text()
+        src = path.read_text(encoding="utf-8")
         limit = len(src)
         for a, b, name, text in sorted(edits[rel], reverse=True):
             if b > limit:
@@ -108,18 +104,10 @@ def prepare(
             limit = a
         if rel in override_edits:
             src = order.overrides(src, *override_edits[rel])
-        path.write_text(src)
-    lookup = {}
-    for rel, changes in edits.items():
-        src = (game / rel).read_text()
-        for a, b, name, text in changes:
-            start = src.find(text)
-            if start >= 0:
-                i = src.count("\n", 0, start) + 1
-                lookup.setdefault("src/game/" + rel, []).append([i, i + text.count("\n"), name])
+        path.write_text(src, encoding="utf-8")
     shared = layout.apply(game, original_fields, rebuilt_fields)
     shared += layout.interfaces(game, original_shapes, rebuilt_shapes)
     shared += list(records.apply(game, records.schemas(original_shapes, rebuilt_shapes)))
     shared += parent_type.apply(game)
     shared += castshape.apply(game, destination / "src/vendor")
-    return {"rules": proposed, "shared": shared, "lookup": lookup}
+    return {"rules": proposed, "shared": shared, "lookup": lookup(game, edits)}

@@ -1,6 +1,33 @@
 import unittest
 
+import pytest
+
+from crashlink.pseudo.paired import locations, prepare
 from crashlink.pseudo.paired import paired as p
+
+
+def test_candidate_keeps_bin_package_and_skips_unselected_native_method(tmp_path):
+    base, out = tmp_path / "base", tmp_path / "out"
+    module = base / "src/game/bin/Primary.hx"
+    module.parent.mkdir(parents=True)
+    source = 'class Secondary {\n    public function run(): String {\n        return "café";\n    }\n}\n'
+    module.write_text(source, encoding="utf-8")
+    (base / "bin").mkdir()
+    (base / "bin/old.dat").write_bytes(b"stale")
+    targets = {"bin._Primary.Secondary.run": [1, None], "Missing.alreadyPassed": [1, 1]}
+    passed = {"Missing.alreadyPassed"}
+    report = prepare(base, out, targets, base, base, {}, {}, passed, include=passed)
+    assert (out / "src/game/bin/Primary.hx").read_text(encoding="utf-8") == source
+    assert not any((out / "bin").iterdir())
+    assert report["shared"] == []
+
+
+def test_single_line_method_does_not_consume_following_block(tmp_path):
+    (tmp_path / "Demo.hx").write_text(
+        "class Demo {\n    public function run(): Void {}\n    var settings = {\n        id: 1\n    }\n}\n"
+    )
+    with pytest.raises(ValueError, match="Method boundary"):
+        locations.index(tmp_path, {"Demo.run"})
 
 
 class Recovery(unittest.TestCase):

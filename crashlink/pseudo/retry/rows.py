@@ -3,6 +3,8 @@
 import re
 from collections import defaultdict
 
+from ..paired.locations import record_fields
+
 
 def witnesses(src, orig, types):
     m = re.search(
@@ -55,23 +57,14 @@ def replacements(original, rebuilt, examples):
 def update(line, edits):
     if "Array<Dynamic>" not in line:
         return line
-    stack = []
     changes = []
-    for m in re.finditer(r"\{ |\}|\bvar (\w+): ", line):
-        if m[0] == "{ ":
-            stack.append({})
-        elif m[0] == "}":
-            if not stack:
-                continue
-            fields = stack.pop()
-            item = edits.get(tuple(sorted(fields)))
-            if item:
-                k, t = item
-                i = fields[k]
-                if line.startswith("Array<Dynamic>;", i):
-                    changes.append((i, t))
-        elif stack:
-            stack[-1][m[1]] = m.end()
+    for fields in record_fields(line):
+        item = edits.get(tuple(sorted(fields)))
+        if item:
+            k, t = item
+            i = fields[k]
+            if line.startswith("Array<Dynamic>;", i):
+                changes.append((i, t))
     for i, t in sorted(changes, reverse=True):
         line = line[:i] + "Array<" + t + ">" + line[i + len("Array<Dynamic>") :]
     return line

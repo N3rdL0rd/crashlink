@@ -9,7 +9,7 @@ _BASE = re.compile(
 
 
 def apply(root):
-    modules = {p: p.read_text() for p in root.rglob("*.hx")}
+    modules = {p: p.read_text(encoding="utf-8") for p in root.rglob("*.hx")}
     bases = [(p, m) for p, s in modules.items() if (m := _BASE.search(s))]
     changed = []
     for path, m in bases:
@@ -72,7 +72,7 @@ def apply(root):
                 )
         for p, s in files.items():
             if s != modules[p]:
-                p.write_text(s)
+                p.write_text(s, encoding="utf-8")
                 modules[p] = s
                 changed.append(str(p.relative_to(root)))
     return sorted(set(changed))

@@ -34,7 +34,7 @@ def index(root_game):
     """Index primitive defaults and following parameter types in generated Haxe."""
     result = {}
     for path in root_game.rglob("*.hx"):
-        body = path.read_text()
+        body = path.read_text(encoding="utf-8")
         package = ".".join(path.relative_to(root_game).parts[:-1])
         imports = {k.split(".")[-1]: k for k in re.findall(r"^import ([\w.]+);", body, re.M)}
         owner = None

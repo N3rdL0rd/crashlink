@@ -57,10 +57,10 @@ def apply(root, left, right):
         path = root / (name.replace(".", "/") + ".hx")
         if not path.is_file():
             continue
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         new = reorder(text, name.split(".")[-1], a, b)
         if text != new:
-            path.write_text(new)
+            path.write_text(new, encoding="utf-8")
             changed.append(key)
     return changed
 
@@ -84,7 +84,7 @@ def interfaces(root, original, baseline):
         stub = f"function get_{key}():"
         files = {}
         for p in root.rglob("*.hx"):
-            s = p.read_text()
+            s = p.read_text(encoding="utf-8")
             if re.search(r"\." + re.escape(key) + r"\b", s):
                 break
             if prop in s:
@@ -113,6 +113,6 @@ def interfaces(root, original, baseline):
             for p, s in files.items():
                 old = prop if p == i else "public " + prop
                 new = ("" if p == i else "extern public ") + prop.replace("(get,", "(default,")
-                p.write_text(s.replace(old, new))
+                p.write_text(s.replace(old, new), encoding="utf-8")
                 changed.append(str(p.relative_to(root)))
     return changed

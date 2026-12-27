@@ -104,7 +104,7 @@ def apply(game, vendor):
     methods = {}
     overrides = defaultdict(set)
     for path in paths:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         prefix, resolve = _resolve(text)
         owners = list(_CLASS.finditer(text))
         for i, owner in enumerate(owners):
@@ -129,7 +129,7 @@ def apply(game, vendor):
     calls = re.compile(r"\.(" + names + r")\(([\w.]+)\) : \2\)")
     evidence = defaultdict(set)
     for path in paths:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         matches = list(calls.finditer(text))
         if not matches:
             continue
@@ -174,10 +174,10 @@ def apply(game, vendor):
     for key in edits:
         changed[locations[key]].append(methods[key])
     for path, decls in changed.items():
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         for m in sorted(decls, key=lambda match: -match.start()):
             text = text[: m.start()] + _rewrite(m) + text[m.end() :]
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8")
     return sorted(owner + "." + name for owner, name in edits)
 
 

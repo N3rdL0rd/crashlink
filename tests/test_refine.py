@@ -1,6 +1,46 @@
 """Guard new source proposals with synthetic paired traces."""
 
-from crashlink.pseudo.refine import layout, order, records
+import json
+import zlib
+
+from crashlink.pseudo.refine import layout, order, prepare, records
+
+
+def test_lookup_tracks_method_after_layout_change(tmp_path):
+    base, out = tmp_path / "base", tmp_path / "out"
+    module = base / "src/game/Demo.hx"
+    module.parent.mkdir(parents=True)
+    module.write_text("""class Demo {
+    public static var x: Int = 1;
+    public static function f(cd: Dynamic, v: Float): Void {
+        if (cd == null || v >= cd.frames) {
+            return;
+        }
+    }
+}
+""")
+    name = "$Demo.f"
+    reference, rebuilt = tmp_path / "reference", tmp_path / "rebuilt"
+    for path, op in ((reference, "JSLt"), (rebuilt, "JNotGte")):
+        path.mkdir()
+        (path / name).write_bytes(zlib.compress(json.dumps([op + ". r2. r3. 4"]).encode()))
+    fields = [("x", "I32"), ("f", "fun")]
+    report = prepare(
+        base,
+        out,
+        {name: [1, 1], "Other.missing": [2, 2]},
+        reference,
+        rebuilt,
+        {"$Demo": fields[::-1]},
+        {"$Demo": fields},
+        [],
+        [],
+        include={name},
+    )
+    lines = (out / "src/game/Demo.hx").read_text().splitlines()
+    assert "function f(" in lines[1]
+    assert "!(cd != null && v < cd.frames)" in lines[2]
+    assert report["lookup"] == {"src/game/Demo.hx": [[2, 6, name]]}
 
 
 def test_shapes_must_be_unambiguous():
@@ -8,6 +48,8 @@ def test_shapes_must_be_unambiguous():
     obj = fields + [("list", "obj:hl.types.ArrayObj")]
     dyn = fields + [("list", "obj:hl.types.ArrayDyn")]
     assert records.schemas([obj, dyn], [dyn]) == {}
+    assert records.schemas([obj], [obj, dyn]) == {}
+    assert records.schemas([obj], [fields + [("list", "I32")]]) == {}
     assert records.schemas([obj], [obj]) == {}
     assert records.schemas([obj], [dyn])
     assert not records.schemas([obj], [dyn[:-1]])
@@ -20,6 +62,15 @@ def test_nested_records_and_typed_arrays():
     assert out == text.replace("Array<Dynamic>", "RtObjectArray")
     assert records.revise(out, schemas) == out
     assert records.revise(text, {("list", "y"): {"list"}}) == text
+
+
+def test_reuse_generated_storage_for_new_records(tmp_path):
+    schemas = {("list", "x"): {"list"}}
+    for name in ("First", "Next"):
+        path = tmp_path / (name + ".hx")
+        path.write_text(f"typedef {name} = {{ var x: Int; var list: Array<Dynamic>; }};")
+        records.apply(tmp_path, schemas)
+        assert "var list: RtObjectArray;" in path.read_text()
 
 
 def test_decl_order_preserves_initializers_and_rejects_metadata():

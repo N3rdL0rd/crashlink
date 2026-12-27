@@ -3,46 +3,39 @@
 import re
 from collections import defaultdict
 
-BRACES = re.compile(r"\{ |\}|\bvar (\w+): ")
+from ..paired.locations import record_fields
 
 
 def schemas(original, baseline):
-    def rows(seq):
+    def rows(seq, storage):
         m = defaultdict(set)
         for row in seq:
             key = tuple(sorted(k for k, v in row))
             if len(key) < 15 or "levelSettings" in key:
                 continue
-            m[key].add(frozenset(k for k, v in row if v == "obj:hl.types.ArrayObj"))
+            m[key].add(frozenset(k for k, v in row if v == storage))
         return m
 
-    orig = rows(original)
-    rebuilt = rows(baseline)
-    return {
-        k: next(iter(v))
-        for k, v in orig.items()
-        if len(v) == 1 and k in rebuilt and next(iter(v)) and v != rebuilt[k]
-    }
+    orig = rows(original, "obj:hl.types.ArrayObj")
+    rebuilt = rows(baseline, "obj:hl.types.ArrayDyn")
+    result = {}
+    for key in orig.keys() & rebuilt.keys():
+        if len(orig[key]) == len(rebuilt[key]) == 1:
+            erased = next(iter(orig[key])) & next(iter(rebuilt[key]))
+            if erased:
+                result[key] = erased
+    return result
 
 
 def revise(line, schemas):
     if "Array<Dynamic>" not in line or "{ " not in line:
         return line
-    stack = []
     changes = []
-    for m in BRACES.finditer(line):
-        if m[0] == "{ ":
-            stack.append({})
-        elif m[0] == "}":
-            if not stack:
-                continue
-            fields = stack.pop()
-            for k in schemas.get(tuple(sorted(fields)), ()):
-                p = fields[k]
-                if line.startswith("Array<Dynamic>;", p):
-                    changes.append(p)
-        elif stack:
-            stack[-1][m[1]] = m.end()
+    for fields in record_fields(line):
+        for k in schemas.get(tuple(sorted(fields)), ()):
+            p = fields[k]
+            if line.startswith("Array<Dynamic>;", p):
+                changes.append(p)
     for i in sorted(changes, reverse=True):
         line = line[:i] + "RtObjectArray" + line[i + len("Array<Dynamic>") :]
     return line
@@ -62,15 +55,17 @@ abstract RtObjectArray(hl.types.ArrayObj<Dynamic>) {
 
 
 def apply(root, schemas):
+    if not schemas:
+        return {}
     files = {}
     fields = set().union(*schemas.values())
     for f in sorted(root.rglob("*.hx")):
-        src = f.read_text()
+        src = f.read_text(encoding="utf-8")
         if "Array<Dynamic>" not in src and "for (" not in src:
             continue
         out = "".join(revise(left, schemas) for left in src.splitlines(True))
 
-        out = forwarded(out, set().union(*schemas.values()))
+        out = forwarded(out, fields)
 
         # Preserve the element type of dynamically accessed records in for bodies.
         def iteration(m, src=src):
@@ -89,11 +84,16 @@ def apply(root, schemas):
             flags=re.MULTILINE,
         )
         if out != src:
-            f.write_text(out)
+            if not files:
+                support = root / "RtObjectArray.hx"
+                if support.exists():
+                    if support.read_text(encoding="utf-8") != SUPPORT:
+                        raise FileExistsError(support)
+                else:
+                    with support.open("x", encoding="utf-8") as stream:
+                        stream.write(SUPPORT)
+            f.write_text(out, encoding="utf-8")
             files[str(f.relative_to(root))] = out.count("RtObjectArray")
-    if files:
-        with (root / "RtObjectArray.hx").open("x") as stream:
-            stream.write(SUPPORT)
     return files
 
 

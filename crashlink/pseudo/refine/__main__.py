@@ -36,7 +36,7 @@ def main():
     a = p.parse_args()
 
     def names(path):
-        return set(path.read_text().splitlines())
+        return set(path.read_text(encoding="utf-8").splitlines())
 
     def load(path):
         return json.loads(path.read_bytes())

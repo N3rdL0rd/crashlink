@@ -29,3 +29,11 @@ def test_ambiguous_rows_or_returns_do_not_change():
     edits = replacements([left], [right], [witness])
     assert update(s, edits) == s.replace("Dynamic", witness[1])
     assert update(s.replace("id:", "other:"), edits) == s.replace("id:", "other:")
+
+
+def test_only_record_types_are_rewritten():
+    row = "{ var id: Int; var items: Array<Dynamic>; var on: Bool; }"
+    prefix = f'trace("{row}"); var info: '
+    suffix = f"; // {row}"
+    edits = {("id", "items", "on"): ("items", "String")}
+    assert update(prefix + row + suffix, edits) == prefix + row.replace("Dynamic", "String") + suffix
