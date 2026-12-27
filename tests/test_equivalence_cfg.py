@@ -78,7 +78,7 @@ def _builder(code: Bytecode, func_name: str = "$Main.f") -> Builder:
     g = builder.g
     start = builder.cur[-1]
     from crashlink.core import Fun
-    from crashlink.equivalence.build import MEM, START, rpo, processing_order, check_reducible
+    from crashlink.equivalence.build import MEM, START, is_reducible, processing_order, rpo
 
     signature_ty = func.type.resolve(code).definition
     nparams = len(signature_ty.args) if isinstance(signature_ty, Fun) else 0
@@ -90,7 +90,7 @@ def _builder(code: Bytecode, func_name: str = "$Main.f") -> Builder:
     if builder.unprocessed_preds[0] == 0:
         builder.seal(0)
     order = rpo(lifted)
-    check_reducible(lifted, order)
+    builder.reducible = is_reducible(lifted, order)
     for b in processing_order(lifted, order):
         builder.process(b)
     return builder

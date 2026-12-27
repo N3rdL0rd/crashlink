@@ -19,18 +19,19 @@ already canonical graph is a no-op.
 from __future__ import annotations
 
 import struct
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Literal, Optional, Set, Tuple, Union
 
 from .build import ARITH, Builder, Graph, Node, _wrap
 from .lift import Term
 
 # Store floats by spelling so NaNs converge and opposite signed zeros stay distinct
 # at a phi. Compare them as numbers only when evaluating a predicate.
-Const = Tuple[object, ...]
+Const = Union[Tuple[Literal["i"], object, int], Tuple[Literal["f"], object, str], Tuple[Literal["n"]]]
 
 _INT_DESCS = {"I32": 32, "I64": 64, "U8": 8, "U16": 16, "Bool": 1}
 _FLOAT_DESCS = {"F32", "F64"}
 _FLOAT_ARITH = {"Add", "Sub", "Mul", "SDiv", "Neg"}
+_FOLDABLE = ARITH | _FLOAT_ARITH | {"Not", "lin", "predbool"}
 
 
 def _float_const(desc: object, value: float) -> Const:
@@ -56,25 +57,28 @@ def _leaf_const(node: Node) -> Optional[Const]:
 
 
 def _int_width(desc: object) -> Optional[int]:
-    return _INT_DESCS.get(desc)  # type: ignore[arg-type]
+    return _INT_DESCS.get(desc) if isinstance(desc, str) else None
 
 
 def _eval_arith(name: str, desc: object, args: List[Const]) -> Optional[Const]:
     # Match the builder's signed-width arithmetic. A U8/U16 result with its high
     # bit set is positive, not a sign-extended negative value.
     width = _int_width(desc)
-    if width not in (32, 64) or any(a[0] != "i" for a in args):
+    a, b = args
+    if width not in (32, 64) or a[0] != "i" or b[0] != "i":
         return None
-    value = Builder._fold(name, args[0][2], args[1][2], width)
+    value = Builder._fold(name, a[2], b[2], width)
     return None if value is None else ("i", desc, value)
 
 
 def _eval_float(name: str, desc: object, args: List[Const]) -> Optional[Const]:
     """Constant-fold one pure float node; mirrors `Builder.fold_float`."""
-    if desc not in _FLOAT_DESCS or any(a[0] != "f" for a in args):
-        return None
+    vals = []
+    for arg in args:
+        if arg[0] != "f":
+            return None
+        vals.append(float(arg[2]))
     try:
-        vals = [float(str(a[2])) for a in args]
         if name == "Neg":
             value = -vals[0]
         elif name == "Add":
@@ -110,7 +114,7 @@ def _eval_pred(
         if v is None:
             return None
         if v[0] == "i":
-            return v[2] != 0  # type: ignore[index]
+            return v[2] != 0
         if v[0] == "f":
             return float(str(v[2])) != 0.0
         return None
@@ -137,10 +141,10 @@ def _eval_pred(
         if a[0] != "i" or b[0] != "i":
             return None
         if pred == "slt":
-            return a[2] < b[2]  # type: ignore[index]
+            return a[2] < b[2]
         width = _int_width(a[1]) or 32
         mask = (1 << width) - 1
-        return (a[2] & mask) < (b[2] & mask)  # type: ignore[index]
+        return (a[2] & mask) < (b[2] & mask)
     if pred in ("lt", "lte"):
         a, b = operands[0], operands[1]
         assert a is not None and b is not None
@@ -155,9 +159,9 @@ def _eval_pred(
 def _const_eq(a: Const, b: Const) -> Optional[bool]:
     if a[0] == "n" or b[0] == "n":
         return a[0] == "n" and b[0] == "n"
-    if a[0] == b[0] == "i":
+    if a[0] == "i" and b[0] == "i":
         return a[2] == b[2]
-    if a[0] == b[0] == "f":
+    if a[0] == "f" and b[0] == "f":
         return float(str(a[2])) == float(str(b[2]))
     return None
 
@@ -179,11 +183,13 @@ def _eval_pure(node: Node, args: List[Const]) -> Optional[Const]:
         # attrs = (desc, base, coeffs); args are the atoms
         _desc, base, coeffs = node.attrs
         width = _int_width(_desc)
-        if width is None or any(a[0] != "i" for a in args):
+        if width is None or not isinstance(base, int) or not isinstance(coeffs, tuple):
             return None
-        total = base  # type: ignore[operator]
-        for coeff, atom in zip(coeffs, args):  # type: ignore[union-attr]
-            total += coeff * atom[2]  # type: ignore[index,operator]
+        total = base
+        for coeff, atom in zip(coeffs, args):
+            if atom[0] != "i" or not isinstance(coeff, int):
+                return None
+            total += coeff * atom[2]
         return ("i", _desc, _wrap(total, width))
     if kind == "predbool":
         # attrs = (pred, negated): the materialised comparison's value is the predicate
@@ -273,7 +279,7 @@ class Canon:
             if first is None or any(v != first for v in vals):
                 return None
             return first
-        if kind not in self.g._pure_kinds or not node.args:
+        if kind not in _FOLDABLE or not node.args:
             return None
         args = [consts.get(self.g.find(a).id) for a in node.args]
         if any(v is None for v in args):

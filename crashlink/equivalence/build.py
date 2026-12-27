@@ -6,7 +6,7 @@ import struct
 import sys
 from typing import Dict, List, Optional, Set, Tuple, Union, cast
 
-from ..core import Bytecode, Enum, Fun, Function, Opcode, Ref, Type
+from ..core import Bytecode, Enum, Fun, Function, Opcode, Ref, Type, tIndex
 from .lift import Block, Lifted, Unsupported, liveness, uses_defs
 from .names import FLOAT_KINDS, INT_KINDS, VOID_KIND, Namer, is_closure_ctx_name
 
@@ -672,9 +672,6 @@ class Builder:
     # - `finish_optional_args` uses the cell's SSA value at the call, once phis are sealed.
     #   Only the dead-cell pass can then remove writes, after it has seen all observers.
 
-    def _const_key_of(self, op, regs: List[Type]) -> Optional[Tuple[str, Tuple[object, ...]]]:
-        return _default_value_key(op, self.code, self.namer, regs)
-
     def _normalise_optional_refs(self) -> None:
         """Rewrite `Ref dst=rR, src=rC` to `Null dst=rR` when `rR` is used only as arguments of one
         direct call whose every position it fills is a defaulted optional parameter equal to the
@@ -747,7 +744,7 @@ class Builder:
                     continue
                 if const_op.df["dst"].value != rC:
                     continue
-                key = self._const_key_of(const_op, self.func.regs)
+                key = _default_value_key(const_op, self.code, self.namer, self.func.regs)
                 if key is None or any(defaults[k] != key for k in positions):
                     continue
                 # Every use of the reference register is an argument of this call; rewrite the
@@ -939,7 +936,7 @@ class Builder:
                 if n.kind == "cellwrite":
                     writes.setdefault(cell, []).append(n.id)
                 elif n.kind == "cellread":
-                    cell_reads.setdefault(cell, []).append((n.id, n.args[0] if n.args else None))
+                    cell_reads.setdefault(cell, []).append((n.id, n.args[0]))
                 else:
                     ref_cells[n.id] = cell
             elif n.kind == "load" and len(n.args) >= 2 and n.attrs and n.attrs[0] == "Unref":
@@ -977,8 +974,6 @@ class Builder:
                 return None if v.id in pending else v
 
             for rnode, mem in cell_reads.get(cell, ()):
-                if mem is None:
-                    continue
                 found, initial = self._first_cell_writes(mem, wc)
                 if not initial and len(found) == 1:
                     w = next(iter(found))
