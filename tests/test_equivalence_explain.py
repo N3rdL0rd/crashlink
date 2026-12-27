@@ -12,13 +12,17 @@ memory-chain order of independent effects is NOT ignored, phi colours).
 
 from __future__ import annotations
 
+import os
+import random
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from crashlink.core import Bytecode, SearchIndex
+from crashlink import disasm
+from crashlink.core import Bytecode, Function
+from crashlink.diffing import iter_common_names
 from crashlink.equivalence import signature
 from crashlink.equivalence.digest import explain
 
@@ -132,22 +136,14 @@ def test_explain_self_check_on_image_corpus() -> None:
     if not fixtures:
         pytest.skip("no .hl fixtures")
     by_render: dict[str, set[str]] = {}
-    unsupported = 0
     total = 0
     for path in fixtures:
         code = Bytecode.from_path(str(path))
         for func in code.functions:
-            try:
-                sig = signature(code, func)
-            except Exception:
-                continue
+            sig = signature(code, func)
             if sig.digest is None:
-                unsupported += 1
                 continue
-            try:
-                text = explain(code, func)
-            except Exception:
-                continue
+            text = explain(code, func)
             total += 1
             by_render.setdefault(text, set()).add(sig.digest)
     bad = {k: v for k, v in by_render.items() if len(v) > 1}
@@ -157,42 +153,27 @@ def test_explain_self_check_on_image_corpus() -> None:
 
 def test_explain_self_check_dead_cells_sample() -> None:
     """Same property on a sample of the Dead Cells image pair, when present."""
-    orig_path = Path("/home/nerd/code/crashlink/hlboot.dat")
-    rec_path = Path("/home/nerd/code/DeadCellsDecomp/deadcells/bin/hlboot.dat")
-    if not (orig_path.exists() and rec_path.exists()):
-        pytest.skip("Dead Cells images not present")
-    import json
-
-    census = Path("/tmp/explain6.json")
-    if not census.exists():
-        pytest.skip("no census")
-    names = [n for n, v in json.loads(census.read_text())["hunks"].items() if v <= 1][:60]
-    o = Bytecode.from_path(str(orig_path))
-    r = Bytecode.from_path(str(rec_path))
-    oi = SearchIndex.build(o)
-    ri = SearchIndex.build(r)
-    # Per image: render-equal must imply digest-equal. Cross-image renders can
-    # never be textually equal (callee names differ), so the property is checked
-    # inside each image over the sampled functions.
-    for code, idx in ((o, oi), (r, ri)):
-        by_render: dict[str, set[str]] = {}
-        checked = 0
-        for name in names:
-            funcs = idx._full.get(name)
-            if not funcs:
-                continue
-            try:
-                sig = signature(code, funcs[0])
-            except Exception:
-                continue
-            if sig.digest is None:
-                continue
-            try:
-                text = explain(code, funcs[0])
-            except Exception:
-                continue
-            checked += 1
-            by_render.setdefault(text, set()).add(sig.digest)
-        bad = {k: v for k, v in by_render.items() if len(v) > 1}
-        assert not bad, f"{len(bad)} renders hide a digest difference"
-        assert checked > 0
+    original, rebuilt = os.environ.get("SPLICE_ORIGINAL"), os.environ.get("SPLICE_REBUILT")
+    if not original or not rebuilt:
+        pytest.skip("set SPLICE_ORIGINAL and SPLICE_REBUILT to an image pair")
+    left, right = Bytecode.from_path(original), Bytecode.from_path(rebuilt)
+    a, b = left.search_index(), right.search_index()
+    names = []
+    for name in iter_common_names(a, b):
+        func = a.find(name)[0]
+        if isinstance(func, Function) and not disasm.is_std(left, func) and len(func.ops) >= 10:
+            names.append(name)
+    by_render: dict[str, set[str]] = {}
+    checked = matches = 0
+    for name in random.Random(37).sample(names, min(60, len(names))):
+        first, second = a.find(name)[0], b.find(name)[0]
+        assert isinstance(first, Function) and isinstance(second, Function)
+        lsig, rsig = signature(left, first), signature(right, second)
+        for code, target, sig in ((left, first, lsig), (right, second, rsig)):
+            if sig.digest is not None:
+                by_render.setdefault(explain(code, target), set()).add(sig.digest)
+        checked += int(bool(lsig and rsig))
+        matches += int(lsig.matches(rsig))
+    print(f"{matches} matches, {checked} supported pairs, {min(60, len(names))} sampled methods")
+    assert checked > 0
+    assert all(len(digests) == 1 for digests in by_render.values())

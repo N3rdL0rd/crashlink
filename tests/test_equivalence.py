@@ -491,6 +491,20 @@ def test_a_private_type_is_not_merged_with_a_public_one_of_the_same_name(tmp_pat
     assert sig_named(priv, "pkg.$Mod.f") != sig_named(pub, "pkg.$Mod.f")
 
 
+def test_recursive_lifted_closure_cannot_hide_its_target(tmp_path: Path) -> None:
+    code = build_full(
+        tmp_path,
+        "recursive",
+        """class Main {
+            @:keep static function __anon_1(i:Int):Int return i <= 0 ? 0 : __anon_1(i - 1);
+            static function main() Sys.println(__anon_1(3));
+        }""",
+    )
+    fn = next(f for f in code.functions if code.full_func_name(f) == "$Main.__anon_1")
+    result = signature(code, fn)
+    assert not result and result.reason and "recursive lifted closure" in result.reason
+
+
 def test_a_function_without_a_signature_never_matches() -> None:
     from crashlink.equivalence import Signature
 
