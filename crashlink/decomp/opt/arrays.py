@@ -42,6 +42,8 @@ from ..ir import (
     IRNativeArrayNew,
     IRNativeMapNew,
     IRObjectLiteral,
+    IRStoreExpr,
+    IRUnliftedOpcode,
     IRBytesNew,
     IRCast,
     IRArrayLiteral,
@@ -59,6 +61,7 @@ from . import (
     _structurally_equal,
     _has_observable_effects,
 )
+from .inliner import _ReferenceAwareOptimizer, _ScopedLocalLifetime
 
 
 class _DefsBefore:
@@ -595,7 +598,16 @@ class IRBytesAllocOptimizer(TraversingIROptimizer):
                     self.visit_block(child)
 
 
-class IRArrayPatternOptimizer(TraversingIROptimizer):
+def _array_mentions(node: IRStatement, arr: IRLocal) -> int:
+    """Count operand slots, not objects. Don't move a literal into nested control flow."""
+    if isinstance(node, IRLocal):
+        return int(_ScopedLocalLifetime.aliases(node, arr))
+    if isinstance(node, (IRUnliftedOpcode, IRBlock)):
+        return 2  # unknown register usage
+    return sum(_array_mentions(child, arr) for child in node.get_children())
+
+
+class IRArrayPatternOptimizer(_ReferenceAwareOptimizer):
     """
     Recognise low-level HashLink array implementation patterns and rewrite them
     into high-level Haxe array operations.
@@ -644,7 +656,7 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
                     made_change = True
                     continue
 
-                obj_literal_match = self._try_array_obj_literal(block.statements, i)
+                obj_literal_match = self._try_array_obj_literal(block, i)
                 if obj_literal_match:
                     use_stmt, consumed = obj_literal_match
                     new_statements.append(use_stmt)
@@ -1045,25 +1057,13 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
         return expr.target.value.name.resolve(self.func.code) == "alloc_array"
 
     def _is_arrayobj_anon(self, expr: IRStatement) -> bool:
-        if not isinstance(expr, IRCall):
-            return False
-        if not isinstance(expr.target, IRConst) or not isinstance(expr.target.value, Function):
-            return False
-        if len(expr.args) != 1:
-            return False
-        fun = expr.target.value
-        try:
-            path = fun.resolve_file(self.func.code)
-        except Exception:
-            path = ""
-        if "ArrayObj.hx" not in path.replace("\\", "/"):
-            return False
-        try:
-            sig = fun.resolve_fun(self.func.code)
-            ret_name = disasm.type_name(self.func.code, sig.ret.resolve(self.func.code))
-        except Exception:
-            ret_name = ""
-        return "ArrayObj" in ret_name or "Array" in ret_name
+        return (
+            isinstance(expr, IRCall)
+            and len(expr.args) == 1
+            and isinstance(expr.target, IRConst)
+            and isinstance(expr.target.value, Function)
+            and disasm.is_arrayobj_alloc(self.func.code, expr.target.value)
+        )
 
     def _find_anon_call(self, node: Optional[IRStatement], arr_local: IRLocal) -> Optional[IRCall]:
         if node is None:
@@ -1140,8 +1140,9 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
         return rewrapped
 
     def _try_array_obj_literal(
-        self, stmts: List[IRStatement], start: int
+        self, block: IRBlock, start: int
     ) -> Optional[Tuple[IRStatement, int]]:
+        stmts = block.statements
         # Pattern:
         #   arr = alloc_array(type, size)
         #   [elem = expr;] arr[i] = elem
@@ -1158,6 +1159,7 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
             return None
 
         values: List[IRExpression] = []
+        lifetime = _ScopedLocalLifetime(self.func.block)
         i = start + 1
         while i < len(stmts):
             elem_expr: Optional[IRExpression] = None
@@ -1178,6 +1180,8 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
                     and s2.target.index.const_type == IRConst.ConstType.INT
                     and self._stored_local_name(s2.expr) == s1.target.name
                 ):
+                    if self._is_address_taken(s1.target) or not lifetime.dead_after(block, i + 1, s1.target):
+                        return None
                     elem_expr = self._rewrap_casts(s2.expr, s1.expr)
                     store_stmt = s2
                     i += 2
@@ -1199,8 +1203,8 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
             store_access = cast(IRArrayAccess, store_stmt.target)
             idx_const = cast(IRConst, store_access.index)
             idx = int(idx_const.value.value if hasattr(idx_const.value, "value") else idx_const.value)
-            if idx != len(values):
-                break
+            if idx != len(values) or _array_mentions(elem_expr, arr_local):
+                return None
             values.append(elem_expr)
 
         if not values:
@@ -1211,6 +1215,16 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
         use_stmt = stmts[i]
         anon_call = self._find_anon_call(use_stmt, arr_local)
         if anon_call is None:
+            return None
+        size = stmt.expr.size if isinstance(stmt.expr, IRNativeArrayNew) else cast(IRCall, stmt.expr).args[1]
+        if (
+            not isinstance(size, IRConst)
+            or size.const_type != IRConst.ConstType.INT
+            or _int_const_value(size) != len(values)
+            or self._is_address_taken(arr_local)
+            or _array_mentions(use_stmt, arr_local) != 1
+            or not lifetime.dead_after(block, i, arr_local)
+        ):
             return None
 
         assert isinstance(anon_call.target, IRConst) and isinstance(anon_call.target.value, Function)
@@ -2105,7 +2119,7 @@ class IRArrayPatternOptimizer(TraversingIROptimizer):
         return None
 
 
-class IRNativeArrayLiteralOptimizer(TraversingIROptimizer):
+class IRNativeArrayLiteralOptimizer(_ReferenceAwareOptimizer):
     """
     Fold a `hl.NativeArray<T>` schema table into an array literal.
 
@@ -2125,32 +2139,8 @@ class IRNativeArrayLiteralOptimizer(TraversingIROptimizer):
     """
 
     def visit_block(self, block: IRBlock) -> None:
-        made_change = True
-        while made_change:
-            made_change = False
-            stmts = block.statements
-            for i, stmt in enumerate(stmts):
-                match = self._try_table(stmts, i)
-                if match is not None:
-                    use_stmt, consumed, literal = match
-                    # `consumed` are the alloc and store statements; the use
-                    # statement itself is rewritten in place.
-                    drop = set(consumed)
-                    block.statements = [s for j, s in enumerate(stmts) if j not in drop]
-                    made_change = True
-                    break
-            if not made_change:
-                break
-        for stmt in block.statements:
-            for child in stmt.get_children():
-                if isinstance(child, IRBlock):
-                    self.visit_block(child)
-
-    # -- matching ---------------------------------------------------------
-
-    @staticmethod
-    def _is_native_array_new(expr: IRExpression) -> bool:
-        return isinstance(expr, IRNativeArrayNew)
+        for i in range(len(block.statements) - 1, -1, -1):
+            self._try_table(block, i)
 
     @staticmethod
     def _int_value(expr: IRExpression) -> Optional[int]:
@@ -2158,68 +2148,20 @@ class IRNativeArrayLiteralOptimizer(TraversingIROptimizer):
             return None
         return _int_const_value(expr)
 
-    def _array_access_index(self, target: IRExpression) -> Optional[int]:
-        if not (isinstance(target, IRArrayAccess) and isinstance(target.array, IRLocal)):
-            return None
-        return self._int_value(target.index)
-
-    def _stmt_touches(self, stmt: IRStatement, name: str) -> bool:
-        """True if `stmt` reads or writes the local `name` anywhere."""
-        found = False
-
-        def visit(node: IRStatement) -> None:
-            nonlocal found
-            if found:
-                return
-            if isinstance(node, IRLocal) and node.name == name:
-                found = True
-                return
-            for child in node.get_children():
-                visit(child)
-
-        visit(stmt)
-        return found
-
-    def _is_anon_arrayobj_call(self, expr: IRExpression) -> bool:
-        if not (isinstance(expr, IRCall) and len(expr.args) == 1):
-            return False
-        target = expr.target
-        if not (isinstance(target, IRConst) and isinstance(target.value, Function)):
-            return False
-        try:
-            path = target.value.resolve_file(self.func.code).replace("\\", "/")
-        except Exception:
-            return False
-        if "hl/types/Array" not in path:
-            return False
-        return self._arrayobj_anon(target.value)
-
-    def _arrayobj_anon(self, func: Function) -> bool:
-        try:
-            sig = func.resolve_fun(self.func.code)
-            ret_name = disasm.type_name(self.func.code, sig.ret.resolve(self.func.code))
-        except Exception:
-            return False
-        return "ArrayObj" in ret_name or "Array" in ret_name
-
-    def _find_use(self, stmts: List[IRStatement], arr_name: str, lo: int, hi: int):
-        """Locate `alloc(arr)` (the anonymous ArrayObj factory) inside the
-        expressions of `stmts[lo:hi]`, returning (stmt_index, call)."""
-        for j in range(lo, hi):
-            stmt = stmts[j]
-            call = self._find_anon_call_in(stmt, arr_name)
-            if call is not None:
-                return j, call
-        return None
-
     def _find_anon_call_in(self, node: Optional[IRStatement], arr_name: str) -> Optional[IRCall]:
         if node is None:
             return None
-        if isinstance(node, IRCall) and self._is_anon_arrayobj_call(node):
+        if isinstance(node, IRCall) and len(node.args) == 1:
             arg = node.args[0]
-            while isinstance(arg, IRCast):
+            while isinstance(arg, IRCast) and (arg.unsafe or arg.coercion or arg.get_type() is arg.expr.get_type()):
                 arg = arg.expr
-            if isinstance(arg, IRLocal) and arg.name == arr_name:
+            if (
+                isinstance(arg, IRLocal)
+                and arg.name == arr_name
+                and isinstance(node.target, IRConst)
+                and isinstance(node.target.value, Function)
+                and disasm.is_arrayobj_alloc(self.func.code, node.target.value)
+            ):
                 return node
         for child in node.get_children():
             if isinstance(child, (IRStatement, IRExpression)):
@@ -2228,96 +2170,60 @@ class IRNativeArrayLiteralOptimizer(TraversingIROptimizer):
                     return found
         return None
 
-    def _try_table(self, stmts: List[IRStatement], start: int):
+    def _try_table(self, block: IRBlock, start: int) -> None:
+        stmts = block.statements
         stmt = stmts[start]
         if not (isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal)):
-            return None
-        if not self._is_native_array_new(stmt.expr):
-            return None
+            return
+        if not isinstance(stmt.expr, IRNativeArrayNew):
+            return
         arr = stmt.target
-        assert isinstance(stmt.expr, IRNativeArrayNew)
+        if self._is_address_taken(arr):
+            return
         size = self._int_value(stmt.expr.size)
         if size is None or size <= 0 or size > 4096:
-            return None
+            return
         elem_type = stmt.expr.elem_type
         if not isinstance(elem_type.definition, (Virtual, Obj)):
-            # Only structure tables (schema rows) — typed scalar arrays have
-            # their own recovery paths.
-            return None
+            return
 
-        # Collect the stores and prove nothing else touches the array.
-        values: Dict[int, IRExpression] = {}
-        store_idx: List[int] = []
-        end = len(stmts)
-        for j in range(start + 1, end):
+        # Preserve store order. The dependencies of each row must still
+        # denote the same values when the literal is evaluated.
+        values: List[IRExpression] = []
+        stores: List[int] = []
+        deps: Set[IRLocal] = set()
+        for j in range(start + 1, len(stmts)):
             s = stmts[j]
-            if isinstance(s, IRAssign) and isinstance(s.target, IRArrayAccess):
-                access = s.target
-                if (
-                    isinstance(access.array, IRLocal)
-                    and access.array.name == arr.name
-                    and self._int_value(access.index) is not None
-                ):
-                    idx = cast(int, self._int_value(access.index))
-                    if idx in values:
-                        return None
-                    values[idx] = s.expr
-                    store_idx.append(j)
-                    continue
-            # The array's consumer ends the scan window; anything before it
-            # that isn't a store must not touch the array.
-            if self._stmt_touches(s, arr.name):
-                use = self._find_use(stmts, arr.name, j, j + 1)
-                if use is None:
-                    return None
-                end = j + 1
-                break
-        else:
-            return None
-        if set(values) != set(range(size)):
-            return None
-
-        # The use statement must come after the last store and reference the
-        # array only through the alloc call.
-        use_j, call = self._find_use(stmts, arr.name, store_idx[-1] + 1 if store_idx else start + 1, end)
-        if use_j is None:
-            return None
-        use_stmt = stmts[use_j]
-
-        # Every statement between alloc and use that is not a store must not
-        # touch the array (checked above) — and the stored values must be safe
-        # to move to the literal's position: no observable effects and no
-        # local they read is rewritten in between.
-        literal_values = [values[i] for i in range(size)]
-        for j, val in zip(store_idx, literal_values):
-            if self._has_side_effects(val) or not self._is_literal_row(val):
-                return None
-            deps: Set[IRLocal] = set()
-            self._collect(val, deps)
-            for k in range(j + 1, use_j):
-                if k in store_idx:
-                    continue
-                if self._invalidates(stmts[k], deps):
-                    return None
-        # Nothing may write the array local itself after the alloc.
-        for j in range(start + 1, use_j):
-            s = stmts[j]
-            if isinstance(s, IRAssign) and isinstance(s.target, IRLocal) and s.target.name == arr.name:
-                return None
-
-        # Build the literal. Its container type is the alloc call's return so
-        # downstream casts (`cast hl.types.ArrayObj.alloc(..)`) keep working.
-        fun = call.target.value if isinstance(call.target, IRConst) else None
-        assert isinstance(fun, Function)
-        sig = fun.resolve_fun(self.func.code)
-        container = sig.ret.resolve(self.func.code)
-        literal = IRArrayLiteral(self.func.code, literal_values, container)
-        literal.recovered_elem_type = elem_type
-        # Replace the alloc call inside the use statement's expression tree.
-        if not self._replace_call(use_stmt, call, literal):
-            return None
-        consumed = [start, *store_idx]
-        return use_stmt, consumed, literal
+            if isinstance(s, IRAssign) and isinstance(s.target, IRArrayAccess) and s.target.array == arr:
+                if self._int_value(s.target.index) != len(values) or len(values) >= size:
+                    return
+                if not self._is_literal_row(s.expr) or self._has_side_effects(s.expr):
+                    return
+                if _array_mentions(s.expr, arr) or self._reads_address_taken(s.expr):
+                    return
+                self._collect(s.expr, deps)
+                values.append(s.expr)
+                stores.append(j)
+                continue
+            mentions = _array_mentions(s, arr)
+            if mentions > 1 or (deps and self._invalidates(s, deps)):
+                return
+            if not mentions:
+                continue
+            if len(values) != size:
+                return
+            call = self._find_anon_call_in(s, arr.name)
+            if call is None or not _ScopedLocalLifetime(self.func.block).dead_after(block, j, arr):
+                return
+            literal = IRArrayLiteral(self.func.code, values, call.get_type())
+            literal.recovered_elem_type = elem_type
+            if not self._replace_call(s, call, literal):
+                return
+            s.adopt(stmt, *(stmts[k] for k in stores))
+            for k in reversed(stores):
+                del stmts[k]
+            del stmts[start]
+            return
 
     # -- helpers ----------------------------------------------------------
 
@@ -2343,7 +2249,7 @@ class IRNativeArrayLiteralOptimizer(TraversingIROptimizer):
                 return True
             if expr.unsafe or expr.coercion:
                 return False
-            return expr.expr.get_type().kind.value != expr.get_type().kind.value
+            return expr.expr.get_type() is not expr.get_type()
         if isinstance(expr, (IRLocal, IRConst)):
             return False
         return True
@@ -2368,18 +2274,10 @@ class IRNativeArrayLiteralOptimizer(TraversingIROptimizer):
                 self._collect(child, out)
 
     def _invalidates(self, stmt: IRStatement, locals_: Set[IRLocal]) -> bool:
-        if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal) and stmt.target in locals_:
-            return True
-        if isinstance(stmt, (IRRef, IRRefNew)) and self._expr_reads(stmt.target, locals_):
-            return True
+        if isinstance(stmt, (IRAssign, IRStoreExpr)) and isinstance(stmt.target, IRLocal):
+            if any(_ScopedLocalLifetime.aliases(stmt.target, dep) for dep in locals_):
+                return True
         return any(self._invalidates(child, locals_) for child in stmt.get_children())
-
-    def _expr_reads(self, expr: Optional[IRExpression], locals_: Set[IRLocal]) -> bool:
-        if expr is None:
-            return False
-        if isinstance(expr, IRLocal):
-            return expr in locals_
-        return any(self._expr_reads(c, locals_) for c in expr.get_children() if isinstance(c, IRExpression))
 
     def _replace_call(self, stmt: IRStatement, call: IRCall, literal: IRArrayLiteral) -> bool:
         """Swap `call` for `literal` inside `stmt`'s expression tree, in place."""

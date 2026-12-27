@@ -7,10 +7,6 @@ when haxe or the runtime is unavailable.
 """
 
 import os
-import shutil
-import subprocess
-import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -18,15 +14,13 @@ import pytest
 from crashlink import project
 from crashlink.core import Bytecode
 from crashtest.behavior import compare_programs, resolve_hl_runtime
-from crashtest.idioms import _compile_source, _haxe_env, _rebuild_project, resolve_haxe
-
-HAXE = os.environ.get("CRASHTEST_HAXE") or shutil.which("haxe")
-HAXE_405 = Path("/home/nerd/code/dcDecomp/toolchain/haxe-4.0.5")
+from crashtest.idioms import Idiom, _compile_source, _rebuild_project, resolve_haxe
 
 
 def _tool():
-    spec = os.environ.get("CRASHTEST_HAXE") or str(HAXE_405) if HAXE_405.is_dir() else None
-    tool = resolve_haxe(spec)
+    if not resolve_hl_runtime():
+        pytest.skip("no HashLink runtime found")
+    tool = resolve_haxe(os.environ.get("CRASHTEST_HAXE"))
     if tool is None:
         pytest.skip("no haxe compiler found")
     return tool
@@ -39,19 +33,12 @@ def _roundtrip(source: str, class_name: str, tmp_path: Path):
     work.mkdir(parents=True, exist_ok=True)
     src_dir = work / "src"
     src_dir.mkdir(exist_ok=True)
-    (src_dir / f"{class_name}.hx").write_text(source, encoding="utf-8")
-
-    class FakeIdiom:
-        pass
-
-    idiom = FakeIdiom()
-    idiom.main = class_name
-    idiom.class_name = class_name
-    idiom.rel = f"{class_name}.hx"
+    src = src_dir / f"{class_name}.hx"
+    src.write_text(source, encoding="utf-8")
+    idiom = Idiom(src.name, src, "", class_name, class_name)
     orig_hl = work / "orig.hl"
     ok, err = _compile_source(tool, idiom, orig_hl, src_dir)
-    if not ok:
-        pytest.skip(f"haxe compile failed: {err}")
+    assert ok, f"haxe compile failed: {err}"
 
     code = Bytecode.from_path(str(orig_hl))
     haxe_version = (4, 0) if tool.haxe_version < (4, 2) else (4, 3) if tool.haxe_version >= (4, 3) else (4, 2)
@@ -138,6 +125,28 @@ class RmwLoop {
 }
 """,
         "RmwLoop",
+        tmp_path,
+    )
+
+
+def test_adapted_closure_identity_survives_two_argument_uses(tmp_path):
+    _roundtrip(
+        """
+class SharedAdapter {
+    var value:Float = 3.0;
+    function new() {}
+    static function compare(a:Void->Float, b:Void->Float) {
+        Sys.println(a == b);
+        Sys.println(a() + b());
+    }
+    function check() {
+        var read:Void->Float = function():Dynamic { return this.value; };
+        compare(read, read);
+    }
+    static function main() { new SharedAdapter().check(); }
+}
+""",
+        "SharedAdapter",
         tmp_path,
     )
 

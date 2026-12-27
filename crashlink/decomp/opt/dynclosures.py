@@ -12,7 +12,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
-from ...core import Function, Fun
+from ...core import Fun, Function, Type
+from ..inline_calls import _argument_types
 from ..ir import (
     IRArithmetic,
     IRAssign,
@@ -30,7 +31,7 @@ from ..ir import (
     IRStatement,
     IRStoreExpr,
 )
-from . import TraversingIROptimizer
+from .inliner import _ReferenceAwareOptimizer, _ScopedLocalLifetime
 
 if TYPE_CHECKING:
     from ..function import IRFunction
@@ -51,6 +52,19 @@ def _is_forwarding_adapter(helper: "IRFunction") -> bool:
     code = helper.code
     signature = helper.func.type.resolve(code).definition
     if not isinstance(signature, Fun) or not signature.args or not helper.locals:
+        return False
+    # A forwarding lambda with an arbitrary conversion is not a Dynamic
+    # bridge. Only the erased slots of the bound function may differ.
+    inner = signature.args[0].resolve(code).definition
+    if not isinstance(inner, Fun) or len(inner.args) + 1 != len(signature.args):
+        return False
+    adapted = False
+    for source, target in zip((*inner.args, inner.ret), (*signature.args[1:], signature.ret)):
+        if source.value != target.value:
+            if source.resolve(code).kind.value != Type.Kind.DYN.value:
+                return False
+            adapted = True
+    if not adapted:
         return False
     params = [local.name for local in helper.locals[: len(signature.args)]]
     statements = list(helper.block.statements)
@@ -77,14 +91,12 @@ def _is_forwarding_adapter(helper: "IRFunction") -> bool:
         return False
     if value.target.name != params[0]:
         return False
-    forwarded: List[IRExpression] = []
     for i, arg in enumerate(value.args):
         if i + 1 >= len(params):
             return False
         unwrapped = _unwrap_casts(arg)
         if not (isinstance(unwrapped, IRLocal) and unwrapped.name == params[i + 1]):
             return False
-        forwarded.append(arg)
     if len(value.args) != len(params) - 1:
         return False
     # The bound parameter must not be rebound inside the helper.
@@ -106,7 +118,7 @@ def _walk(node: Optional[IRStatement]):
         yield from _walk(child)
 
 
-class IRDynamicClosureAdapterFold(TraversingIROptimizer):
+class IRDynamicClosureAdapterFold(_ReferenceAwareOptimizer):
     """Substitute the adapted function for the adapter temporaries at its call sites."""
 
     TARGET_OPCODES = {"InstanceClosure"}
@@ -125,7 +137,11 @@ class IRDynamicClosureAdapterFold(TraversingIROptimizer):
     def _check_adapter(self, fun: Function) -> bool:
         from ..function import IRFunction
 
-        if not fun.ops:
+        # A bridge invokes its bound function, never constructs a closure.
+        # Reject other helpers before recursively decompiling them.
+        if not any(op.op == "CallClosure" for op in fun.ops) or any(
+            op.op == "InstanceClosure" for op in fun.ops
+        ):
             return False
         try:
             helper = IRFunction(self.func.code, fun)
@@ -134,12 +150,8 @@ class IRDynamicClosureAdapterFold(TraversingIROptimizer):
         return _is_forwarding_adapter(helper)
 
     def optimize(self) -> None:
-        changed = True
-        while changed:
-            changed = False
-            for block in [n for n in _walk(self.func.block) if isinstance(n, IRBlock)]:
-                if self._fold_block(block):
-                    changed = True
+        self._counts: Optional[Dict[str, Tuple[int, int]]] = None
+        super().optimize()
 
     # -- pattern matching ----------------------------------------------------
 
@@ -169,100 +181,81 @@ class IRDynamicClosureAdapterFold(TraversingIROptimizer):
             return None
         return a.target, stmt.condition.left, b.expr
 
-    def _fold_block(self, block: IRBlock) -> bool:
-        # Locals bound to a closure value, and the null-guarded adapter results.
-        inner: Dict[str, IRBoundClosure] = {}
-        guards: Dict[str, Tuple[IRLocal, IRBoundClosure, IRConditional]] = {}
-        aliases: Dict[str, str] = {}
-        for stmt in block.statements:
-            if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal):
-                if isinstance(stmt.expr, IRBoundClosure):
-                    inner[stmt.target.name] = stmt.expr
-                elif isinstance(stmt.expr, IRLocal) and stmt.expr.name in guards:
-                    aliases[stmt.target.name] = stmt.expr.name
+    def visit_block(self, block: IRBlock) -> None:
+        # Track definitions in source order. Only a single, later, unconditional
+        # argument use can consume a fresh closure without duplicating its identity.
+        inner: Dict[str, Tuple[int, IRBoundClosure]] = {}
+        guards: Dict[str, Tuple[int, IRLocal, IRBoundClosure]] = {}
+        aliases: Dict[str, Tuple[int, str]] = {}
+        drop = set()
+        for pos, stmt in enumerate(block.statements):
             found = self._guard(stmt)
             if found is not None:
                 target, src, bound = found
-                guards[target.name] = (src, bound, stmt)
-
-        # Call arguments that are a guarded adapter result (possibly through one alias).
-        uses: List[Tuple[IRCall | IRInlineCall, int, str, str]] = []  # call, arg index, arg name, guard name
-        for stmt in block.statements:
-            for node in _walk(stmt):
-                if not isinstance(node, (IRCall, IRInlineCall)):
+                if src.name in inner:
+                    guards[target.name] = (pos, src, bound)
+                continue
+            if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal):
+                if isinstance(stmt.expr, IRBoundClosure):
+                    inner[stmt.target.name] = (pos, stmt.expr)
                     continue
-                for i, arg in enumerate(node.args):
-                    if not isinstance(arg, IRLocal):
+                if isinstance(stmt.expr, IRLocal) and stmt.expr.name in guards:
+                    aliases[stmt.target.name] = (pos, stmt.expr.name)
+                    continue
+            if not guards:
+                continue
+            # Don't sink the definition under a branch, short circuit or loop.
+            call = stmt.expr if isinstance(stmt, IRAssign) else stmt.value if isinstance(stmt, IRReturn) else stmt
+            if not isinstance(call, (IRCall, IRInlineCall)):
+                continue
+            for i, arg in enumerate(call.args):
+                if not isinstance(arg, IRLocal):
+                    continue
+                alias = aliases.get(arg.name)
+                name = alias[1] if alias else arg.name
+                if name not in guards:
+                    continue
+                guard_pos, src, bound = guards[name]
+                start, closure = inner[src.name]
+                if start >= guard_pos or (alias and alias[0] <= guard_pos):
+                    continue
+                if isinstance(call, IRCall):
+                    # A Dynamic argument context won't reconstruct the bridge.
+                    slots = _argument_types(self.func.code, call)
+                    if i >= len(slots) or slots[i] is not arg.get_type():
                         continue
-                    guard_name = aliases.get(arg.name, arg.name)
-                    if guard_name in guards:
-                        uses.append((node, i, arg.name, guard_name))
-        if not uses:
-            return False
-
-        # Every use of each involved name must be accounted for: the guard's two
-        # writes, the alias copy, and the call arguments being folded.
-        counts = self._read_write_counts(block)
-        by_guard: Dict[str, List[Tuple[IRCall | IRInlineCall, int]]] = {}
-        for call, i, arg_name, guard_name in uses:
-            by_guard.setdefault(guard_name, []).append((call, i))
-        removable: List[Tuple[str, IRConditional, Optional[str], str]] = []
-        for guard_name, call_uses in by_guard.items():
-            src, bound, cond_stmt = guards[guard_name]
-            alias_name = next((a for a, g in aliases.items() if g == guard_name), None)
-            # Reads of the guard target: the alias copy plus any direct call uses.
-            direct_uses = sum(1 for _, _, arg_name, g in uses if g == guard_name and arg_name == guard_name)
-            if counts.get(guard_name, (0, 0))[0] != direct_uses + (1 if alias_name else 0):
-                continue
-            if counts.get(guard_name, (0, 0))[1] != 2:
-                continue
-            if alias_name is not None and counts.get(alias_name, (0, 0)) != (len(call_uses) - direct_uses, 1):
-                continue
-            if not self._is_adapter(bound.fun):
-                continue
-            inner_name = src.name
-            inner_expr = inner.get(inner_name)
-            if inner_expr is None or counts.get(inner_name, (0, 0)) != (2, 1):
-                continue
-            # An arrow lambda would infer its parameter and return types from the
-            # adapted signature, losing the Dynamic typing the compiler's adapter
-            # bridge needs; the function form keeps the declared types.
-            inner_expr.prefer_function_form = True
-            removable.append((guard_name, cond_stmt, alias_name, inner_name))
-        if not removable:
-            return False
-
-        for guard_name, cond_stmt, alias_name, inner_name in removable:
-            src, bound, _ = guards[guard_name]
-            inner_expr = inner[inner_name]
-            for call, i, arg_name, g in uses:
-                if g == guard_name:
-                    call.args[i] = inner_expr
-            block.statements.remove(cond_stmt)
-            if alias_name is not None:
-                block.statements = [
-                    s
-                    for s in block.statements
-                    if not (
-                        isinstance(s, IRAssign)
-                        and isinstance(s.target, IRLocal)
-                        and s.target.name == alias_name
-                        and isinstance(s.expr, IRLocal)
-                        and s.expr.name == guard_name
-                    )
-                ]
-            # The inner closure's definition is dead once the guard is gone.
-            block.statements = [
-                s
-                for s in block.statements
-                if not (
-                    isinstance(s, IRAssign)
-                    and isinstance(s.target, IRLocal)
-                    and s.target.name == inner_name
-                    and s.expr is inner_expr
-                )
-            ]
-        return True
+                # Count the whole function: a local defined in an arm can be
+                # read again by the enclosing block after the join.
+                if self._counts is None:
+                    self._counts = self._read_write_counts(self.func.block)
+                counts = self._counts
+                if counts.get(name) != (1, 2) or counts.get(src.name) != (2, 1):
+                    continue
+                if alias and counts.get(arg.name) != (1, 1):
+                    continue
+                if not isinstance(closure.obj, IRLocal) or self._is_address_taken(closure.obj):
+                    continue
+                if any(
+                    isinstance(node, (IRAssign, IRStoreExpr))
+                    and isinstance(node.target, IRLocal)
+                    and _ScopedLocalLifetime.aliases(node.target, closure.obj)
+                    for j in range(start + 1, pos + 1)
+                    for node in _walk(block.statements[j])
+                ):
+                    continue
+                if not self._is_adapter(bound.fun):
+                    continue
+                # Arrow inference would lose the Dynamic signature needed to
+                # regenerate the compiler's adapter.
+                closure.prefer_function_form = True
+                call.args[i] = closure
+                stmt.adopt(block.statements[start], block.statements[guard_pos])
+                drop.update((start, guard_pos))
+                if alias:
+                    stmt.adopt(block.statements[alias[0]])
+                    drop.add(alias[0])
+        if drop:
+            block.statements = [s for j, s in enumerate(block.statements) if j not in drop]
 
     @staticmethod
     def _read_write_counts(block: IRBlock) -> Dict[str, Tuple[int, int]]:

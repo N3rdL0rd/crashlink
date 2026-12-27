@@ -938,6 +938,27 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
         )
         return all(not _has_observable_effects(operand) for operand in operands)
 
+    def _unconditional_read(self, expr: IRExpression, local: IRLocal) -> bool:
+        """One use, reached before any other effect or short circuit."""
+        if expr == local:
+            return True
+        if not isinstance(expr, (IRArithmetic, IRBoolExpr, IRCast, IRField)):
+            return False
+        found = False
+        for child in expr.get_children():
+            if not isinstance(child, IRExpression):
+                continue
+            if self._expr_contains_local(child, local):
+                if found or not self._unconditional_read(child, local):
+                    return False
+                found = True
+            elif not found and (
+                _has_observable_effects(child)
+                or (isinstance(expr, IRBoolExpr) and expr.op in (IRBoolExpr.CompareType.AND, IRBoolExpr.CompareType.OR))
+            ):
+                return False
+        return found
+
     def _stmt_contains_local_read(self, stmt: IRStatement, local: IRLocal) -> bool:
         """Like _stmt_contains_local but ignoring assignment targets (redefinitions)."""
         if isinstance(stmt, IRAssign):
@@ -1174,9 +1195,11 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                             new_statements.append(current_stmt)
                             i += 1
                             continue
-                        if move_only and used_outside:
-                            # Keeping the assignment alive for that later read
-                            # would evaluate the read twice.
+                        if move_only and (
+                            used_outside or not self._unconditional_read(conditional_stmt.condition, assigned_local)
+                        ):
+                            # A field or array read can throw. It must still run
+                            # once, even when the condition short-circuits.
                             new_statements.append(current_stmt)
                             i += 1
                             continue
@@ -1402,40 +1425,12 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                                 inlined_something = True
 
                     elif not inlined_something and isinstance(next_stmt, IRExpression):
-                        # Same rule as the IRAssign consumer above: the temp may
-                        # only be dropped when nothing past `next_stmt` still
-                        # reads it (a call/allocation here can also be duplicated
-                        # only when it is pure, see `_is_safe_to_duplicate`).
-                        used_outside = False
-                        if isinstance(assigned_local, IRLocal):
-                            for s in block.statements[i + 2 :]:
-                                if self._stmt_contains_local_read(s, assigned_local):
-                                    used_outside = True
-                                    break
-                                if (
-                                    isinstance(s, IRAssign)
-                                    and isinstance(s.target, IRLocal)
-                                    and _ScopedLocalLifetime.kills(s.target, assigned_local)
-                                ):
-                                    break
-                            if not used_outside:
-                                used_outside = self._read_elsewhere_in_loop(
-                                    block, assigned_local, (current_stmt, next_stmt)
-                                )
-                            if (
-                                not used_outside
-                                and (
-                                    id(block) in self._handler_blocks()
-                                    or self._expr_contains_local(expr_to_inline, assigned_local)
-                                )
-                                and self._read_beyond(assigned_local, next_stmt)
-                            ):
-                                used_outside = not _ScopedLocalLifetime(self.func.block).dead_after(
-                                    block, i + 1, assigned_local
-                                )
-                        if used_outside and not self._is_safe_to_duplicate(
-                            expr_to_inline, assigned_local
-                        ):
+                        # A call can leave this block (even by throwing) before
+                        # another read. Keep a live definition in its original
+                        # position instead of replaying it after the call.
+                        if self._read_beyond(assigned_local, next_stmt) and not _ScopedLocalLifetime(
+                            self.func.block
+                        ).dead_after(block, i + 1, assigned_local):
                             new_statements.append(current_stmt)
                             i += 1
                             continue
@@ -1446,15 +1441,13 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                             dbg_print(
                                 f"IRCondInliner: Inlining {expr_to_inline} into IRExpression statement {next_stmt} (now {modified_next_expr}) for {assigned_local}"
                             )
-                            # modified_next_expr may be a brand-new node replacing next_stmt
-                            # outright, so both original opcodes need to be carried forward.
-                            if used_outside:
-                                current_stmt.adopt(modified_next_expr)
-                                new_statements.append(modified_next_expr)
+                            # The generic rewriter only descends into known
+                            # operands. A read in another argument can remain.
+                            if _ScopedLocalLifetime(self.func.block).reads(modified_next_expr, assigned_local):
                                 new_statements.append(current_stmt)
                             else:
                                 modified_next_expr.adopt(current_stmt, next_stmt)
-                                new_statements.append(modified_next_expr)
+                            new_statements.append(modified_next_expr)
                             i += 2
                             inlined_something = True
 
@@ -4057,14 +4050,14 @@ class IRRecomputeUseFolder(_ReferenceAwareOptimizer):
                 and self._nontrivial(stmt.expr)
                 and not self._expr_contains_local(stmt.expr, stmt.target)
                 and not self._is_address_taken(stmt.target)
+                and not self._reads_address_taken(stmt.expr)
             ):
                 continue
             local = stmt.target
             expr = stmt.expr
             free = self._collect_free(expr)
-            free.discard(local.name)
-            if local.reg_idx is not None:
-                free.discard(f"reg:{local.reg_idx}")
+            if local.reg_idx is not None and f"reg:{local.reg_idx}" in free:
+                continue
             j = i + 1
             while j < len(stmts):
                 nxt = stmts[j]
@@ -4148,7 +4141,8 @@ class IRRecomputeUseFolder(_ReferenceAwareOptimizer):
         pending: List[IRStatement] = [stmt]
         while pending:
             node = pending.pop()
-            if isinstance(node, IRAssign) and isinstance(node.target, IRLocal):
+            # IRStoreExpr exposes its operands, not the IRAssign node.
+            if isinstance(node, (IRAssign, IRStoreExpr)) and isinstance(node.target, IRLocal):
                 t = node.target
                 if t.name == local.name or (
                     local.reg_idx is not None and t.reg_idx == local.reg_idx

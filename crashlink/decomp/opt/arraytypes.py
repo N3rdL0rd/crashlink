@@ -286,12 +286,11 @@ def _record_array_source(
             arr_type = expr.get_type()
         except Exception:
             return
-        if _array_type_name(arr_type, code) in _ERASED_ARRAY_TYPES:
-            # A referenced class rendered later can pick up this field type.
+        # ArrayDyn represents an explicitly dynamic or generic array. A cast
+        # at one use cannot narrow the field, including on a structure.
+        if _array_type_name(arr_type, code) == "hl.types.ArrayObj":
             cls = _class_name_of(expr.target, code)
-            # A field holding an ArrayDyn is declared `Array<Dynamic>` (or `Array<T>` of a generic class): what
-            # one user does with it says nothing about the others.
-            if cls is not None and _array_type_name(arr_type, code) != "hl.types.ArrayDyn":
+            if cls is not None:
                 key = (cls, expr.field_name)
                 previous = global_cache.get(key)
                 global_cache[key] = (

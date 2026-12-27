@@ -98,6 +98,27 @@ class SchemaL {
     assert "ArrayObj.alloc" in decompiled
 
 
+def test_wrapped_schema_preserves_access_to_native_storage(tmp_path: Path) -> None:
+    source = """
+class SharedSchema {
+    static function main() {}
+    static function schema():Array<{ var n:Int; }> {
+        var t = new hl.NativeArray<{ var n:Int; }>(1);
+        t[0] = { n: 7 };
+        var wrapped:Array<{ var n:Int; }> = cast hl.types.ArrayObj.alloc(t);
+        t[0] = { n: 8 };
+        return wrapped;
+    }
+}
+"""
+    original = _compile(source, tmp_path, "SharedSchema")
+    code, func = _schema_function(original, "SharedSchema")
+    decompiled = pseudo(IRFunction(code, func))
+    # The write after wrapping must still update the returned array.
+    assert "NativeArray" in decompiled
+    assert "ArrayObj.alloc" in decompiled
+
+
 def test_native_array_schema_table_with_enum_fields(tmp_path: Path) -> None:
     source = """
 enum PT { PInt; PFloat; PObj(a:Array<Dynamic>); }

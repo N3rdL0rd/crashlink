@@ -70,10 +70,14 @@ class TestRecomputeUseFolder(unittest.TestCase):
             text=True,
             env=env,
         )
-        if r.returncode != 0 or not hl.exists():
-            raise unittest.SkipTest(f"haxe compile failed: {r.stderr[:400]}")
+        assert r.returncode == 0 and hl.exists(), r.stderr
         cls.code = Bytecode.from_path(str(hl))
-        cls.src = {cls.code.full_func_name(f): pseudo(IRFunction(cls.code, f)) for f in cls.code.functions if isinstance(f, Function)}
+        cls.src = {
+            name: pseudo(IRFunction(cls.code, f))
+            for f in cls.code.functions
+            if isinstance(f, Function)
+            and (name := cls.code.full_func_name(f)) in {"$AbsA2.floorAbs", "$AbsA2.reassigned", "$AbsA2.operandChanged"}
+        }
 
     @classmethod
     def tearDownClass(cls):
@@ -132,13 +136,12 @@ class TestInlineReturnRecovery(unittest.TestCase):
             text=True,
             env=env,
         )
-        if r.returncode != 0 or not hl.exists():
-            raise unittest.SkipTest(f"haxe compile failed: {r.stderr[:400]}")
+        assert r.returncode == 0 and hl.exists(), r.stderr
         cls.code = Bytecode.from_path(str(hl))
         cls.src = {
-            cls.code.full_func_name(f): pseudo(IRFunction(cls.code, f))
+            name: pseudo(IRFunction(cls.code, f))
             for f in cls.code.functions
-            if isinstance(f, Function)
+            if isinstance(f, Function) and (name := cls.code.full_func_name(f)) == "$InlineReturn.h"
         }
 
     @classmethod
