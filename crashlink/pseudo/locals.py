@@ -1128,7 +1128,7 @@ def _read_names(stmt: Optional[IRStatement], memo: Dict[int, FrozenSet[str]]) ->
     elif isinstance(stmt, IRNew):
         parts = list(stmt.constructor_args)
     elif isinstance(stmt, IRTrace):
-        parts = [stmt.msg]
+        parts = stmt.get_children()
     elif isinstance(stmt, IRReturn):
         parts = [stmt.value]
     elif isinstance(stmt, IRAssign):
@@ -1212,7 +1212,7 @@ def _contains_local_name_walk(local_name: str, stmt: IRStatement) -> bool:
     if isinstance(stmt, IRNew):
         return any(_contains_local_name_walk(local_name, arg) for arg in stmt.constructor_args)
     if isinstance(stmt, IRTrace):
-        return _contains_local_name_walk(local_name, stmt.msg)
+        return any(_contains_local_name_walk(local_name, arg) for arg in stmt.get_children())
     if isinstance(stmt, IRReturn):
         return stmt.value is not None and _contains_local_name_walk(local_name, stmt.value)
     if isinstance(stmt, IRAssign):
@@ -1730,12 +1730,12 @@ def _sunk_declaration(
     scopes: Optional[Dict[int, _SunkScope]] = None,
 ) -> None:
     """Record `local_name`'s declaration for emission before its first use."""
-    target = _sunk_declaration_target(root, local_name, scopes)
+    target = _sunk_declaration_target(root, local_name, scopes, initialized=init is not None)
     out.setdefault(target, []).append((local_name, type_str, init))
 
 
 def _sunk_declaration_target(
-    root: IRBlock, local_name: str, scopes: Optional[Dict[int, _SunkScope]] = None
+    root: IRBlock, local_name: str, scopes: Optional[Dict[int, _SunkScope]] = None, *, initialized: bool = False
 ) -> IRStatement:
     """The statement before which `var local_name;` must be emitted.
 
@@ -1747,7 +1747,7 @@ def _sunk_declaration_target(
     """
     if scopes is None:
         scopes = _sunk_scopes(root)
-    mentions = _sunk_mentions(root, local_name, scopes)
+    mentions = _sunk_mentions(root, local_name, scopes, initialized)
     if not mentions:
         return root.statements[0] if root.statements else root
     # Innermost scope of each mention, then their lowest common ancestor.
@@ -1850,13 +1850,19 @@ class _SunkScope:
 
 
 def _sunk_mentions(
-    root: IRBlock, local_name: str, scopes: Dict[int, _SunkScope]
+    root: IRBlock, local_name: str, scopes: Dict[int, _SunkScope], initialized: bool
 ) -> List[Tuple[int, _SunkScope]]:
     """(id(stmt), scope) for each statement that mentions `local_name`, where
     `scope` is the innermost braced scope containing that mention."""
     found: List[Tuple[int, _SunkScope]] = []
 
     def visit_stmt(stmt: IRStatement, scope: _SunkScope) -> None:
+        if initialized and isinstance(stmt, (IRWhileLoop, IRForEachLoop, IRIntRangeLoop, IRPrimitiveLoop)):
+            # A default initializes the local once. Moving it inside the loop
+            # would reset a value carried from the previous iteration.
+            if _sunk_subtree_mentions(stmt, local_name):
+                found.append((id(stmt), scope))
+            return
         if _sunk_header_mentions(stmt, local_name):
             found.append((id(stmt), scope))
         for child, is_scope in _sunk_child_scopes(stmt):
@@ -1897,6 +1903,20 @@ def _sunk_header_mentions(stmt: IRStatement, local_name: str) -> bool:
             walk(child)
 
     walk(stmt)
+    if (
+        not found
+        and isinstance(stmt, IRWhileLoop)
+        and isinstance(stmt.condition, IRBoolExpr)
+        and stmt.condition.op == IRBoolExpr.CompareType.TRUE
+    ):
+        # The renderer can turn a trailing break test (or continue test
+        # followed by break) into `} while (test);`, outside the body.
+        body = stmt.body.statements
+        end = len(body) - 1
+        if end >= 0 and isinstance(body[end], IRBreak):
+            end -= 1
+        if end >= 0 and isinstance(tail := body[end], IRConditional):
+            walk(tail.condition)
     return found
 
 

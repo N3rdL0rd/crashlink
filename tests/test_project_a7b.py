@@ -6,8 +6,14 @@
 """
 
 import re
+import shutil
+from pathlib import Path
+
+import pytest
 
 from crashlink.pseudo.closures import _sub_outside_struct_types, _unshadow_captures
+from crashtest.behavior import resolve_hl_runtime
+from .test_arrays2 import roundtrip
 
 
 def test_sub_outside_struct_types_leaves_members_alone() -> None:
@@ -41,15 +47,35 @@ def test_unshadow_captures_keeps_type_annotation_names() -> None:
     assert "var duration_:Int" in out or "var duration_ :Int" in out or "duration_" in out
 
 
+def test_unshadow_keeps_generic_structure_and_literal_field_names() -> None:
+    body = (
+        "var rows: Array<{ var duration: Int; }> = [];\n"
+        "var duration: Int = 3;\n"
+        "rows.push({ duration: duration });\n"
+        "consume(rows, duration);"
+    )
+    assert _unshadow_captures(body, ["duration"]) == (
+        "var rows: Array<{ var duration: Int; }> = [];\n"
+        "var duration_: Int = 3;\n"
+        "rows.push({ duration: duration_ });\n"
+        "consume(rows, duration_);"
+    )
+
+
+def test_unshadow_preserves_local_symbol_boundaries() -> None:
+    from crashlink.pseudo.doc import mark, marked, render_marked
+    from crashlink.pseudo.symbols import SymbolRef
+
+    ref = SymbolRef.local(1, "x")
+    with marked() as table:
+        body = f"var {mark('x', ref, True)}: Int = 1; return {mark('x', ref)} + 1;"
+        rendered = render_marked(_unshadow_captures(body, ["x"]), table)
+    assert rendered.text == "var x_: Int = 1; return x_ + 1;"
+    spans = rendered.spans_of(ref)
+    assert [(rendered.text[s.start:s.end], s.is_def) for s in spans] == [("x_", True), ("x_", False)]
+
+
 # --- empty-array literal ascription -------------------------------------------
-
-import shutil
-import subprocess
-from pathlib import Path
-from typing import Dict, Tuple
-
-from crashtest.behavior import resolve_hl_runtime
-from .test_arrays2 import roundtrip
 
 
 def _program_output(text: str) -> str:
@@ -59,22 +85,13 @@ def _program_output(text: str) -> str:
     )
 
 
-ARRAY_SOURCE = """
-class Werewolf extends en.Entity {
-    public function new() { super.new(); }
-}
-class en_Entity {}
-class Main {
-    static function main() {
-        var xs:Array<Werewolf> = [];
-        for (e in [new Werewolf()]) xs.push(e);
-        Sys.println(xs.length);
-    }
-}
-"""
+@pytest.fixture
+def tools() -> None:
+    if not shutil.which("haxe") or resolve_hl_runtime() is None:
+        pytest.skip("project round trips require Haxe and HashLink")
 
 
-def test_alloc_array_type_argument_is_the_declared_element_type(tmp_path: Path) -> None:
+def test_alloc_array_type_argument_is_the_declared_element_type(tmp_path: Path, tools) -> None:
     """`var a:Array<Base> = []; a.push(new Sub())`: the `alloc_array(Base, 0)` names the
     declared element type; the pushes only prove subtypes, so the declaration (and the
     `[]` ascription) must say `Base`, not `Sub`."""
@@ -122,7 +139,7 @@ class Main {
     assert found
 
 
-def test_sub_typed_array_keeps_sub_element_type(tmp_path: Path) -> None:
+def test_sub_typed_array_keeps_sub_element_type(tmp_path: Path, tools) -> None:
     """`var a:Array<Sub> = []` with only `Sub` evidence stays `Array<Sub>`: the alloc
     argument is `Sub` itself, not a supertype."""
     sources, original, rebuilt = roundtrip(

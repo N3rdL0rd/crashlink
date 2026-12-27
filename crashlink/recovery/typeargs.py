@@ -270,13 +270,9 @@ def constraints(code: Bytecode, func: Function | Native) -> Dict[int, Dict[str, 
 #
 # The evidence is at the call sites: an argument register typed with a class's
 # static object (`$Sub`) is a `Class<Sub>` value, and a result the compiler
-# `UnsafeCast`s to `Sub` is a result typed `T = Sub`. One `Class` parameter plus
-# a result cast to the passed class at any call is enough: a concrete
-# `Class<Res>` parameter could not have been passed `Class<Sub>`.
+# `UnsafeCast`s to `Sub` is evidence that `T = Sub`. Different classes passed
+# alone are weaker evidence: a `Class<Dynamic>` also accepts them.
 # ============================================================================
-
-_class_params_cache: Dict[int, Tuple["weakref.ReferenceType[Bytecode]", Dict[int, "ClassParamGeneric"]]] = {}
-_class_params_lock = threading.Lock()
 
 
 class ClassParamGeneric(NamedTuple):
@@ -296,16 +292,18 @@ def _is_class_type(code: Bytecode, typ: "tIndex") -> bool:
 
 
 def _class_arg_type(code: Bytecode, caller: Function, op: Opcode, position: int) -> Optional[Obj]:
-    """The class a `Class<X>` argument register was filled with, as its static object."""
+    """The instance type X of a `Class<X>` argument, if it has one."""
     args = _call_args(op)
     if args is None or position >= len(args):
         return None
     reg = caller.regs[args[position]].resolve(code).definition
     if not (isinstance(reg, Obj) and reg.is_static):
         return None
-    instance = reg.dynamic
-    # An enum's `$` object is not a `Class<T>` argument.
-    return reg if isinstance(instance, Obj) else None
+    try:
+        return reg.dynamic
+    except ValueError:
+        # An enum's `$` object has no corresponding instance class.
+        return None
 
 
 def _result_cast_to(code: Bytecode, caller: Function, op_index: int, instance: Obj) -> bool:
@@ -318,59 +316,42 @@ def _result_cast_to(code: Bytecode, caller: Function, op_index: int, instance: O
     if following.op != "UnsafeCast" or following.df["src"].value != dst.value:
         return False
     cast_type = caller.regs[following.df["dst"].value].resolve(code).definition
-    if instance.is_static:
-        return cast_type is instance.dynamic
     return cast_type is instance
-
-
-def _compute_class_params(code: Bytecode) -> Dict[int, ClassParamGeneric]:
-    index = code.xref_index()
-    result: Dict[int, ClassParamGeneric] = {}
-    for func in code.functions:
-        signature = func.type.resolve(code).definition
-        if not isinstance(signature, Fun) or code.partial_func_name(func) == "__constructor__":
-            continue
-        candidates = [
-            i for i, a in enumerate(signature.args) if _is_class_type(code, a)
-        ]
-        if not candidates:
-            continue
-        # One type variable per function for now: `Class<T>` plus a `T` return.
-        for position in candidates:
-            returns_var = False
-            classes: Set[int] = set()
-            for ref in index.callers_of(func.findex.value):
-                caller = code.fn(ref.source_index, native=False)
-                if ref.opcode_index is None or not isinstance(caller, Function):
-                    continue
-                op = caller.ops[ref.opcode_index]
-                if op.op not in ("Call0", "Call1", "Call2", "Call3", "Call4", "CallN", "CallMethod", "CallThis"):
-                    continue
-                static_obj = _class_arg_type(code, caller, op, position)
-                if static_obj is None:
-                    continue
-                classes.add(id(static_obj))
-                if _result_cast_to(code, caller, ref.opcode_index, static_obj):
-                    returns_var = True
-            if returns_var or len(classes) > 1:
-                # A result cast to the passed class proves `T` is returned; more
-                # than one class passed proves the parameter itself is `Class<T>`
-                # (a concrete `Class<X>` could not take the others). One class and
-                # no result cast is indistinguishable from a concrete parameter.
-                result[func.findex.value] = ClassParamGeneric(position, returns_var)
-                break
-    return result
 
 
 def class_param_generics(code: Bytecode, func: Function | Native) -> Optional[ClassParamGeneric]:
     """The `Class<T>` type parameter of `func`, when its callers prove one."""
-    key = id(code)
-    with _class_params_lock:
-        cached = _class_params_cache.get(key)
-        if cached is None or cached[0]() is not code:
-            cached = (weakref.ref(code), _compute_class_params(code))
-            _class_params_cache[key] = cached
-    return cached[1].get(func.findex.value)
+    if not isinstance(func, Function):
+        return None
+    signature = func.type.resolve(code).definition
+    if not isinstance(signature, Fun):
+        return None
+    # The xref index already groups callers by function. Inspect only this
+    # signature's candidates, not every function in the image on first use.
+    fallback = None
+    for position, arg in enumerate(signature.args):
+        if not _is_class_type(code, arg):
+            continue
+        if code.partial_func_name(func) == "__constructor__":
+            return None
+        first = None
+        for ref in code.xref_index().callers_of(func.findex.value):
+            if ref.opcode_index is None:
+                continue
+            caller = code.fn(ref.source_index, native=False)
+            if not isinstance(caller, Function):
+                continue
+            op = caller.ops[ref.opcode_index]
+            instance = _class_arg_type(code, caller, op, position)
+            if instance is None:
+                continue
+            if _result_cast_to(code, caller, ref.opcode_index, instance):
+                return ClassParamGeneric(position, True)
+            if first is None:
+                first = instance
+            elif instance is not first and fallback is None:
+                fallback = ClassParamGeneric(position, False)
+    return fallback
 
 
 # ============================================================================
@@ -531,25 +512,11 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                 r = parent[r]
             return r
 
-        def union(dst: int, src: int) -> None:
-            rd, rs = find(dst), find(src)
-            if rd == rs:
-                return
-            parent[rd] = rs
-            ad, as_ = alloc_elems.pop(rd, None), alloc_elems.pop(rs, None)
-            if ad is not None and as_ is not None:
-                if code.type_index_of(ad.definition) == code.type_index_of(as_.definition):
-                    alloc_elems[rs] = ad
-            elif ad is not None or as_ is not None:
-                alloc_elems[rs] = ad if ad is not None else as_
-
         evidence: Dict[int, Set[str]] = {}
-        # The Type each evidence name was read from, where the read kept one (a `Null<T>` boxed
-        # basic has none): the allocation's element type is authoritative only over subtypes.
-        evidence_types: Dict[int, Set[Type]] = {}
-        # The element type each array register's `alloc_array(T, n)` recorded, by union-find root:
-        # `[]`'s `T` is the declared element type (pushes only ever prove subtypes of it).
-        alloc_elems: Dict[int, Type] = {}
+        # Keep the type paired with its own annotation. A register can hold
+        # several subtypes, and a boxed basic has no corresponding Type here.
+        evidence_types: Dict[Tuple[int, str], Type] = {}
+        allocations: List[Tuple[int, Type]] = []
         type_regs: Dict[int, Type] = {}
         pending_alloc: Dict[int, Type] = {}
         nested: List[Tuple[int, int]] = []
@@ -615,12 +582,7 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
             name, typ = found
             evidence.setdefault(reg, set()).add(name)
             if typ is not None:
-                evidence_types.setdefault(reg, set()).add(typ)
-
-        def read_evidence(reg: int, at: int) -> None:
-            found = stored_name(reg, at)
-            if found is not None:
-                add_evidence(reg, found)
+                evidence_types[reg, name] = typ
 
         def followed_conversion(at: int, reg: int) -> Optional[Opcode]:
             current = reg
@@ -647,6 +609,10 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
         for index, op in enumerate(ops):
             name, df = op.op, op.df
             written = df.get("dst")
+            if written is not None:
+                type_regs.pop(written.value, None)
+                pending_alloc.pop(written.value, None)
+                backing.pop(written.value, None)
             if written is not None and regs[written.value] in array_types and name not in _CAST_OR_COPY:
                 # A value read off a field, a global or a user function has the type that declares
                 # it, which names no element type: a declaration naming one would not accept it.
@@ -660,19 +626,18 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                     and regs[df["src"].value] in array_types
                     and df["dst"].value not in reused
                 ):
-                    union(df["dst"].value, df["src"].value)
+                    parent[find(df["dst"].value)] = find(df["src"].value)
             elif (
                 name == "Call2"
-                and "fun" in df
-                and isinstance(code.fn(df["fun"].value), Native)
-                and code.fn(df["fun"].value).name.resolve(code) == "alloc_array"
                 and df["arg0"].value in type_regs
+                and isinstance(native := code.fn(df["fun"].value), Native)
+                and native.name.resolve(code) == "alloc_array"
             ):
                 pending_alloc[df["dst"].value] = type_regs[df["arg0"].value]
             elif name == "Call1" and df.get("arg0") is not None and df["arg0"].value in pending_alloc:
                 elem = pending_alloc.pop(df["arg0"].value)
                 if regs[df["dst"].value] in array_types:
-                    alloc_elems[df["dst"].value] = elem
+                    allocations.append((df["dst"].value, elem))
             elif name == "Field" and regs[df["obj"].value] in array_types:
                 owner = code.types[regs[df["obj"].value]].definition
                 if isinstance(owner, Obj) and _field_name(code, owner, df["field"].value) == "array":
@@ -687,9 +652,10 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                     continue
                 if follow.op == "SafeCast":
                     continue
-                ann = element_name(func.regs[follow.df["dst"].value].resolve(code))
+                element = func.regs[follow.df["dst"].value].resolve(code)
+                ann = element_name(element)
                 if ann is not None:
-                    evidence.setdefault(backing[df["array"].value], set()).add(ann)
+                    add_evidence(backing[df["array"].value], (ann, element))
             elif name == "SetArray" and df["array"].value in backing:
                 stored = stored_name(df["src"].value, index)
                 if stored is not None:
@@ -714,9 +680,10 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                             if regs[follow.df["dst"].value] in array_types:
                                 nested.append((args[0], follow.df["dst"].value))
                             else:
-                                popped = element_name(func.regs[follow.df["dst"].value].resolve(code))
+                                element = func.regs[follow.df["dst"].value].resolve(code)
+                                popped = element_name(element)
                                 if popped is not None:
-                                    evidence.setdefault(args[0], set()).add(popped)
+                                    add_evidence(args[0], (popped, element))
 
         def solve() -> Dict[int, Set[str]]:
             solved: Dict[int, Set[str]] = {}
@@ -761,34 +728,40 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                 current = nxt if isinstance(nxt, Obj) else None
             return False
 
-        for reg in list(parent):
+        # Resolve allocations after all copies have been joined. An allocation
+        # alone is evidence (even an empty array may never be read or pushed).
+        # Conflicting allocations on a reused register invalidate the hint.
+        declared: Dict[int, Tuple[str, Type]] = {}
+        conflicted: Set[int] = set()
+        for reg, elem in allocations:
+            root = find(reg)
+            annotation = alloc_annotation(elem)
+            if annotation is None or (root in declared and declared[root][0] != annotation):
+                conflicted.add(root)
+            else:
+                declared[root] = (annotation, elem)
+        for root in conflicted:
+            declared.pop(root, None)
+        if declared:
+            for member, names in evidence.items():
+                root = find(member)
+                if root not in declared:
+                    continue
+                annotation, elem = declared[root]
+                for name in names:
+                    typ = evidence_types.get((member, name))
+                    if name != annotation and (typ is None or not is_subtype(typ, elem)):
+                        del declared[root]
+                        break
+
+        for reg in parent:
             root = find(reg)
             if regs[reg] not in array_types or root in unrefinable:
                 continue
-            alloc = alloc_elems.get(root)
-            alloc_ann = alloc_annotation(alloc) if alloc is not None else None
             names_here = solved.get(root)
-            if alloc_ann is not None:
-                # `alloc_array(T, n)`'s `T` is the declared element type: every pushed or stored
-                # value is a subtype of it, so it is authoritative whenever the evidence agrees
-                # (or is silent). Evidence that is not a subtype of it contradicts and wins.
-                items: Set[Tuple[str, Optional[Type]]] = set()
-                for member, names in evidence.items():
-                    if find(member) == root:
-                        types_here = evidence_types.get(member, set())
-                        for name in names:
-                            items.add((name, next(iter(types_here)) if len(types_here) == 1 else None))
-                if alloc is not None and all(
-                    name == alloc_ann
-                    or (
-                        typ is not None
-                        and (is_subtype(typ, alloc) or alloc_annotation(typ) == alloc_ann)
-                    )
-                    for name, typ in items
-                ):
-                    result[(func.findex.value, reg)] = alloc_ann
-                    continue
-            if names_here is not None and len(names_here) == 1:
+            if root in declared:
+                result[(func.findex.value, reg)] = declared[root][0]
+            elif names_here is not None and len(names_here) == 1:
                 result[(func.findex.value, reg)] = next(iter(names_here))
     return result
 
@@ -1091,6 +1064,7 @@ def _register_webs(
         else:
             following = [i + 1]
         successors.append([k for k in following if 0 <= k < count])
+    writes = [_op_writes(op) for op in ops]
     entry: _State = {reg: frozenset({-1}) for reg in registers}
     states: List[Optional[_State]] = [None] * count
     if count:
@@ -1102,7 +1076,7 @@ def _register_webs(
         queued.discard(i)
         state = states[i]
         assert state is not None
-        written = _op_writes(ops[i])
+        written = writes[i]
         out = state
         if written is not None and written in registers:
             out = dict(state)
@@ -1112,8 +1086,17 @@ def _register_webs(
             if before is None:
                 states[k] = out
             else:
-                merged: _State = {reg: before[reg] | out.get(reg, frozenset()) for reg in registers}
-                if merged == before:
+                if before is out:
+                    continue
+                merged: Optional[_State] = None
+                for reg, incoming in out.items():
+                    have = before[reg]
+                    if incoming <= have:
+                        continue
+                    if merged is None:
+                        merged = dict(before)
+                    merged[reg] = have | incoming
+                if merged is None:
                     continue
                 states[k] = merged
             if k not in queued:
@@ -1140,8 +1123,7 @@ def _register_webs(
             if defs:
                 reads[(i, reg)] = defs[0]
     def_web: Dict[Tuple[int, int], int] = {}
-    for i, op in enumerate(ops):
-        written = _op_writes(op)
+    for i, written in enumerate(writes):
         if written is not None and written in registers:
             def_web[(written, i)] = find(i)
     return def_web, {key: find(d) for key, d in reads.items()}

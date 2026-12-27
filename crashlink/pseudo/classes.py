@@ -83,17 +83,11 @@ def _method_pseudo(ir_func: IRFunction, is_instance: bool, dynamic: Optional[Obj
     try:
         return _generate_function_pseudo(ir_func)
     except Exception as exc:
-        from . import api as _api
+        from .api import _failure_stub
 
-        try:
-            stub = _api._stub_method(ir_func.code, ir_func.func, is_instance, dynamic)
-        except Exception:
-            stub = None
-        comment = f"// decompilation failed: {type(exc).__name__}: {exc}"
-        if stub is None:
-            name = ir_func.code.partial_func_name(ir_func.func)
-            stub = f"function {name or 'f' + str(ir_func.func.findex.value)}() {{}}"
-        return f"{comment}\n{stub}"
+        return _failure_stub(
+            ir_func.code, ir_func.func, exc, is_instance, dynamic, getattr(ir_func, "_anon_name", None)
+        )
 
 
 def _closure_context_body(helper_ir: IRFunction) -> Optional[Tuple[List[str], str]]:
@@ -821,17 +815,9 @@ def _class_body(
 
     # Methods whose IR could not be built at all still get a signature stub.
     for func, exc, is_static_side in getattr(ir_class, "failed_methods", []):
-        try:
-            from . import api as _api
+        from .api import _failure_stub
 
-            stub = _api._stub_method(code, func, not is_static_side, primary_obj)
-        except Exception:
-            stub = None
-        comment = f"// decompilation failed: {type(exc).__name__}: {exc}"
-        if stub is None:
-            name = code.partial_func_name(func)
-            stub = f"function {name or 'f' + str(func.findex.value)}() {{}}"
-        for line in f"{comment}\n{stub}".split("\n"):
+        for line in _failure_stub(code, func, exc, not is_static_side, primary_obj).split("\n"):
             output_lines.append(f"{indent_str}{line}")
         output_lines.append("")
 

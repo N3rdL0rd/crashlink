@@ -26,6 +26,7 @@ class Main {
     static function main() {
         var d = new pk.Dyn.Dyn();
         d.a(); d.b(); d.c();
+        Sys.println(new pk.Mod.Sub().v);
         Sys.println(pk.Mod.Mod.use() + pk.Other.Other.get());
     }
 }
@@ -62,7 +63,8 @@ class Mod {
 // A secondary type: bytecode names it `pk.Sub`, source `pk.Mod.Sub` — the shape
 // `steam.ugc.Result` has for `steam.ugc.Query.Result` in the hlsteam library.
 class Sub {
-    public var v:Int = 0;
+    public var v:Int;
+    public function new() { v = 1; }
 }
 
 abstract Abs(Int) from Int to Int {
@@ -159,3 +161,4 @@ def test_exclude_package_keeps_references_compilable(original: Path) -> None:
     files = project.export(code, exclude_packages=["pk"])
     main = files["src/Main.hx"]
     assert "pk.Dyn" in main and "pk.Mod" in main
+    assert "new pk.Mod.Sub()" in main

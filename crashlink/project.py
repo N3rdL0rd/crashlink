@@ -469,21 +469,27 @@ def _dynamic_function_order(code: Bytecode, definition: Obj) -> List[str]:
             if def_index is not None and str(ops[def_index].op) == "InstanceClosure":
                 field_index = df.get("field")
                 if field_index is not None and 0 <= field_index.value < len(fields):
-                    order.append(fields[field_index.value].name.resolve(code))
+                    field_name = fields[field_index.value].name.resolve(code)
+                    if field_name not in order:
+                        order.append(field_name)
         dst = df.get("dst")
         if dst is not None:
             written[dst.value] = index
     return order
 
 
-_DYNAMIC_FUNCTION = re.compile(r"\bdynamic\s+function\s+([A-Za-z_]\w*)")
+_DYNAMIC_FUNCTION = re.compile(r"\b(?:public|private)\s+(?:override\s+)?dynamic\s+function\s+([A-Za-z_]\w*)")
 
 
 def _dynamic_function_name(block: List[str]) -> Optional[str]:
     for line in block:
+        if not line.strip() or line.lstrip().startswith("//"):
+            continue
         found = _DYNAMIC_FUNCTION.search(line)
         if found is not None:
             return found.group(1)
+        if not line.lstrip().startswith("@:"):
+            break
     return None
 
 
@@ -677,12 +683,14 @@ def _render(code: Bytecode, declaration: Declaration, stubs: bool, externs: "pse
             text = pseudo._class_body(IRClass(code, definition), module=target)[0]
         except Exception as e:
             # Keep the project whole: the type with its signatures, and why it isn't decompiled.
-            text = f"// decompilation failed: {type(e).__name__}: {e}\n" + pseudo._stub_class(
+            message = " ".join(str(e).splitlines())
+            text = f"// decompilation failed: {type(e).__name__}: {message}\n" + pseudo._stub_class(
                 code, definition, target
             )
     if declaration.kind == "class":
         text = _order_static_members(text, declaration.name, _static_slots(code, definition))
-        text = _order_dynamic_members(text, declaration.name, _dynamic_function_order(code, definition))
+        if text.count("dynamic function ") >= 2:
+            text = _order_dynamic_members(text, declaration.name, _dynamic_function_order(code, definition))
     return text
 
 

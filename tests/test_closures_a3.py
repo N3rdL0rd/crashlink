@@ -10,7 +10,6 @@ import pytest
 
 from crashlink import Bytecode, project
 from crashtest.behavior import resolve_hl_runtime
-from .test_closures_corpus import roundtrip
 
 
 @pytest.fixture(autouse=True)
@@ -22,7 +21,7 @@ def _tools() -> None:
 def _run(program: Path) -> str:
     runtime = resolve_hl_runtime()
     assert runtime is not None
-    result = subprocess.run([runtime, str(program)], capture_output=True, text=True, timeout=20)
+    result = subprocess.run([runtime, str(program), "4"], capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
     # Some HashLink builds print `[hlmod]` banners/timings to stdout.
     return "\n".join(l for l in result.stdout.splitlines() if not l.startswith("[hlmod]"))

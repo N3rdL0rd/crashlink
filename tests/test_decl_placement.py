@@ -12,9 +12,8 @@ from crashlink.decomp import IRFunction
 from crashlink.pseudo import pseudo
 from crashtest.behavior import compile_haxe
 
-# `tmp` is used in two separate loops, so its declaration must sit at function
-# scope but *after* `acc`'s initializer and before the first loop — the position
-# the original source declared it at — not in the hoisted block above `acc`.
+# `tmp` is written before every read inside one loop, so its declaration
+# can stay in the loop body instead of being hoisted above `acc`.
 # `inner` is only used inside the `if` body, so its declaration sinks into that
 # block.
 SOURCE = """
@@ -81,6 +80,45 @@ def test_branch_local_declared_inside_if_body(program: Bytecode) -> None:
     # `inner` is only read inside the true branch: its declaration must be
     # inside that block, not hoisted above the `if`.
     assert if_pos < inner_decl < else_pos
+
+
+def test_do_while_test_can_see_body_result(program: Bytecode) -> None:
+    from crashlink.decomp.ir import (
+        IRAssign, IRBlock, IRBoolExpr, IRBreak, IRConditional, IRConst, IRLocal, IRReturn, IRWhileLoop,
+    )
+
+    func = next(f for f in program.functions if program.full_func_name(f).endswith("Probe.work"))
+    ir = IRFunction(program, func)
+    value = IRLocal("result", func.type.resolve(program).definition.ret, program)
+    one = IRConst(program, IRConst.ConstType.INT, value=1)
+    body = IRBlock(program)
+    exit_block = IRBlock(program)
+    exit_block.statements = [IRBreak(program)]
+    check = IRBoolExpr(program, IRBoolExpr.CompareType.EQ, value, one)
+    body.statements = [
+        IRAssign(program, value, one),
+        IRConditional(program, check, exit_block, IRBlock(program)),
+    ]
+    loop = IRWhileLoop(program, IRBoolExpr(program, IRBoolExpr.CompareType.TRUE), body)
+    ir.block.statements = [loop, IRReturn(program, one)]
+    text = pseudo(ir)
+    assert text.index("var result: Int;") < text.index("do {") < text.index("result = 1;")
+    assert "} while (result != 1);" in text
+
+
+def test_loop_carried_default_is_not_reinitialized(program: Bytecode) -> None:
+    from crashlink.decomp.ir import IRArithmetic, IRAssign, IRBlock, IRConst, IRLocal, IRReturn, IRWhileLoop
+
+    func = next(f for f in program.functions if program.full_func_name(f).endswith("Probe.work"))
+    ir = IRFunction(program, func)
+    value = IRLocal("total", func.type.resolve(program).definition.ret, program)
+    one = IRConst(program, IRConst.ConstType.INT, value=1)
+    body = IRBlock(program)
+    increment = IRArithmetic(program, value, one, IRArithmetic.ArithmeticType.ADD)
+    body.statements = [IRAssign(program, value, increment)]
+    ir.block.statements = [IRWhileLoop(program, ir.locals[0], body), IRReturn(program, one)]
+    text = pseudo(ir)
+    assert text.index("var total: Int = 0;") < text.index("while (flag)")
 
 
 def test_sunk_decl_with_initialiser_in_try_has_single_equals(tmp_path_factory) -> None:

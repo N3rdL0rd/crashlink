@@ -27,6 +27,8 @@ from ..decomp import (
     IREnumField,
     IRReturn,
     IRStoreExpr,
+    IRWhileLoop,
+    IRPrimitiveLoop,
     IRForEachLoop,
     IRIntRangeLoop,
     IRUnliftedOpcode,
@@ -125,7 +127,7 @@ def _written_after(expr: "IRBoundClosure", ir_function: Optional[IRFunction]) ->
     for node in _walk_ir(ir_function.block):
         if node is expr:
             seen = True
-        elif seen and isinstance(node, IRAssign) and isinstance(node.target, IRLocal):
+        elif seen and isinstance(node, (IRAssign, IRStoreExpr)) and isinstance(node.target, IRLocal):
             if node.target.name == expr.obj.name:
                 return True
     return False
@@ -173,7 +175,7 @@ def _capture_writes(
     Captures are plain locals or reads of an enclosing closure's context parameter; a write
     is a local assignment (including one folded into an expression as `IRStoreExpr`), a write
     to a captured context field, or a loop binding the captured variable as its element."""
-    if isinstance(node, IRAssign):
+    if isinstance(node, (IRAssign, IRStoreExpr)):
         target = node.target
         if isinstance(target, IRLocal) and target in locals_:
             return True
@@ -183,9 +185,6 @@ def _capture_writes(
             and target.value.name == ctx_param
             and target.field_name in field_names
         )
-    if isinstance(node, IRStoreExpr):
-        target = node.assign.target
-        return isinstance(target, IRLocal) and target in locals_
     if isinstance(node, IRUnliftedOpcode):
         # A raw opcode can write a register without naming the local it maps to.
         return True
@@ -219,47 +218,33 @@ def _captures_stable(ir_func: IRFunction, block: IRBlock, idx: int, captured: Li
     path = ancestry(ir_func.block)
     if path is None:
         return False
-    settled = {id(s) for owner, at in path for s in owner.statements[:at]}
+    settled: Set[int] = set()
+    loop_ancestors: Set[int] = set()
+    for owner, at in path:
+        # A preceding sibling *inside* a loop can still execute after the
+        # capture on the next iteration. Only a loop's element binding is
+        # intrinsically fresh on every pass.
+        if not loop_ancestors:
+            settled.update(id(s) for s in owner.statements[:at])
+        parent = owner.statements[at]
+        if owner is not block and isinstance(
+            parent, (IRWhileLoop, IRPrimitiveLoop, IRForEachLoop, IRIntRangeLoop)
+        ):
+            loop_ancestors.add(id(parent))
     locals_ = [c for c in captured if isinstance(c, IRLocal)]
     ctx_param = getattr(ir_func, "_ctx_param_name", None)
     field_names = {
         c.field_name for c in captured if isinstance(c, IREnumField) and isinstance(c.value, IRLocal)
     }
-    # A loop binds its element variable before every iteration's body, so a capture
-    # inside that body reads the value the context would have held; the binding only
-    # counts as a later write for code outside the loop it belongs to.
-    loop_ancestors: Set[int] = set()
 
-    # Only loops whose body contains `block` matter; find them by containment.
-    def contains_loop(node: IRStatement, target: IRBlock) -> bool:
-        if node is target:
+    def stable(node: IRStatement) -> bool:
+        if id(node) in settled:
             return True
-        return any(
-            contains_loop(child, target)
-            for child in node.get_children()
-            if isinstance(child, IRStatement)
-        )
+        if _capture_writes(node, locals_, ctx_param, field_names, loop_ancestors):
+            return False
+        return all(stable(child) for child in node.get_children())
 
-    def collect(node: IRStatement) -> None:
-        if isinstance(node, (IRForEachLoop, IRIntRangeLoop)):
-            body = node.body
-            if contains_loop(body, block):
-                loop_ancestors.add(id(node))
-        for child in node.get_children():
-            if isinstance(child, IRStatement):
-                collect(child)
-
-    collect(ir_func.block)
-
-    def walk(node: IRStatement, inside_settled: bool) -> bool:
-        if not inside_settled:
-            if id(node) in settled:
-                inside_settled = True
-            elif _capture_writes(node, locals_, ctx_param, field_names, loop_ancestors):
-                return False
-        return all(walk(child, inside_settled) for child in node.get_children())
-
-    return walk(ir_func.block, False)
+    return stable(ir_func.block)
 
 
 def _parameters_shadow(params: List[str], captured: List[IRExpression]) -> bool:
@@ -271,10 +256,10 @@ def _parameters_shadow(params: List[str], captured: List[IRExpression]) -> bool:
 
 
 def _struct_type_spans(text: str) -> List[Tuple[int, int]]:
-    """The `[start, end)` spans of `: { ... }` structure type annotations in `text`.
+    """The `[start, end)` spans of structure type annotations, including generic arguments.
 
-    A brace block after `:` whose first member is `var`/`function`/`dynamic`/`@:` (or that is
-    empty) is a type; any other `{` is a literal and its contents are ordinary code.
+    Recognize the member declarations in `: { var ... }` and `Array<{ var ... }>`
+    without treating the values of object literals as type annotations.
     """
     spans: List[Tuple[int, int]] = []
     i, n = 0, len(text)
@@ -292,7 +277,7 @@ def _struct_type_spans(text: str) -> List[Tuple[int, int]]:
                 j += 1
             i = j
             continue
-        if ch == ":":
+        if ch in ":<,":
             j = i + 1
             while j < n and text[j] in " \t":
                 j += 1
@@ -358,7 +343,10 @@ def _unshadow_captures(body: str, captured: List[str]) -> str:
             n += 1
             fresh = f"{name}_{n}"
         taken.add(fresh)
-        pattern = re.compile(rf"(?<![\w.]){re.escape(name)}(?!\w)")
+        # A literal's field label is not a reference to the shadowing local.
+        # Rendered declarations use `var name: T`, literals `{ name: value }`.
+        token = re.escape(name)
+        pattern = re.compile(rf"(?<![\w.])(?!(?<=[{{,] ){token}\s*:){token}(?!\w)")
 
         def fix(chunk: str) -> str:
             return _sub_outside_struct_types(chunk, pattern, fresh)
@@ -716,10 +704,13 @@ def _plain_sub(pattern: "re.Pattern[str]", repl: str, text: str) -> str:
     out: List[str] = []
     last = 0
     for m in pattern.finditer(plain):
-        out.append(text[orig(last) : orig(m.start())])
+        start = orig(m.start())
+        out.append(text[last:start])
         out.append(m.expand(repl))
-        last = m.end()
-    out.append(text[orig(last) :])
+        # A marker immediately following the token closes its span. Do not
+        # consume it (or an adjacent token's opening marker) with the match.
+        last = index[m.end() - 1] + 1 if m.end() > m.start() else start
+    out.append(text[last:])
     return "".join(out)
 
 
