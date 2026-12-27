@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from crashtest.splice import (
+    Worker,
     _error_owner,
     _protect_files,
     _validate_projects,
@@ -28,7 +29,7 @@ from crashtest.splice import (
     process_class,
     score_class,
 )
-from crashtest._splice_worker import DecompWorker, ScoreWorker, find_function_span, splice_method
+from crashtest._splice_worker import find_function_span, splice_method
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -183,13 +184,23 @@ def test_dc_full_restores_sources_and_prior_image_on_failure(projects):
     assert image.read_bytes() == b"previous build"
 
 
-def test_unspliced_and_failed_trials_are_not_scored(toy, tmp_path, monkeypatch):
+@pytest.fixture()
+def start_worker(tmp_path):
+    with ExitStack() as stack:
+        def start(role, hl):
+            worker = Worker(role, str(hl), str(REPO), None, None, str(tmp_path))
+            stack.callback(worker.close)
+            return worker
+
+        yield start
+
+
+def test_unspliced_and_failed_trials_are_not_scored(toy, tmp_path, start_worker):
     proj, hl = toy
-    monkeypatch.setenv("HAXE_GUARD_SLOTS", "1")
     args = SimpleNamespace(backend="haxe", project=proj, main="Main", timeout=120)
     job = {"rel": "Foo.hx", "path": proj / "src/Foo.hx", "funcs": ["Foo.add", "Foo.scale", "Foo.new"]}
-    worker = DecompWorker(str(hl), None, None)
-    scorer = ScoreWorker(str(hl))
+    worker = start_worker("decomp", hl)
+    scorer = start_worker("score", hl)
     results = {}
     pseudo = {"Foo.add": FOO_HX}
     process_class(args, job, pseudo, worker, tmp_path, "A", scorer, tmp_path, results)
@@ -205,7 +216,7 @@ def test_unspliced_and_failed_trials_are_not_scored(toy, tmp_path, monkeypatch):
     assert [reg["name"] for reg in find_regressions(results)] == ["Foo.add"]
 
 
-def test_same_output_path_different_signature_is_not_a_match(toy, tmp_path):
+def test_same_output_path_different_signature_is_not_a_match(toy, tmp_path, start_worker):
     proj, hl = toy
     foo = proj / "src/Foo.hx"
 
@@ -218,7 +229,7 @@ def test_same_output_path_different_signature_is_not_a_match(toy, tmp_path):
         )
 
     build_identity("Int")
-    scorer = ScoreWorker(str(hl))
+    scorer = start_worker("score", hl)
     names = ["Foo.add"]
     results = {}
     score_class(scorer, tmp_path, str(hl), names, results, "A")
@@ -268,29 +279,27 @@ def test_splice_end_to_end_toy(toy, tmp_path):
     tree = str(REPO)
     from crashtest.splice import run_cli
 
-    class Args:
-        pass
-
-    args = Args()
-    args.tree_a = tree
-    args.tree_b = tree
-    args.scorer_tree = None
-    args.original = str(hl)
-    args.backend = "haxe"
-    args.project = str(proj)
-    args.main = "Main"
-    args.haxe_home = None
-    args.dc_root = None
-    args.dc_tools = None
-    args.workdir = str(workdir)
-    args.sample = "all"
-    args.n = 120
-    args.seed = 1
-    args.classes = None
-    args.workers = 1
-    args.timeout = 120.0
-    args.report = None
-    args.json_out = str(tmp_path / "out.json")
+    args = SimpleNamespace(
+        tree_a=tree,
+        tree_b=tree,
+        scorer_tree=None,
+        original=str(hl),
+        backend="haxe",
+        project=str(proj),
+        main="Main",
+        haxe_home=None,
+        dc_root=None,
+        dc_tools=None,
+        workdir=str(workdir),
+        sample="all",
+        n=120,
+        seed=1,
+        classes=None,
+        workers=1,
+        timeout=120.0,
+        report=None,
+        json_out=str(tmp_path / "out.json"),
+    )
 
     rc = run_cli(args)
     assert rc == 0

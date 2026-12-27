@@ -426,10 +426,12 @@ def run_cli(args) -> int:
         except (OSError, ValueError) as exc:
             eprint(f"error: {exc}")
             return 2
-    dc_tools = args.dc_tools or (str(Path(args.dc_root) / "tools") if args.dc_root else None)
-    if args.backend == "dc" and not (Path(dc_tools) / "stub_build.py").is_file():
-        eprint(f"error: missing {dc_tools}/stub_build.py")
-        return 2
+    dc_tools = None
+    if args.backend == "dc":
+        dc_tools = args.dc_tools or str(Path(args.dc_root) / "tools")
+        if not (Path(dc_tools) / "stub_build.py").is_file():
+            eprint(f"error: missing {dc_tools}/stub_build.py")
+            return 2
     workdir = Path(args.workdir).resolve() if args.workdir else Path(tempfile.mkdtemp(prefix="splice-"))
     workdir.mkdir(parents=True, exist_ok=True)
     eprint(f"workdir: {workdir}")

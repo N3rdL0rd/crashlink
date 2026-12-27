@@ -112,7 +112,9 @@ def find_function_span(content: str, class_name: str, method_name: str):
 def splice_method(file_content: str, span, method_text: str) -> str:
     import textwrap
 
-    indent = re.match(r"[ \t]*", file_content[span[0] :]).group(0)
+    match = re.compile(r"[ \t]*").match(file_content, span[0])
+    assert match is not None
+    indent = match.group()
     reindented = textwrap.indent(textwrap.dedent(method_text.strip("\n")), indent)
     return file_content[: span[0]] + reindented + "\n" + file_content[span[1] :]
 
@@ -200,11 +202,14 @@ class DecompWorker:
             raise RuntimeError("dc_tools not configured for backend=dc")
         path = Path(self.dc_tools) / "stub_build.py"
         spec = importlib.util.spec_from_file_location("dc_stub_build", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load stub builder from {path}")
         mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
         # Reuse the already-loaded original image for crashlink stubs instead
         # of paying a second ~2-3 GB hlboot.dat load per worker.
-        mod._SHARED_CODE = self.image.code
+        mod.__dict__["_SHARED_CODE"] = self.image.code
         self._stub_mods["mod"] = mod
         return mod
 
