@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from crashlink import Bytecode, SearchIndex
+from crashlink.core import Function
 from crashlink.decomp import IRFunction
 from crashlink.pseudo import pseudo
 
@@ -51,6 +52,7 @@ class V {
     code = Bytecode.from_path(str(original))
     idx = SearchIndex.build(code)
     func = idx._full["$V.f"][0]
+    assert isinstance(func, Function)
     decompiled = pseudo(IRFunction(code, func))
     # The receiver must be typed as the declaring class, not left as `h.bump`.
     assert "(h : Entity).bump(1)" in decompiled, decompiled
@@ -66,6 +68,7 @@ class V {
     code2 = Bytecode.from_path(str(recompiled))
     idx2 = SearchIndex.build(code2)
     func2 = idx2._full["$V.f"][0]
+    assert isinstance(func2, Function)
     ops = [op.op for op in func2.ops]
     assert "CallMethod" in ops, ops
 
@@ -87,5 +90,6 @@ class D {
     code = Bytecode.from_path(str(original))
     idx = SearchIndex.build(code)
     func = idx._full["$D.f"][0]
+    assert isinstance(func, Function)
     decompiled = pseudo(IRFunction(code, func))
     assert "(h : Entity)" not in decompiled, decompiled

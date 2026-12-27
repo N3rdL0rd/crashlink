@@ -2677,7 +2677,8 @@ class IRDefaultArgumentRecovery(IROptimizer):
         """A parameter register reused to pass the value on by reference leaves `param = ref` copies
         where flows join; the parameter is a plain value now, and the reference is dead."""
         regs = {
-            reg for reg, load in default_arg_regs(self.func.code, self.func.func).items()
+            reg
+            for reg, load in default_arg_regs(self.func.code, self.func.func).items()
             if load.op != "GetGlobal"
         }
         if not regs:
@@ -6209,11 +6210,7 @@ class IRTypedCatchOptimizer(IROptimizer):
             else_stmts = cond.false_block.statements
             if else_stmts:
                 # The rest of the chain (or the catch-all) is nested in the else.
-                if (
-                    len(else_stmts) == 1
-                    and isinstance(else_stmts[0], IRThrow)
-                    and else_stmts[0].value is e
-                ):
+                if len(else_stmts) == 1 and isinstance(else_stmts[0], IRThrow) and else_stmts[0].value is e:
                     clauses.append((typ, arm))
                     return clauses, None, i + 2
                 sub = self._parse_direct_chain(else_stmts, e)
@@ -6236,9 +6233,7 @@ class IRTypedCatchOptimizer(IROptimizer):
             return None
         return clauses, stmts[i:], len(stmts)
 
-    def _make_direct_clause(
-        self, typ: Type, body: IRBlock, e: IRLocal
-    ) -> Optional[Tuple[IRLocal, IRBlock]]:
+    def _make_direct_clause(self, typ: Type, body: IRBlock, e: IRLocal) -> Optional[Tuple[IRLocal, IRBlock]]:
         """Build one restored clause: bind the caught value to a local of `typ`
         and rewrite the body's `cast(e, typ)` reads (and stray `e` reads) to it."""
         inst = self._instance_type(typ)
@@ -6297,10 +6292,7 @@ class IRTypedCatchOptimizer(IROptimizer):
 
     def _cast_is_type(self, expr: IRExpression, typ: Type) -> bool:
         """True when `expr` is an IRCast whose target is `typ` (by rendered name)."""
-        return (
-            isinstance(expr, IRCast)
-            and self._type_name(expr.get_type()) == self._type_name(typ)
-        )
+        return isinstance(expr, IRCast) and self._type_name(expr.get_type()) == self._type_name(typ)
 
     # --- dispatch-chain walkers -------------------------------------------
     #

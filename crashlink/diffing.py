@@ -139,7 +139,9 @@ def _compare(code_a, fa, code_b, fb, a_lines, b_lines, semantic):
     if left.matches(right):
         return ("exact" if same_listing else "equivalent"), ""
     if not left or not right:
-        reasons = [f"{label}: {sig.reason}" for label, sig in (("original", left), ("recompiled", right)) if not sig]
+        reasons = [
+            f"{label}: {sig.reason}" for label, sig in (("original", left), ("recompiled", right)) if not sig
+        ]
         return "unsupported", "\n".join(reasons)
     return "different", f"signatures differ: {left.digest} != {right.digest}"
 
@@ -165,7 +167,9 @@ def diff_function(
         a_lines = explain(code_a, func_a).splitlines()
         b_lines = explain(code_b, func_b).splitlines()
     text = "\n".join(
-        difflib.unified_diff(a_lines, b_lines, fromfile="original", tofile="recompiled", lineterm="", n=context)
+        difflib.unified_diff(
+            a_lines, b_lines, fromfile="original", tofile="recompiled", lineterm="", n=context
+        )
     )
     return status, text or detail
 
@@ -212,7 +216,9 @@ def census(
         if semantic:
             a_lines = explain(code_a, fa).splitlines()
             b_lines = explain(code_b, fb).splitlines()
-        i = next((i for i, (a, b) in enumerate(zip(a_lines, b_lines)) if a != b), min(len(a_lines), len(b_lines)))
+        i = next(
+            (i for i, (a, b) in enumerate(zip(a_lines, b_lines)) if a != b), min(len(a_lines), len(b_lines))
+        )
         key = (_shape(a_lines[i : i + 1]), _shape(b_lines[i : i + 1]))
         buckets[key] = buckets.get(key, 0) + 1
         examples.setdefault(key, name)

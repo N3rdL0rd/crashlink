@@ -7,7 +7,7 @@ from __future__ import annotations
 import threading
 from contextlib import contextmanager
 import re
-from typing import Optional, List, Set, Dict, FrozenSet, Tuple, Union, Iterator, Any
+from typing import Optional, List, Set, Dict, FrozenSet, Tuple, Union, Iterator, Any, Iterable
 from .doc import mark
 from .symbols import SymbolRef
 from ..core import Bytecode, Obj, Function, Type, is_static_name, gIndex
@@ -724,9 +724,7 @@ def _plan_declarations(
                 # first statement that mentions the local (see _sunk_declarations).
                 if sunk_scopes is None:
                     sunk_scopes = _sunk_scopes(ir_func.block)
-                _sunk_declaration(
-                    ir_func.block, local_name, type_str, None, sunk_declarations, sunk_scopes
-                )
+                _sunk_declaration(ir_func.block, local_name, type_str, None, sunk_declarations, sunk_scopes)
             else:
                 output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str};")
             continue
@@ -1241,7 +1239,7 @@ def _read_names(stmt: Optional[IRStatement], memo: Dict[int, FrozenSet[str]]) ->
         found = frozenset((stmt.name,))
         memo[key] = found
         return found
-    parts: List[Optional[IRStatement]]
+    parts: Iterable[Optional[IRStatement]]
     if isinstance(stmt, (IRArithmetic, IRBoolExpr)):
         parts = [stmt.left, stmt.right]
     elif isinstance(stmt, IRCall):
@@ -1257,11 +1255,11 @@ def _read_names(stmt: Optional[IRStatement], memo: Dict[int, FrozenSet[str]]) ->
     elif isinstance(stmt, IRRefSet):
         parts = [stmt.ref, stmt.value]
     elif isinstance(stmt, IREnumConstruct):
-        parts = list(stmt.args)
+        parts = stmt.args
     elif isinstance(stmt, (IREnumIndex, IREnumField)):
         parts = [stmt.value]
     elif isinstance(stmt, IRNew):
-        parts = list(stmt.constructor_args)
+        parts = stmt.constructor_args
     elif isinstance(stmt, IRTrace):
         parts = stmt.get_children()
     elif isinstance(stmt, IRReturn):
@@ -1270,7 +1268,7 @@ def _read_names(stmt: Optional[IRStatement], memo: Dict[int, FrozenSet[str]]) ->
         # A local target is a write; a field/array target reads its receiver/index.
         parts = [stmt.expr] if isinstance(stmt.target, IRLocal) else [stmt.expr, stmt.target]
     elif isinstance(stmt, IRBlock):
-        parts = list(stmt.statements)
+        parts = stmt.statements
     elif isinstance(stmt, IRConditional):
         parts = [stmt.condition, stmt.true_block, stmt.false_block]
     elif isinstance(stmt, (IRWhileLoop, IRPrimitiveLoop)):
@@ -1285,7 +1283,7 @@ def _read_names(stmt: Optional[IRStatement], memo: Dict[int, FrozenSet[str]]) ->
             stmt.catch_local,
         ]
     else:
-        parts = list(stmt.get_children())
+        parts = stmt.get_children()
     names: Set[str] = set()
     for part in parts:
         names |= _read_names(part, memo)
@@ -1870,7 +1868,11 @@ def _sunk_declaration(
 
 
 def _sunk_declaration_target(
-    root: IRBlock, local_name: str, scopes: Optional[Dict[int, _SunkScope]] = None, *, initialized: bool = False
+    root: IRBlock,
+    local_name: str,
+    scopes: Optional[Dict[int, _SunkScope]] = None,
+    *,
+    initialized: bool = False,
 ) -> IRStatement:
     """The statement before which `var local_name;` must be emitted.
 
@@ -1942,9 +1944,7 @@ def _sunk_child_scopes(stmt: IRStatement) -> List[Tuple[IRBlock, bool]]:
         # The renderer drops the `else` when the true branch always exits, and
         # renders the false statements at the *enclosing* level in that case —
         # so the false block is only a scope when it stays inside `else { }`.
-        ends_cf = bool(true_stmts) and isinstance(
-            true_stmts[-1], (IRBreak, IRContinue, IRReturn)
-        )
+        ends_cf = bool(true_stmts) and isinstance(true_stmts[-1], (IRBreak, IRContinue, IRReturn))
         if stmt.true_block is not None:
             out.append((stmt.true_block, True))
         if stmt.false_block is not None and (not true_stmts or not ends_cf):
@@ -2078,6 +2078,7 @@ def _sunk_subtree_mentions(stmt: IRStatement, local_name: str) -> bool:
 def _sunk_common_scope(scope_list: List[_SunkScope]) -> _SunkScope:
     """The deepest scope that is an ancestor of (or equal to) every scope in
     `scope_list`."""
+
     # Ancestor chain of the first scope, root last.
     def chain(scope: _SunkScope) -> List[_SunkScope]:
         out = []

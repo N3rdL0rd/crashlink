@@ -8,6 +8,7 @@ import shutil
 import pytest
 
 from crashlink import Bytecode
+from crashlink.core import Fun
 from crashlink.decomp import IRFunction
 from crashlink.pseudo import pseudo
 from crashtest.behavior import compile_haxe
@@ -84,12 +85,22 @@ def test_branch_local_declared_inside_if_body(program: Bytecode) -> None:
 
 def test_do_while_test_can_see_body_result(program: Bytecode) -> None:
     from crashlink.decomp.ir import (
-        IRAssign, IRBlock, IRBoolExpr, IRBreak, IRConditional, IRConst, IRLocal, IRReturn, IRWhileLoop,
+        IRAssign,
+        IRBlock,
+        IRBoolExpr,
+        IRBreak,
+        IRConditional,
+        IRConst,
+        IRLocal,
+        IRReturn,
+        IRWhileLoop,
     )
 
     func = next(f for f in program.functions if program.full_func_name(f).endswith("Probe.work"))
     ir = IRFunction(program, func)
-    value = IRLocal("result", func.type.resolve(program).definition.ret, program)
+    signature = func.type.resolve(program).definition
+    assert isinstance(signature, Fun)
+    value = IRLocal("result", signature.ret, program)
     one = IRConst(program, IRConst.ConstType.INT, value=1)
     body = IRBlock(program)
     exit_block = IRBlock(program)
@@ -111,7 +122,9 @@ def test_loop_carried_default_is_not_reinitialized(program: Bytecode) -> None:
 
     func = next(f for f in program.functions if program.full_func_name(f).endswith("Probe.work"))
     ir = IRFunction(program, func)
-    value = IRLocal("total", func.type.resolve(program).definition.ret, program)
+    signature = func.type.resolve(program).definition
+    assert isinstance(signature, Fun)
+    value = IRLocal("total", signature.ret, program)
     one = IRConst(program, IRConst.ConstType.INT, value=1)
     body = IRBlock(program)
     increment = IRArithmetic(program, value, one, IRArithmetic.ArithmeticType.ADD)

@@ -29,12 +29,12 @@ def test_function_pseudo_never_raises_on_garbage():
     assert "decompilation failed" in out
 
 
-def test_pseudo_returns_stub_when_render_fails():
+def test_pseudo_returns_stub_when_render_fails(monkeypatch):
     code = _image(ARITH)
     func = next(f for f in code.functions if f.ops)
     ir = IRFunction(code, func)
     # Sabotage the IR tree so rendering raises.
-    ir.block.statements = None  # type: ignore[assignment]
+    monkeypatch.setattr(ir.block, "statements", None)
     out = pseudo(ir)
     assert "decompilation failed" in out
 

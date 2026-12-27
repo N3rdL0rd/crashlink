@@ -12,15 +12,12 @@ from pathlib import Path
 import pytest
 
 from crashlink.pseudo.closures import _sub_outside_struct_types, _unshadow_captures
-from crashtest.behavior import resolve_hl_runtime
+from crashtest.behavior import resolve_hl_runtime, strip_runtime_banner
 from .test_arrays2 import roundtrip
 
 
 def test_sub_outside_struct_types_leaves_members_alone() -> None:
-    text = (
-        "var x: { var duration: Null<Float>; var other: Int; } = {};"
-        " duration = 1; obj.duration = 2;"
-    )
+    text = "var x: { var duration: Null<Float>; var other: Int; } = {}; duration = 1; obj.duration = 2;"
     out = _sub_outside_struct_types(text, re.compile(r"(?<![\w.])duration(?!\w)"), "duration_")
     assert "var duration: Null<Float>" in out
     assert "duration_ = 1" in out
@@ -72,7 +69,7 @@ def test_unshadow_preserves_local_symbol_boundaries() -> None:
         rendered = render_marked(_unshadow_captures(body, ["x"]), table)
     assert rendered.text == "var x_: Int = 1; return x_ + 1;"
     spans = rendered.spans_of(ref)
-    assert [(rendered.text[s.start:s.end], s.is_def) for s in spans] == [("x_", True), ("x_", False)]
+    assert [(rendered.text[s.start : s.end], s.is_def) for s in spans] == [("x_", True), ("x_", False)]
 
 
 # --- empty-array literal ascription -------------------------------------------
@@ -80,9 +77,7 @@ def test_unshadow_preserves_local_symbol_boundaries() -> None:
 
 def _program_output(text: str) -> str:
     """Program output without the hlmod runtime's plumbing lines (timings, hashes)."""
-    return "\n".join(
-        line for line in text.splitlines() if not line.startswith("[hlmod]") and "SHA256:" not in line
-    )
+    return strip_runtime_banner(text).rstrip("\n")
 
 
 @pytest.fixture

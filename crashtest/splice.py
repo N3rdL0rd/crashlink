@@ -384,7 +384,10 @@ def run_cli(args) -> int:
         print(f"error: --dc-root (or SPLICE_DC_ROOT) is required for backend={args.backend}", file=sys.stderr)
         return 2
     if args.backend == "dc-full" and (not args.dc_full_a or not args.dc_full_b):
-        print("error: --dc-full-a and --dc-full-b project copies are required for backend=dc-full", file=sys.stderr)
+        print(
+            "error: --dc-full-a and --dc-full-b project copies are required for backend=dc-full",
+            file=sys.stderr,
+        )
         return 2
     if args.backend == "haxe" and not args.project:
         print("error: --project is required for backend=haxe", file=sys.stderr)
@@ -400,8 +403,16 @@ def run_cli(args) -> int:
     # Workers run outside the invoking directory; relative paths must still select
     # the requested tree, not a crashlink installation from site-packages.
     for key in (
-        "tree_a", "tree_b", "scorer_tree", "original", "dc_root", "dc_tools", "haxe_home",
-        "dc_full_a", "dc_full_b", "dc_full_haxe_guard",
+        "tree_a",
+        "tree_b",
+        "scorer_tree",
+        "original",
+        "dc_root",
+        "dc_tools",
+        "haxe_home",
+        "dc_full_a",
+        "dc_full_b",
+        "dc_full_haxe_guard",
     ):
         if value := getattr(args, key, None):
             setattr(args, key, str(Path(value).resolve()))
@@ -415,9 +426,7 @@ def run_cli(args) -> int:
         eprint(f"error: original bytecode not found: {args.original}")
         return 2
     outputs = [Path(p).resolve() for p in (args.report, args.json_out) if p]
-    if len(set(outputs)) != len(outputs) or any(
-        p.exists() and p.samefile(args.original) for p in outputs
-    ):
+    if len(set(outputs)) != len(outputs) or any(p.exists() and p.samefile(args.original) for p in outputs):
         eprint("error: --report, --json-out and --original must name different files")
         return 2
     if args.backend == "dc-full":
@@ -512,14 +521,24 @@ def run(args, sources, decomp_workers, scorer, workdir, vid_a, vid_b, scorer_vid
         for side, project in (("A", Path(args.dc_full_a)), ("B", Path(args.dc_full_b))):
             with ExitStack() as stack:
                 _protect_files(stack, project, Path(args.dc_root), jobs)
-                row = run_dc_full(args, jobs, pseudo[side], scorer, workdir, score_dir, project, side, fn_results)
+                row = run_dc_full(
+                    args, jobs, pseudo[side], scorer, workdir, score_dir, project, side, fn_results
+                )
                 class_rows.append(row)
     else:
         for side in ("A", "B"):
             workers = decomp_workers[side]
             for ji, job in enumerate(jobs):
                 row = process_class(
-                    args, job, pseudo[side], workers[ji % len(workers)], workdir, side, scorer, score_dir, fn_results
+                    args,
+                    job,
+                    pseudo[side],
+                    workers[ji % len(workers)],
+                    workdir,
+                    side,
+                    scorer,
+                    score_dir,
+                    fn_results,
                 )
                 class_rows.append(row)
                 if (ji + 1) % 10 == 0:
@@ -574,7 +593,9 @@ def dc_full_env(haxe_home: str | None) -> dict:
     return env
 
 
-def dc_full_build(project: Path, haxe_home: str | None, guard: str | None, timeout: float) -> tuple[bool, str]:
+def dc_full_build(
+    project: Path, haxe_home: str | None, guard: str | None, timeout: float
+) -> tuple[bool, str]:
     """Run the full Dead Cells build inside `project` (a repo copy containing
     deadcells/). Returns (ok, combined output)."""
     env = dc_full_env(haxe_home)

@@ -30,11 +30,13 @@ def _compile(tmp_path: Path, name: str, source: str) -> Path:
     return out_hl
 
 
-def _func_ops(code: Bytecode, suffix: str) -> Optional[List[str]]:
-    for f in code.functions:
-        if code.full_func_name(f).endswith(suffix):
-            return [op.op for op in f.ops]
-    return None
+def _func_ops(code: Bytecode, suffix: str) -> List[str]:
+    (func,) = (f for f in code.functions if code.full_func_name(f).endswith(suffix))
+    names = []
+    for op in func.ops:
+        assert op.op is not None
+        names.append(op.op)
+    return names
 
 
 def _decompile_main(path: Path, cls: str) -> str:
@@ -65,7 +67,10 @@ class {cls} {{
 
 
 def test_trailing_omitted_defaults_drop(tmp_path):
-    src = _MAIN.format(cls="OptTail", body="static function main():Void { Sys.println(play(null, null)); Sys.println(play(null, null, true)); }")
+    src = _MAIN.format(
+        cls="OptTail",
+        body="static function main():Void { Sys.println(play(null, null)); Sys.println(play(null, null, true)); }",
+    )
     hl = _compile(tmp_path, "OptTail", src)
     out = _decompile_main(hl, "OptTail")
     assert "OptTail.play(null, null)" in out
@@ -73,7 +78,10 @@ def test_trailing_omitted_defaults_drop(tmp_path):
 
 
 def test_explicit_literal_equal_to_default_stays(tmp_path):
-    src = _MAIN.format(cls="OptLit", body="static function main():Void { Sys.println(play(null, null, false, 0.0)); Sys.println(mid(1, 5, 7)); }")
+    src = _MAIN.format(
+        cls="OptLit",
+        body="static function main():Void { Sys.println(play(null, null, false, 0.0)); Sys.println(mid(1, 5, 7)); }",
+    )
     hl = _compile(tmp_path, "OptLit", src)
     out = _decompile_main(hl, "OptLit")
     # `false`/`0.0`/`5` written explicitly are Ref-wrapped literals, not Null ops:
@@ -254,7 +262,7 @@ def test_enum_default_signature_and_calls(tmp_path):
     hl = _compile(tmp_path, "OptEnum", src)
     out = _decompile_main(hl, "OptEnum")
     assert "pos: EDir = EDir.Down" in out
-    assert "s: String = \"hi\"" in out
+    assert 's: String = "hi"' in out
     assert "n: Int = 3" in out
     # The prologue guard must be gone from the body.
     assert "if (pos == null)" not in out
@@ -268,7 +276,7 @@ def test_enum_default_call_ops_roundtrip(tmp_path):
     omitted-arg `Null` ops."""
     src = _ENUM_MAIN.format(
         cls="OptEnumRT",
-        body="public static function main():Void { var o = new OptEnumRT(); Sys.println(o.pick()); Sys.println(o.pick(EDir.Up, \"x\", 9)); }",
+        body='public static function main():Void { var o = new OptEnumRT(); Sys.println(o.pick()); Sys.println(o.pick(EDir.Up, "x", 9)); }',
     )
     hl = _compile(tmp_path, "OptEnumRT", src)
     orig = Bytecode.from_path(str(hl))

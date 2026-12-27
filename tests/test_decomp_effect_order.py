@@ -144,7 +144,9 @@ def test_recompute_sees_writes_inside_call_arguments(by_reference):
     def add():
         return IRArithmetic(code, operand, _int(code, 1), IRArithmetic.ArithmeticType.ADD)
 
-    update = IRRef(code, operand) if by_reference else IRStoreExpr(code, IRAssign(code, operand, _int(code, 8)))
+    update = (
+        IRRef(code, operand) if by_reference else IRStoreExpr(code, IRAssign(code, operand, _int(code, 8)))
+    )
     result = _call(code, add())
     function = _function(code, IRAssign(code, temp, add()), _call(code, update), result)
     IRRecomputeUseFolder(function).optimize()

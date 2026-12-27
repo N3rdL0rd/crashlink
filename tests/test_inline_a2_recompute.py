@@ -1,6 +1,7 @@
 """IRRecomputeUseFolder: a recomputed pure expression folds back to the temp
 that already holds it (the `a - b < 0 ? -v : v` abs idiom), but never across a
 reassignment of the temp or of anything the expression reads."""
+
 import os
 import shutil
 import subprocess
@@ -76,7 +77,8 @@ class TestRecomputeUseFolder(unittest.TestCase):
             name: pseudo(IRFunction(cls.code, f))
             for f in cls.code.functions
             if isinstance(f, Function)
-            and (name := cls.code.full_func_name(f)) in {"$AbsA2.floorAbs", "$AbsA2.reassigned", "$AbsA2.operandChanged"}
+            and (name := cls.code.full_func_name(f))
+            in {"$AbsA2.floorAbs", "$AbsA2.reassigned", "$AbsA2.operandChanged"}
         }
 
     @classmethod

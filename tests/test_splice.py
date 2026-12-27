@@ -187,6 +187,7 @@ def test_dc_full_restores_sources_and_prior_image_on_failure(projects):
 @pytest.fixture()
 def start_worker(tmp_path):
     with ExitStack() as stack:
+
         def start(role, hl):
             worker = Worker(role, str(hl), str(REPO), None, None, str(tmp_path))
             stack.callback(worker.close)
@@ -221,7 +222,9 @@ def test_same_output_path_different_signature_is_not_a_match(toy, tmp_path, star
     foo = proj / "src/Foo.hx"
 
     def build_identity(typ):
-        foo.write_text(FOO_HX.replace("add(x: Int): Int", f"add(x: {typ}): {typ}").replace("this.base + x", "x"))
+        foo.write_text(
+            FOO_HX.replace("add(x: Int): Int", f"add(x: {typ}): {typ}").replace("this.base + x", "x")
+        )
         subprocess.run(
             ["haxe", "-cp", str(proj / "src"), "-main", "Main", "-dce", "no", "-hl", str(hl)],
             check=True,

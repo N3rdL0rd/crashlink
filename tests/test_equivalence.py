@@ -674,7 +674,12 @@ def test_a_safecast_of_null_ignores_the_static_source_type(tmp_path: Path) -> No
 def test_a_safecast_of_a_live_value_still_checks(tmp_path: Path) -> None:
     # The same normalisation must not fire for a non-null value: an
     # `Array<Box>` and a `Dynamic` source are different runtime checks.
-    a = _casts_sig(tmp_path, "f", "b:Box", "var s:Array<Box> = [b]; var e:Array<Dynamic> = cast s; return e.length + a(1);")
+    a = _casts_sig(
+        tmp_path,
+        "f",
+        "b:Box",
+        "var s:Array<Box> = [b]; var e:Array<Dynamic> = cast s; return e.length + a(1);",
+    )
     b = _casts_sig(tmp_path, "g", "d:Dynamic", "var e:Array<Dynamic> = cast d; return e.length + a(1);")
     assert a != b
 

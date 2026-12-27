@@ -19,7 +19,7 @@ def _sig(ops: str, regs: str, nargs: int = 0, functions: str = "", types: str = 
     .args {nargs}
     .regs {regs}
     .ops
-{indent(dedent(ops).strip(), '        ')}
+{indent(dedent(ops).strip(), "        ")}
 {functions}
 .entrypoint f@0
 """
@@ -99,13 +99,16 @@ def test_ref_observes_writes_between_address_and_call() -> None:
 def test_default_guard_does_not_hide_a_conditional_reuse_of_the_ref() -> None:
     # The branch skips the overwrite for 7. The second null test therefore
     # distinguishes omission from an explicit reference to the default.
-    callee = _DEFAULT + """        Int reg2, 7
+    callee = (
+        _DEFAULT
+        + """        Int reg2, 7
         JEq reg1, reg2, 1
         Null reg0
         JNull reg0, 1
         Int reg1, 9
         Ret reg1
 """
+    )
     ops = "Int reg0, 7\n{}\nCall1 reg2, f@1, reg1\nRet reg2"
     regs = "t@1 t@2 t@1"
     assert _sig(ops.format("Ref reg1, reg0"), regs, functions=callee) != _sig(
@@ -158,7 +161,9 @@ def test_a_call_can_write_through_its_ref() -> None:
         Ret {}
     """
     regs = "t@1 t@2 t@1 t@1"
-    assert _sig(ops.format("reg0"), regs, functions=callee) != _sig(ops.format("reg3"), regs, functions=callee)
+    assert _sig(ops.format("reg0"), regs, functions=callee) != _sig(
+        ops.format("reg3"), regs, functions=callee
+    )
 
 
 def test_indirect_unref_observes_a_pending_write() -> None:

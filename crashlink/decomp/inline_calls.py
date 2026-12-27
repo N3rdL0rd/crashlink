@@ -22,7 +22,7 @@ import weakref
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, Generator, List, Optional, Set, Tuple
 
 from ..core import Bytecode, Fun, Function, Obj, Opcode, Type, destaticify, fIndex, tIndex
 from ..stdlib.inline import is_std_inline
@@ -125,19 +125,24 @@ def _flipped_ok(p: IRBoolExpr, t: IRBoolExpr) -> bool:
     NaN makes `a < b` and `a >= b` both false."""
     if _COMPLEMENT.get(p.op) != t.op:
         return False
-    if p.op in (IRBoolExpr.CompareType.LT, IRBoolExpr.CompareType.GT, IRBoolExpr.CompareType.LTE,
-                IRBoolExpr.CompareType.GTE) and any(
+    if p.op in (
+        IRBoolExpr.CompareType.LT,
+        IRBoolExpr.CompareType.GT,
+        IRBoolExpr.CompareType.LTE,
+        IRBoolExpr.CompareType.GTE,
+    ) and any(
         side is not None and side.get_type().kind.value in (Type.Kind.F32.value, Type.Kind.F64.value)
         for side in (p.left, p.right)
     ):
         return False
     return True
 
+
 _state = threading.local()
 
 
 @contextmanager
-def _collapsing_disabled() -> Iterator[None]:
+def _collapsing_disabled() -> Generator[None, None, None]:
     """Decompile template bodies as the compiler wrote them, not with other
     templates already folded back into calls."""
     depth = getattr(_state, "depth", 0)
@@ -663,9 +668,7 @@ def _template(
     )
     if expression is not None:
         defined: Set[int] = set()
-        if not _scan_node(template, expression, defined) or set(template.uses) != set(
-            range(len(arg_types))
-        ):
+        if not _scan_node(template, expression, defined) or set(template.uses) != set(range(len(arg_types))):
             return None
     else:
         defined = set()
@@ -738,7 +741,7 @@ def _set_expr_child(parent: IRExpression, name: str, old: IRExpression, new: IRE
         setattr(parent, name, new)
 
 
-def _local_key(node: IRLocal) -> Tuple[int, Any]:
+def _local_key(node: IRLocal) -> Tuple[Optional[int], Any]:
     """Identity of a local for temp folding: the web when the lifter split the
     register, else the debug name — HL reuses one register for several logical
     temps (`var15` and a reassigned `frames` can share reg4)."""
@@ -782,6 +785,7 @@ def _fold_template_temps(statements: List[IRStatement], param_regs: Set[int]) ->
             if _expr_reads_local(expr, target):
                 continue
             reg = target.reg_idx
+            assert reg is not None  # only register-backed temporaries enter defs
             # Locate the single read in a later statement.
             for j in range(di + 1, len(stmts)):
                 use = stmts[j]
@@ -796,9 +800,7 @@ def _fold_template_temps(statements: List[IRStatement], param_regs: Set[int]) ->
                 # Moving `expr` from the def to the use is only sound across a
                 # window with no observable effects and no writes to the temp's
                 # register or anything `expr` reads.
-                if _window_has_effects(stmts[di + 1 : j]) or _writes_between(
-                    stmts[di + 1 : j], reg, expr
-                ):
+                if _window_has_effects(stmts[di + 1 : j]) or _writes_between(stmts[di + 1 : j], reg, expr):
                     break
                 # The sole owner of the RHS is about to be removed. Move the
                 # subtree, retaining the image and its type/register identities.
@@ -934,8 +936,7 @@ def _subst_local_read_in_stmt(stmt: IRStatement, local: IRLocal, replacement: IR
 def _statement_matchable(stmt: IRStatement) -> bool:
     if isinstance(stmt, IRBlock):
         return all(_statement_matchable(s) for s in stmt.statements)
-    if isinstance(stmt, (IRWhileLoop, IRSwitch, IRTryCatch, IRPrimitiveLoop,
-                       IRForEachLoop, IRIntRangeLoop)):
+    if isinstance(stmt, (IRWhileLoop, IRSwitch, IRTryCatch, IRPrimitiveLoop, IRForEachLoop, IRIntRangeLoop)):
         return False
     if isinstance(stmt, IRConditional):
         # A branch body must itself be matchable; a guard that only returns is
@@ -963,9 +964,7 @@ def _expression_matchable(expr: Any) -> bool:
     if type(expr).__name__ not in _MATCHABLE:
         return False
     return all(
-        _expression_matchable(child)
-        for child in expr.get_children()
-        if isinstance(child, IRStatement)
+        _expression_matchable(child) for child in expr.get_children() if isinstance(child, IRStatement)
     )
 
 
@@ -1152,7 +1151,11 @@ def _scan_node(template: InlineTemplate, node: Any, defined: Set[int]) -> bool:
         return False
     if isinstance(node, _WEIGHTED):
         template.weight += 1
-    return all(_scan_node(template, child, defined) for child in node.get_children() if isinstance(child, IRStatement))
+    return all(
+        _scan_node(template, child, defined)
+        for child in node.get_children()
+        if isinstance(child, IRStatement)
+    )
 
 
 # --- matching ----------------------------------------------------------------------
@@ -1233,7 +1236,8 @@ class _Match:
                 _SWAPPED.get(p.op) == t.op
                 and p.left is not None
                 and p.right is not None
-                and t.left is not None and t.right is not None
+                and t.left is not None
+                and t.right is not None
                 and not (_effectful(t.left) and _effectful(t.right))
                 and self.node(p.left, t.right)
                 and self.node(p.right, t.left)
@@ -1292,9 +1296,7 @@ class _Match:
         self.consumed = self._seq(template_stmts, cand_stmts, allow_exit=True)
         return self.consumed > 0
 
-    def _seq(
-        self, tstmts: List[IRStatement], cstmts: List[IRStatement], *, allow_exit: bool = False
-    ) -> int:
+    def _seq(self, tstmts: List[IRStatement], cstmts: List[IRStatement], *, allow_exit: bool = False) -> int:
         for i, p in enumerate(tstmts):
             if i >= len(cstmts):
                 return -1
@@ -1343,17 +1345,20 @@ class _Match:
                     return False
                 # Definition of an internal temporary (or a rewritten parameter):
                 # the candidate's target must be a local we can bind this reg to.
-                if not self._define(p.target, t.target):
+                reg = p.target.reg_idx
+                if reg is None or not self._define(p.target, t.target):
                     return False
-                self.defined.add(p.target.reg_idx)
+                self.defined.add(reg)
                 return True
             return self.node(p, t)
         if isinstance(p, (IRReturn, IRThrow)):
             # A bare call cannot stand in for a return from the caller.
             return p.value is not None and self.node(p.value, t.value)
         if isinstance(p, IRTrace):
-            return self.node(p.msg, t.msg) and len(p.extra_args) == len(t.extra_args) and all(
-                self.node(a, b) for a, b in zip(p.extra_args, t.extra_args)
+            return (
+                self.node(p.msg, t.msg)
+                and len(p.extra_args) == len(t.extra_args)
+                and all(self.node(a, b) for a, b in zip(p.extra_args, t.extra_args))
             )
         if isinstance(p, IRRefSet):
             return self.node(p.ref, t.ref) and self.node(p.value, t.value)

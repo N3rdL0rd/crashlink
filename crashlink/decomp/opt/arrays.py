@@ -1139,9 +1139,7 @@ class IRArrayPatternOptimizer(_ReferenceAwareOptimizer):
         rewrapped.expr = IRArrayPatternOptimizer._rewrap_casts(stored.expr, value)
         return rewrapped
 
-    def _try_array_obj_literal(
-        self, block: IRBlock, start: int
-    ) -> Optional[Tuple[IRStatement, int]]:
+    def _try_array_obj_literal(self, block: IRBlock, start: int) -> Optional[Tuple[IRStatement, int]]:
         stmts = block.statements
         # Pattern:
         #   arr = alloc_array(type, size)
@@ -2153,7 +2151,9 @@ class IRNativeArrayLiteralOptimizer(_ReferenceAwareOptimizer):
             return None
         if isinstance(node, IRCall) and len(node.args) == 1:
             arg = node.args[0]
-            while isinstance(arg, IRCast) and (arg.unsafe or arg.coercion or arg.get_type() is arg.expr.get_type()):
+            while isinstance(arg, IRCast) and (
+                arg.unsafe or arg.coercion or arg.get_type() is arg.expr.get_type()
+            ):
                 arg = arg.expr
             if (
                 isinstance(arg, IRLocal)

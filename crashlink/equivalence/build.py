@@ -218,7 +218,9 @@ def _float_literal(value: float, kind: int) -> str:
     return repr(float(value))
 
 
-def _default_value_key(op, code: Bytecode, namer: Namer, regs: List[Type]) -> Optional[Tuple[str, Tuple[object, ...]]]:
+def _default_value_key(
+    op, code: Bytecode, namer: Namer, regs: List[tIndex]
+) -> Optional[Tuple[str, Tuple[object, ...]]]:
     """The value-graph node `(kind, attrs)` the constant op produces, or None for other ops."""
     name = op.op
     df = op.df
@@ -236,6 +238,8 @@ def _default_value_key(op, code: Bytecode, namer: Namer, regs: List[Type]) -> Op
     if name == "String":
         return "str", (df["ptr"].resolve(code),)
     return None
+
+
 COMMUTES = {"Add", "Mul", "And", "Or", "Xor"}
 ARITH = {"Add", "Sub", "Mul", "SDiv", "UDiv", "SMod", "UMod", "Shl", "SShr", "UShr", "And", "Or", "Xor"}
 ARRAY_LENGTH_FIELDS = ("obj:hl.types.ArrayObj",)
@@ -592,7 +596,9 @@ class Builder:
         for r in sorted(self.cell_pending):
             # A reference to a register cannot outlive the function (it points into the stack), so a
             # value left in one as the function returns is never seen.
-            if not leaves and (b in self.enclosing or r in self.live_out[b] or self.cells[r] in self.ref_reach[b]):
+            if not leaves and (
+                b in self.enclosing or r in self.live_out[b] or self.cells[r] in self.ref_reach[b]
+            ):
                 self.flush_cell(r, b)
         self.cell_pending.clear()
         live = self.live_out[b] | set(self.lifted.blocks[b].term.regs)
@@ -795,7 +801,9 @@ class Builder:
                     if j > i + 3:
                         if "offset" in op.df and j + 1 + op.df["offset"].value <= i + 3:
                             break
-                        if op.op == "Switch" and any(j + 1 + o.value <= i + 3 for o in op.df["offsets"].value):
+                        if op.op == "Switch" and any(
+                            j + 1 + o.value <= i + 3 for o in op.df["offsets"].value
+                        ):
                             break
                 else:
                     result[k] = _default_value_key(const, self.code, self.namer, regs)
@@ -1416,8 +1424,10 @@ class Builder:
                 set_dst(src)
             elif inner.kind == "ToDyn" and inner.attrs[0] == ddesc:
                 set_dst(inner.args[0])  # boxed and unboxed again
-            elif inner.kind == "null" and _is_dynamic_kind(self.reg_kind[src_reg]) and _is_dynamic_kind(
-                self.reg_kind[df["dst"].value]
+            elif (
+                inner.kind == "null"
+                and _is_dynamic_kind(self.reg_kind[src_reg])
+                and _is_dynamic_kind(self.reg_kind[df["dst"].value])
             ):
                 # `SafeCast` of the null constant yields null for every
                 # (dynamic) source and target type: `hl_dyn_cast*` returns

@@ -227,6 +227,7 @@ def layout(code: Bytecode, exclude_packages: Iterable[str] = ()) -> Layout:
 
     def skipped(package: str) -> bool:
         return any(package == name or package.startswith(name + ".") for name in excluded)
+
     modules: Dict[str, Module] = {}
     paths: Dict[str, str] = {}
     imports: List[str] = []
@@ -277,7 +278,9 @@ def layout(code: Bytecode, exclude_packages: Iterable[str] = ()) -> Layout:
             # the path can't tell a `private abstract` from a public one. Declaring it
             # public reproduces the same bytecode name either way, and lets other
             # modules name it (`Data.Item`), which a private one forbids.
-            place(package, module, Declaration("abstract", abstract.name, False, abstract.obj, line), position)
+            place(
+                package, module, Declaration("abstract", abstract.name, False, abstract.obj, line), position
+            )
             continue
         if raw.endswith(abstracts.IMPL_SUFFIX) and not (
             _split(_bytecode_name(raw))[1] is not None

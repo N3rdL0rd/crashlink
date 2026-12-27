@@ -8,7 +8,7 @@ from typing import Dict, Tuple
 import pytest
 
 from crashlink import Bytecode, project
-from crashtest.behavior import resolve_hl_runtime
+from crashtest.behavior import resolve_hl_runtime, strip_runtime_banner
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +23,7 @@ def _run(program: Path) -> str:
     result = subprocess.run([runtime, str(program)], capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
     # The hlmod shim logs to stdout; a plain HashLink `hl` prints only program output.
-    return "\n".join(line for line in result.stdout.splitlines() if not line.startswith("[hlmod]"))
+    return strip_runtime_banner(result.stdout).rstrip("\n")
 
 
 def roundtrip(tmp_path: Path, source: str) -> Tuple[Dict[str, str], str, str, Bytecode, Bytecode]:
@@ -127,7 +127,7 @@ class Main {
     files, expected, actual, original, recompiled = roundtrip(tmp_path, source)
     assert actual == expected
     main_src = files["src/Main.hx"]
-    assert "s.items.push({ id: 1, name: \"a" in main_src or "push({ id: 1" in main_src
+    assert 's.items.push({ id: 1, name: "a' in main_src or "push({ id: 1" in main_src
     assert "push(cast" not in main_src
     assert _ops(original, "Main.main") == _ops(recompiled, "Main.main")
 

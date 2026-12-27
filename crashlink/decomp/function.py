@@ -2327,7 +2327,9 @@ class IRFunction:
                 dst_local = self.locals[op.df["dst"].value]
                 obj_local = source_locals[op.df["obj"].value]
                 obj_type = obj_local.get_type()
-                field_expr = self._resolve_method_field(obj_local, obj_type, op.df["field"].value, closure=True)
+                field_expr = self._resolve_method_field(
+                    obj_local, obj_type, op.df["field"].value, closure=True
+                )
                 if field_expr is not None:
                     block.statements.append(IRAssign(self.code, dst_local, field_expr))
                 else:
@@ -3372,19 +3374,13 @@ class IRFunction:
         for _, reach in arm_reach:
             for reached in reach:
                 reach_count[reached] = reach_count.get(reached, 0) + 1
-        candidates = {
-            candidate
-            for candidate, count in reach_count.items()
-            if count > 1 or candidate in tops
-        }
+        candidates = {candidate for candidate, count in reach_count.items() if count > 1 or candidate in tops}
         candidates.discard(header)
         candidates.discard(node)
         best: Optional[CFNode] = None
         best_key: Optional[Tuple[int, int, int]] = None
         for candidate in candidates:
-            covered = [
-                (target, reach[candidate]) for target, reach in arm_reach if candidate in reach
-            ]
+            covered = [(target, reach[candidate]) for target, reach in arm_reach if candidate in reach]
             if not covered:
                 continue
             # Prefer the merge more arms pass through, then the one nearest the arms.

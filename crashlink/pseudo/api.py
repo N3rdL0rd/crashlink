@@ -46,7 +46,11 @@ def _failure_stub(
     is still recoverable from its type alone, so batch tools get compilable-ish
     output with the error recorded instead of the whole run dying."""
     try:
-        stub = _stub_method(code, func, is_instance, dynamic, helper_name) if isinstance(func, Function) else None
+        stub = (
+            _stub_method(code, func, is_instance, dynamic, helper_name)
+            if isinstance(func, Function)
+            else None
+        )
     except Exception:
         stub = None
     message = " ".join(str(exc).splitlines())
@@ -222,7 +226,11 @@ def _stub_default(typ: Type) -> str:
 
 
 def _stub_method(
-    code: Bytecode, func: Function, is_instance: bool, dynamic: Optional[Obj], helper_name: Optional[str] = None
+    code: Bytecode,
+    func: Function,
+    is_instance: bool,
+    dynamic: Optional[Obj],
+    helper_name: Optional[str] = None,
 ) -> Optional[str]:
     """One method rendered as a compilable stub from its type alone (no decompile)."""
     if isinstance(func, Native):

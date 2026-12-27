@@ -407,7 +407,9 @@ class DecompWorker:
             from crashlink.core import Function
 
             names = [
-                n for n, funcs in self.image.index._full.items() if len(funcs) == 1 and isinstance(funcs[0], Function)
+                n
+                for n, funcs in self.image.index._full.items()
+                if len(funcs) == 1 and isinstance(funcs[0], Function)
             ]
             return {"ok": True, "names": names}
         if op == "build":

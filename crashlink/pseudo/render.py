@@ -923,7 +923,11 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             # arguments than the erased `<Dynamic>` the cast would name.
             continue
         rendered[i] = _spell_dynamic_cast(arg, rendered[i], code)
-    typed_nulls = {k - skip for k in getattr(expr, "typed_null_args", ())}
+    typed_nulls = (
+        frozenset(k - skip for k in expr.typed_null_args)
+        if skip and expr.typed_null_args
+        else expr.typed_null_args
+    )
     for i, arg in enumerate(call_args):
         if i in typed_nulls:
             param = params[i]
@@ -1824,7 +1828,7 @@ def _render_expression(
         unwrapped = _unwrap_span(target_text)
         access = "(@:privateAccess "
         if unwrapped.startswith(access) and unwrapped.endswith(")"):
-            return f"{access}{prefix}{unwrapped[len(access):-1]}{suffix})"
+            return f"{access}{prefix}{unwrapped[len(access) : -1]}{suffix})"
         return f"{prefix}{target_text}{suffix}"
 
     elif isinstance(expr, IRStoreExpr):

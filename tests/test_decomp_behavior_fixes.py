@@ -50,7 +50,9 @@ def _roundtrip(source: str, class_name: str, tmp_path: Path):
         pytest.fail(f"recompiled project failed to build: {err}")
     recomp_hl = proj / "out.hl"
     comp = compare_programs(orig_hl, recomp_hl, class_name, timeout=10.0)
-    assert comp.passed, f"behavior differs: {comp.error}\norig: {comp.original.stdout!r}\nrecomp: {comp.recompiled.stdout!r}"
+    assert comp.passed, (
+        f"behavior differs: {comp.error}\norig: {comp.original.stdout!r}\nrecomp: {comp.recompiled.stdout!r}"
+    )
 
 
 # --- bug 1: temp register feeding two reads (println arg + Incr source) ---

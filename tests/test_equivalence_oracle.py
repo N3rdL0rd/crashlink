@@ -471,7 +471,9 @@ def test_oracle(tmp_path: Path) -> None:
     )
 
 
-def test_matching_execution_failures_are_not_agreement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_matching_execution_failures_are_not_agreement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("HL_RUNTIME", str(tmp_path / "missing-hl"))
     src = P("return p;")
     result = evaluate(Case("runtime-error", src, src, "equiv"), tmp_path)

@@ -37,7 +37,8 @@ def _same_place(a: IRExpression, b: IRExpression) -> bool:
         return (
             isinstance(a.array, IRLocal)
             and a.array == b.array
-            and a.bytes_access_kind is None and b.bytes_access_kind is None
+            and a.bytes_access_kind is None
+            and b.bytes_access_kind is None
             and _stable_index(a.index)
             and a.index == b.index
         )
@@ -245,7 +246,8 @@ def _same_place_extended(a: IRExpression, b: IRExpression) -> bool:
         return _same_receiver(a.target, b.target)
     if isinstance(a, IRArrayAccess) and isinstance(b, IRArrayAccess):
         return (
-            a.bytes_access_kind is None and b.bytes_access_kind is None
+            a.bytes_access_kind is None
+            and b.bytes_access_kind is None
             and _same_receiver(a.array, b.array)
             and _stable_index(a.index)
             and a.index == b.index

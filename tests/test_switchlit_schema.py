@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from crashlink import Bytecode, SearchIndex
+from crashlink.core import Function
 from crashlink.decomp import IRFunction
 from crashlink.equivalence import equivalent
 from crashlink.pseudo import pseudo
@@ -47,7 +48,9 @@ def _schema_function(hl: Path, name: str):
     idx = SearchIndex.build(code)
     key = f"${name}.schema"
     assert key in idx._full, sorted(idx._full)
-    return code, idx._full[key][0]
+    func = idx._full[key][0]
+    assert isinstance(func, Function)
+    return code, func
 
 
 def test_native_array_schema_table_folds_to_literal(tmp_path: Path) -> None:
@@ -133,11 +136,7 @@ class SchemaE {
 }
 """
     original = _compile(source, tmp_path, "SchemaE")
-    code = Bytecode.from_path(str(original))
-    idx = SearchIndex.build(code)
-    key = "$SchemaE.schema"
-    assert key in idx._full, sorted(idx._full)
-    func = idx._full[key][0]
+    code, func = _schema_function(original, "SchemaE")
     decompiled = pseudo(IRFunction(code, func))
     assert "NativeArray" not in decompiled
     assert "ArrayObj.alloc" not in decompiled
@@ -147,7 +146,5 @@ class SchemaE {
     # The enum lives in the same file; pseudo only emits the class, so keep the enum.
     decompiled = "enum PT { PInt; PFloat; PObj(a:Array<Dynamic>); }\n" + decompiled
     recompiled = _recompile(decompiled, tmp_path, "SchemaE")
-    code2 = Bytecode.from_path(str(recompiled))
-    idx2 = SearchIndex.build(code2)
-    func2 = idx2._full[key][0]
+    code2, func2 = _schema_function(recompiled, "SchemaE")
     assert equivalent(code, func, code2, func2)

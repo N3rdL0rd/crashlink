@@ -10,7 +10,7 @@ that receives them.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 from ...core import Fun, Function, Type
 from ..inline_calls import _argument_types
@@ -71,10 +71,13 @@ def _is_forwarding_adapter(helper: "IRFunction") -> bool:
     returns_void = (
         statements
         and isinstance(statements[-1], IRReturn)
-        and (statements[-1].value is None or (
-            isinstance(statements[-1].value, IRConst)
-            and statements[-1].value.const_type == IRConst.ConstType.NULL
-        ))
+        and (
+            statements[-1].value is None
+            or (
+                isinstance(statements[-1].value, IRConst)
+                and statements[-1].value.const_type == IRConst.ConstType.NULL
+            )
+        )
     )
     if returns_void:
         statements = statements[:-1]
@@ -101,11 +104,7 @@ def _is_forwarding_adapter(helper: "IRFunction") -> bool:
         return False
     # The bound parameter must not be rebound inside the helper.
     for stmt in _walk(helper.block):
-        if (
-            isinstance(stmt, IRAssign)
-            and isinstance(stmt.target, IRLocal)
-            and stmt.target.name == params[0]
-        ):
+        if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal) and stmt.target.name == params[0]:
             return False
     return True
 
@@ -205,7 +204,13 @@ class IRDynamicClosureAdapterFold(_ReferenceAwareOptimizer):
             if not guards:
                 continue
             # Don't sink the definition under a branch, short circuit or loop.
-            call = stmt.expr if isinstance(stmt, IRAssign) else stmt.value if isinstance(stmt, IRReturn) else stmt
+            call = (
+                stmt.expr
+                if isinstance(stmt, IRAssign)
+                else stmt.value
+                if isinstance(stmt, IRReturn)
+                else stmt
+            )
             if not isinstance(call, (IRCall, IRInlineCall)):
                 continue
             for i, arg in enumerate(call.args):
