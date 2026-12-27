@@ -968,6 +968,7 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
     def omitted_ref(i: int) -> bool:
         return (
             not through_dynamic
+            and i not in typed_nulls
             and isinstance(params[i], Ref)
             and _is_null_const(call_args[i])
             and (callee_defaults is None or offset + i in callee_defaults)
@@ -1008,6 +1009,7 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
                 and isinstance(arg, IRConst)
                 and arg.const_type == IRConst.ConstType.BOOL
                 and getattr(arg, "from_omitted_ref", False)
+                and not any(index >= k for index in typed_nulls)
                 and not any(isinstance(p, Ref) for p in params[:k])
                 and all(
                     isinstance(params[j], Null)
@@ -2370,9 +2372,9 @@ def _render_expression(
                     IRConst(code, IRConst.ConstType.FUN, idx=index),
                     [IRConst(code, IRConst.ConstType.NULL), *expr.constructor_args],
                 )
-                typed = getattr(expr, "typed_null_args", ())
+                typed = expr.typed_null_args
                 if typed:
-                    ctor_call.typed_null_args = {k + 1 for k in typed}
+                    ctor_call.typed_null_args = frozenset(k + 1 for k in typed)
                 # Trailing optional arguments the program left out are not in the list: the parameters still line up.
                 setattr(ctor_call, "omitted_trailing", len(ctor_sig.args) - 1 - len(expr.constructor_args))
                 with_refs = _call_args(ctor_call, code, ir_function, skip=1)

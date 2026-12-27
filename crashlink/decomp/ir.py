@@ -525,6 +525,8 @@ class IRPreIncrement(IRPostIncrement):
 class IRCall(IRExpression):
     """Function call expression"""
 
+    typed_null_args: frozenset[int] = frozenset()
+
     class CallType(_Enum):
         FUNC = "func"
         NATIVE = "native"
@@ -1226,6 +1228,8 @@ class IRBoundClosure(IRExpression):
 
 class IRNew(IRExpression):
     """Represents object allocation, e.g., `new MyClass()` or `{}`"""
+
+    typed_null_args: frozenset[int] = frozenset()
 
     def __init__(
         self,

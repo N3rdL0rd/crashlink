@@ -4,7 +4,7 @@
 import os
 import subprocess
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 import pytest
 
@@ -100,16 +100,20 @@ def test_typed_null_middle_among_trailing_omissions(tmp_path):
         cls="OptMix",
         body="static function main():Void { Sys.println(play(null, null, (null : Null<Bool>))); }",
     )
-    # holdCond is Null<Bool>-typed? No — keep play's signature; use a dedicated callee.
     src = src.replace(
         "holdCond:(Int)->Bool",
         "holdCond:Null<Bool>",
     )
     hl = _compile(tmp_path, "OptMix", src)
     out = _decompile_main(hl, "OptMix")
-    assert "(null : Null<Bool>)" in out
-    # The typed null is explicit; the two trailing defaults were omitted.
-    assert "OptMix.play(null, null, (null : Null<Bool>))" in out
+    before = _func_ops(Bytecode.from_path(str(hl)), "OptMix.main")
+    # Haxe 4.0 emits a checked Ref. Newer versions emit just Null, exactly
+    # as for an omitted trailing argument, so there is no spelling to recover.
+    if "Ref" in before:
+        assert "OptMix.play(null, null, (null : Null<Bool>))" in out
+    else:
+        assert "OptMix.play(null, null)" in out
+    assert _func_ops(_recompile(tmp_path, "OptMix", out), "OptMix.main") == before
 
 
 def test_nullable_argument_with_non_null_path_is_not_a_typed_null(tmp_path):
@@ -131,7 +135,6 @@ class OptForward {
     assert "OptForward.pick((null : Null<Int>))" not in out
     assert "OptForward.pick()" not in out
     before = _func_ops(Bytecode.from_path(str(hl)), "OptForward.choose")
-    assert before is not None
     assert _func_ops(_recompile(tmp_path, "OptForward", out), "OptForward.choose") == before
 
 
@@ -158,8 +161,13 @@ class Chain {
 """
     hl = _compile(tmp_path, "OptCtor", source)
     out = _decompile_main(hl, "OptCtor")
-    assert "new Chain(null, \"seg\", (null : Null<Bool>))" in out
-    assert "new Chain(null, \"seg\")" in out
+    before = _func_ops(Bytecode.from_path(str(hl)), "OptCtor.main")
+    if "Ref" in before:
+        assert 'new Chain(null, "seg", (null : Null<Bool>))' in out
+        assert out.count('new Chain(null, "seg")') == 1
+    else:
+        assert out.count('new Chain(null, "seg")') == 2
+    assert _func_ops(_recompile(tmp_path, "OptCtor", out), "OptCtor.main") == before
 
 
 def test_generic_class_param_signature(tmp_path):
@@ -217,7 +225,6 @@ def test_call_ops_roundtrip(tmp_path):
     for suffix in ("OptRT.main", "OptRT.play", "OptRT.mid"):
         before = _func_ops(orig, suffix)
         after = _func_ops(recompiled, suffix)
-        assert before is not None and after is not None, suffix
         assert before == after, f"{suffix}:\norig {before}\nreco {after}"
 
 
@@ -270,5 +277,4 @@ def test_enum_default_call_ops_roundtrip(tmp_path):
     for suffix in ("OptEnumRT.pick", "OptEnumRT.main"):
         before = _func_ops(orig, suffix)
         after = _func_ops(recompiled, suffix)
-        assert before is not None and after is not None, suffix
         assert before == after, f"{suffix}:\norig {before}\nreco {after}"

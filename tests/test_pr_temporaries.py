@@ -108,6 +108,12 @@ def test_null_is_a_real_argument_for_a_required_reference():
     assert _call_args(call, code, None) == ["null"]
 
 
+def test_explicit_typed_null_is_not_an_omitted_reference():
+    code, call = _bool_ref_call(optional=True)
+    call.typed_null_args = frozenset({0})
+    assert _call_args(call, code, None) == ["(null : Null<Bool>)", "null"]
+
+
 def test_omitted_bool_before_nullable_number_is_not_an_explicit_false():
     code, call = _bool_ref_call(optional=True)
     IRDefaultArgumentRecovery(_function(code, call)).optimize()

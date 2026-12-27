@@ -3046,7 +3046,7 @@ class IRDefaultArgumentRecovery(IROptimizer):
             if isinstance(arg, IRLocal):
                 value, typed_null = self._passed_value(arg, stmts, j, writes)
                 if typed_null:
-                    call.typed_null_args = getattr(call, "typed_null_args", set()) | {i}
+                    call.typed_null_args |= {i}
             if load is None:
                 # An abstract method nothing overrides has no default to name: a
                 # reference is still how the optional argument was passed.
@@ -3094,8 +3094,8 @@ class IRDefaultArgumentRecovery(IROptimizer):
             omitted.pop()
             # The parameters line up with the arguments from the front once some were left out.
             setattr(call, "omitted_trailing", getattr(call, "omitted_trailing", 0) + 1)
-        # A skipped optional argument that is not trailing stays the null it was passed as when no later
-        # argument could be taken for it (the call is written without it); else its default is spelled out.
+        # Haxe can skip a middle argument by type, unless the next value
+        # could fill it. In that case a typed null keeps the slot unfilled.
         if nulls and callee is not None:
             fun_type = callee.type.resolve(self.func.code).definition
             if isinstance(fun_type, Fun):
@@ -3125,12 +3125,17 @@ class IRDefaultArgumentRecovery(IROptimizer):
             # A later argument that is itself a bare null says nothing about which parameter it is for.
             if any(is_null(a) for a in call.args[i + 1 :]):
                 continue
-            if all(
-                wanted != nullable_basic_name(code, call.args[j].get_type())
-                and (j + first >= len(fun_type.args) or wanted != basic(j))
+            if any(
+                wanted == nullable_basic_name(code, call.args[j].get_type())
+                or (j + first < len(fun_type.args) and wanted == basic(j))
                 for j in range(i + 1, len(call.args))
             ):
-                call.args[i] = null
+                # Some compilers lower (null : Null<Int>) directly to Null.
+                # Substituting the default would emit a non-null Ref instead.
+                if not isinstance(fun_type.args[i + first].resolve(code).definition, Ref):
+                    continue
+                call.typed_null_args |= {i}
+            call.args[i] = null
 
     def _last_write(
         self, temp: IRLocal, stmts: List[IRStatement], j: int, writes: Dict[int, List[IRAssign]]
@@ -4895,7 +4900,7 @@ class IRConstructorFolder(TraversingIROptimizer):
                         inner.expr.constructor_args = ctor_args
                         typed = getattr(statements[j], "typed_null_args", None)
                         if typed:
-                            inner.expr.typed_null_args = {k - 1 for k in typed}
+                            inner.expr.typed_null_args = frozenset(k - 1 for k in typed)
                         inner.adopt(statements[j])
                         del arm.statements[k]
                         statements[j] = inner
@@ -4971,7 +4976,7 @@ class IRConstructorFolder(TraversingIROptimizer):
                             stmt.expr.constructor_args = ctor_args
                             typed = getattr(next_stmt, "typed_null_args", None)
                             if typed:
-                                stmt.expr.typed_null_args = {k - 1 for k in typed}
+                                stmt.expr.typed_null_args = frozenset(k - 1 for k in typed)
                             stmt.adopt(next_stmt)  # constructor-call opcode is dropped below
                             new_statements.extend(s for s in block.statements[i + 1 : j] if s not in aliases)
                             new_statements.append(stmt)
