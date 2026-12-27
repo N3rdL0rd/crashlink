@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from crashlink import Bytecode, SearchIndex
-from crashlink.diffing import canon, census, diff_function, find_function, func_asm_lines
+from crashlink.diffing import census, diff_function, find_function, func_asm_lines
 from crashlink.toylab import compile_hx, print_ops, selected_names
 
 ARITH = Path(__file__).parent / "haxe" / "Arithmetic.hl"
@@ -29,12 +29,26 @@ def _func(code: Bytecode, name: str):
     return func
 
 
-def test_canon_renames_registers_by_first_use():
-    a = ["Add. r0. r1. r2", "Ret. r0"]
-    b = ["Add. r7. r3. r9", "Ret. r7"]
-    assert canon(a) == canon(b)
-    # Different op order still differs.
-    assert canon(["Ret. r0", "Add. r0. r1. r2"]) != canon(a)
+@pytestmark_haxe
+def test_canonical_diff_preserves_literals_and_parameters(tmp_path):
+    src = tmp_path / "Probe.hx"
+    src.write_text("""class Probe {
+    static function main() {}
+    static function a(x:Int, y:Int) return x + 1;
+    static function b(x:Int, y:Int) return x + 2;
+    static function c(x:Int, y:Int) return y + 1;
+    static function s() return "r1";
+    static function t() return "r2";
+    static function p():Void->Int return function() return 1;
+    static function q():Void->Int return function() return 2;
+}""")
+    code = Bytecode.from_path(str(compile_hx(src, output_dir=tmp_path)))
+    for left, right in (("a", "b"), ("a", "c"), ("s", "t"), ("p", "q")):
+        a, b = _func(code, "Probe." + left), _func(code, "Probe." + right)
+        if left != "p":
+            assert diff_function(code, a, code, b)[0] == "different"
+        status, text = diff_function(code, a, code, b, semantic=True)
+        assert status == "different" and text
 
 
 def test_func_asm_lines_resolves_operands(arithmetic: Bytecode):
@@ -118,7 +132,7 @@ def test_toylab_compiles_and_prints(tmp_path: Path, capsys):
         "    }\n"
         "}\n"
     )
-    hl = compile_hx(src)
+    hl = compile_hx(src, output_dir=tmp_path)
     assert hl.exists()
     code = Bytecode.from_path(str(hl))
     idx = SearchIndex.build(code)
@@ -143,32 +157,28 @@ def test_toylab_cli(tmp_path: Path, capsys):
     assert "=====" in out
     # The .hl is cleaned up unless --keep.
     assert not src.with_suffix(".hl").exists()
+    target = src.with_suffix(".hl")
+    target.write_bytes(b"existing image")
+    toylab_main([str(src), "Lab2.f"])
+    assert target.read_bytes() == b"existing image"
+    with pytest.raises(SystemExit) as error:
+        toylab_main([str(src), "Lab2.f", "--keep"])
+    assert error.value.code != 0
+    assert target.read_bytes() == b"existing image"
+    with pytest.raises(SystemExit) as error:
+        toylab_main([str(src), "Lab2.missing"])
+    assert error.value.code != 0
 
 
 @pytestmark_haxe
-def test_toylab_haxe_405_env(tmp_path: Path):
-    """CRASHLINK_HAXE / CRASHLINK_HAXE_STD select another toolchain."""
-    haxe405 = Path("/home/nerd/code/dcDecomp/toolchain/haxe-4.0.5")
-    if not (haxe405 / "haxe").exists() or not (haxe405 / "std").exists():
-        pytest.skip("haxe-4.0.5 toolchain not present")
+def test_toylab_haxe_env(tmp_path: Path, monkeypatch):
+    """CRASHLINK_HAXE selects an explicit compiler even without haxe on PATH."""
     src = tmp_path / "Lab3.hx"
     src.write_text("class Lab3 {\n    static function main() {}\n    static function f():Int return 1;\n}\n")
-    import os
-
-    old_bin, old_std = os.environ.get("CRASHLINK_HAXE"), os.environ.get("CRASHLINK_HAXE_STD")
-    os.environ["CRASHLINK_HAXE"] = str(haxe405 / "haxe")
-    os.environ["CRASHLINK_HAXE_STD"] = str(haxe405 / "std")
-    try:
-        hl = compile_hx(src)
-    finally:
-        if old_bin is None:
-            os.environ.pop("CRASHLINK_HAXE", None)
-        else:
-            os.environ["CRASHLINK_HAXE"] = old_bin
-        if old_std is None:
-            os.environ.pop("CRASHLINK_HAXE_STD", None)
-        else:
-            os.environ["CRASHLINK_HAXE_STD"] = old_std
+    binary = shutil.which("haxe")
+    assert binary
+    monkeypatch.setenv("CRASHLINK_HAXE", binary)
+    hl = compile_hx(src, output_dir=tmp_path)
     assert hl.exists()
     code = Bytecode.from_path(str(hl))
     idx = SearchIndex.build(code)

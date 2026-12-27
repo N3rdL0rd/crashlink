@@ -18,8 +18,10 @@ from pathlib import Path
 from typing import List, Optional
 
 
-def compile_hx(path: Path, *, haxe: Optional[str] = None, std: Optional[str] = None) -> Path:
-    """Compile `path` (.hx) to a sibling .hl and return the .hl path.
+def compile_hx(
+    path: Path, *, output_dir: Path, haxe: Optional[str] = None, std: Optional[str] = None
+) -> Path:
+    """Compile `path` (.hx) into an unused output location and return the .hl path.
 
     The class is the file stem; `-dce no` keeps every function so `--all` sees
     the whole file."""
@@ -28,7 +30,9 @@ def compile_hx(path: Path, *, haxe: Optional[str] = None, std: Optional[str] = N
     std_path = std or os.environ.get("CRASHLINK_HAXE_STD")
     if std_path:
         env["HAXE_STD_PATH"] = std_path
-    out = path.with_suffix(".hl")
+    out = output_dir / (path.stem + ".hl")
+    if out.exists() or out.is_symlink():
+        raise FileExistsError(f"refusing to overwrite {out}")
     cmd = [binary, "-hl", str(out), "-main", path.stem, "-cp", str(path.parent), "-dce", "no"]
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if proc.returncode != 0 or not out.exists():

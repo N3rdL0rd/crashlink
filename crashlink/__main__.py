@@ -39,7 +39,6 @@ from .core import (
     Bytecode,
     Function,
     Native,
-    SearchIndex,
     Virtual,
     strRef,
     gIndex,
@@ -1233,8 +1232,8 @@ def diff_main(argv: List[str]) -> None:
 
     code_a = _read_code_from_cli_path(args.file_a, args.no_constants)
     code_b = _read_code_from_cli_path(args.file_b, args.no_constants)
-    idx_a = SearchIndex.build(code_a)
-    idx_b = SearchIndex.build(code_b)
+    idx_a = code_a.search_index()
+    idx_b = code_b.search_index()
 
     if args.census:
         names = args.names or diffing.iter_common_names(idx_a, idx_b)
@@ -1260,6 +1259,7 @@ def diff_main(argv: List[str]) -> None:
         fb = diffing.find_function(idx_b, code_b, name)
         if fa is None or fb is None:
             print(f"== {name}: missing ({'a' if fa is None else 'b'})")
+            n_diff += 1
             continue
         status, text = diffing.diff_function(code_a, fa, code_b, fb, semantic=args.semantic)
         if status == "exact":
@@ -1364,24 +1364,23 @@ def toylab_main(argv: List[str]) -> None:
     args = parser.parse_args(argv)
 
     path = Path(args.file)
-    if not path.is_file():
-        print(f"error: {args.file}: no such file", file=sys.stderr)
-        sys.exit(1)
-    try:
-        hl_path = toylab.compile_hx(path, haxe=args.haxe, std=args.std)
-    except RuntimeError as exc:
-        print(str(exc), file=sys.stderr)
-        sys.exit(1)
-    try:
+    if not path.is_file() or path.suffix != ".hx":
+        parser.error(f"expected a Haxe source file: {path}")
+    if not args.names and not args.all_:
+        parser.error("specify function names or --all")
+    with tempfile.TemporaryDirectory(prefix="crashlink-toylab-") as work:
+        try:
+            hl_path = toylab.compile_hx(path, output_dir=Path(work), haxe=args.haxe, std=args.std)
+            if args.keep:
+                with path.with_suffix(".hl").open("xb") as dst, hl_path.open("rb") as src:
+                    shutil.copyfileobj(src, dst)
+        except (OSError, RuntimeError) as exc:
+            parser.error(str(exc))
         code = Bytecode.from_path(str(hl_path))
-        idx = SearchIndex.build(code)
+        idx = code.search_index()
         names = toylab.selected_names(idx, path.stem, args.names, args.all_)
-        missing = toylab.print_ops(code, idx, names)
-        if missing and not args.names and not args.all_:
+        if not names or toylab.print_ops(code, idx, names):
             sys.exit(1)
-    finally:
-        if not args.keep:
-            hl_path.unlink(missing_ok=True)
 
 
 def hlc_main(argv: List[str]) -> None:
