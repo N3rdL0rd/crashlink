@@ -2628,6 +2628,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                 IRTypeOf,
                 IRTypeKind,
                 IRCall,
+                IRStringConvert,
             ),
         ):
             return [(op, False) for op in self._expr_operands(expr)]
@@ -2681,7 +2682,11 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             if isinstance(target, IRLocal):
                 pass
             elif isinstance(target, IRField):
-                if not self._is_effect_free(target.target) or self._expr_contains_local(target.target, temp):
+                # `t = a[i]; t.field = v` still reads a[i] first. The
+                # occurrence count above rules out another read in v.
+                if self._expr_contains_local(target.target, temp):
+                    return self._reaches_unconditionally(target.target, temp)
+                if not self._is_effect_free(target.target):
                     return False
             elif isinstance(target, IRArrayAccess):
                 if not (

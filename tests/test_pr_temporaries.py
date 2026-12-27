@@ -15,6 +15,7 @@ from crashlink.decomp.ir import (
     IRLocal,
     IRRef,
     IRReturn,
+    IRStringConvert,
     IRSwitch,
 )
 from crashlink.decomp.opt.clean import IRDefaultArgumentRecovery
@@ -40,6 +41,22 @@ def test_array_snapshot_precedes_an_argument_that_can_change_it():
     IRTempAssignmentInliner(function).optimize()
     assert function.block.statements[0] is snapshot
     assert consume.args == [update, temp]
+
+
+@pytest.mark.parametrize("store", [False, True])
+def test_array_read_inlines_at_the_first_unconditional_use(store):
+    code = Bytecode.create_empty()
+    array = IRLocal("array", tIndex(1), code, reg_idx=0)
+    temp = IRLocal("var1", tIndex(1), code, reg_idx=1)
+    zero = IRConst(code, IRConst.ConstType.INT, value=0)
+    read = IRArrayAccess(code, array, zero, tIndex(1))
+    destination = IRField(code, temp, "value", tIndex(1))
+    convert = IRStringConvert(code, temp)
+    use = IRAssign(code, destination, zero) if store else IRReturn(code, convert)
+    function = _function(code, IRAssign(code, temp, read), use)
+    IRTempAssignmentInliner(function).optimize()
+    assert function.block.statements == [use]
+    assert (destination.target if store else convert.value) is read
 
 
 @pytest.mark.parametrize("escaped", [False, True])
