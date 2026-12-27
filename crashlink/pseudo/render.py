@@ -324,10 +324,17 @@ def _expr_to_haxe_with_precedence(
         return f"({rendered})"  # `cast x` takes the rest of the operator chain with it
     # A conversion that renders as its operand (Int to Float) binds like the operand.
     outer = expr
-    while isinstance(expr, IRCast) and strip(rendered) == strip(
-        _expression_to_haxe(expr.expr, code, ir_function)
-    ):
-        expr = expr.expr
+    # ISTRUE renders as its operand too. Look through nested transparent
+    # wrappers so an OR tested inside an AND keeps its parentheses.
+    while True:
+        if isinstance(expr, IRBoolExpr) and expr.op == IRBoolExpr.CompareType.ISTRUE:
+            expr = expr.left
+        elif isinstance(expr, IRCast) and strip(rendered) == strip(
+            _expression_to_haxe(expr.expr, code, ir_function)
+        ):
+            expr = expr.expr
+        else:
+            break
     if isinstance(expr, IRArithmetic):
         child_prec = _HAXE_OP_PRECEDENCE.get(expr.op.symbol, 10)
         parent_prec = _HAXE_OP_PRECEDENCE.get(parent_op, 10)
@@ -917,6 +924,33 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
     def _basic(param: object) -> str:
         return optional_basic_name(code, param)
 
+    # A bare null would fill the optional Bool. Type the first following
+    # null so Haxe skips the Bool. Only handle a single omitted Ref with
+    # one or two trailing nullable numbers and a resolved direct target.
+    if (
+        len(rendered) == len(params) == len(call_args)
+        and isinstance(expr.target, IRConst)
+        and isinstance(expr.target.value, Function)
+        and not getattr(expr, "omitted_trailing", 0)
+    ):
+        for k in range(max(0, len(params) - 3), len(params) - 1):
+            if (
+                isinstance(params[k], Ref)
+                and _basic(params[k]) == "Bool"
+                and getattr(call_args[k], "from_omitted_ref", False)
+                and not any(isinstance(p, Ref) for p in params[:k])
+                and all(
+                    isinstance(params[j], Null)
+                    and _basic(params[j]) in ("I32", "F64")
+                    and _is_null_const(call_args[j])
+                    for j in range(k + 1, len(params))
+                )
+                and skip + k in default_arg_regs(code, expr.target.value)
+            ):
+                name = "Int" if _basic(params[k + 1]) == "I32" else "Float"
+                typed = f"(null : Null<{name}>)"
+                return _with_comment(rendered[:k] + [typed] + rendered[k + 2 :], pos_comment)
+
     kept = []
     for i, text in enumerate(rendered):
         arg = call_args[i]
@@ -1079,6 +1113,65 @@ def _retype_capture_aliases(body: str, captured: List[str], ir_function: Optiona
         retype,
         body,
     )
+
+
+def _capture_receiver_type(expr: IRBoundClosure, code: Bytecode) -> Optional[str]:
+    """Recover the static receiver type from the actual environment slot."""
+    signature = expr.fun.type.resolve(code).definition
+    if not isinstance(signature, Fun) or not signature.args or not expr.captures:
+        return None
+    env = signature.args[0].resolve(code).definition
+    if not isinstance(env, Enum) or len(env.constructs) != 1 or len(env.constructs[0].params) != 2:
+        return None
+    slot = env.constructs[0].params[0].resolve(code).definition
+    current = expr.captures[0].get_type().definition
+    seen: Set[int] = set()
+    while isinstance(current, Obj) and id(current) not in seen:
+        if current is slot:
+            name = current.name.resolve(code)
+            return name if re.fullmatch(r"[a-zA-Z_]\w*(?:\.\w+)*", name) else None
+        seen.add(id(current))
+        if current.super.value < 0:
+            break
+        current = current.super.resolve(code).definition
+    return None
+
+
+def _reverse_numeric_reads(left: IRExpression, right: IRExpression) -> bool:
+    """HL tests b < a for a > b. Only swap when source positions prove order."""
+
+    def span(expr: IRExpression) -> Optional[Tuple[int, int]]:
+        if not (
+            isinstance(expr, IRArithmetic)
+            and expr.op == IRArithmetic.ArithmeticType.MUL
+            and expr.get_type().kind.value == Type.Kind.F64.value
+            and expr.src_op_idxs
+        ):
+            return None
+        sites = set(expr.src_op_idxs)
+        pending: List[IRStatement] = [expr]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (IRLocal, IRConst)):
+                continue
+            if not isinstance(node, (IRArithmetic, IRCast, IRField)) or not node.src_op_idxs:
+                return None
+            sites.update(node.src_op_idxs)
+            pending.extend(node.get_children())
+        return min(sites), max(sites)
+
+    if isinstance(left, IRField) and isinstance(right, IRField):
+        if all(
+            isinstance(e.target, IRLocal)
+            and not e.dynamic
+            and e.src_op_idxs
+            and e.get_type().kind.value == Type.Kind.I32.value
+            for e in (left, right)
+        ):
+            return max(right.src_op_idxs) < min(left.src_op_idxs)
+        return False
+    a, b = span(left), span(right)
+    return a is not None and b is not None and b[1] < a[0]
 
 
 def _render_expression(
@@ -1380,6 +1473,9 @@ def _render_expression(
             ):
                 left_expr, right_expr = right_expr, left_expr
                 actual_op = swap_map[actual_op]
+            if actual_op == IRBoolExpr.CompareType.LT and _reverse_numeric_reads(left_expr, right_expr):
+                left_expr, right_expr = right_expr, left_expr
+                actual_op = IRBoolExpr.CompareType.GT
             constant = _constant_null_compare(left_expr, right_expr, actual_op)
             if constant is not None:
                 return constant
@@ -1574,6 +1670,18 @@ def _render_expression(
                 getattr(ir_function, "_inlined_closures", set()).add(expr.fun.findex.value)
                 captured = [_expression_to_haxe(c, code, ir_function) for c in expr.captures]
                 params, body = ctx_entry
+                alias = getattr(ir_function, "_receiver_alias", None)
+                if (
+                    alias
+                    and len(captured) == 2
+                    and strip(captured[0]) == "this"
+                    and alias not in body
+                    and not any(alias in p for p in params)
+                ):
+                    receiver = _capture_receiver_type(expr, code)
+                    if receiver and getattr(ir_function, "_receiver_used", None) in (None, receiver):
+                        captured[0] = alias
+                        setattr(ir_function, "_receiver_used", receiver)
                 body = _unshadow_captures(body, captured)
                 body = _retype_capture_aliases(body, captured, ir_function)
                 body = re.sub(
@@ -2537,6 +2645,65 @@ def _inverted_bool_expr_to_haxe(expr: IRBoolExpr, code: Bytecode, ir_function: O
     return f"!({_expression_to_haxe(expr, code, ir_function)})"
 
 
+def _value_type_class_arms(
+    code: Bytecode, switch: IRSwitch, key: IRConst, body: IRBlock
+) -> Optional[List[Tuple[str, IRBlock]]]:
+    """Recover literal TClass cases from their class-object comparison ladder.
+
+    Only split when the capture disappears completely and the final fallback
+    is exactly the switch default. Retain the original order of the tests.
+    """
+    from .locals import _find_assignment_recursive
+
+    pattern = switch.enum_patterns.get(key)
+    if pattern is None or len(switch.case_values(key)) != 1 or len(pattern.slots) != 1:
+        return None
+    binding = pattern.slots.get(0)
+    enum = pattern.enum_type.resolve(code)
+    if not isinstance(binding, IRLocal) or not isinstance(enum.definition, Enum):
+        return None
+    if (
+        disasm.type_name(code, enum) != "ValueType"
+        or disasm.enum_construct_name(code, enum.definition, pattern.constructor_index) != "TClass"
+    ):
+        return None
+    classes = {"hl.types.$ArrayBase": "Array", "$String": "String"}
+    arms: List[Tuple[str, IRBlock]] = []
+    for _ in range(2):
+        if len(body.statements) != 1 or not isinstance(body.statements[0], IRConditional):
+            return None
+        test = body.statements[0]
+        cond = test.condition
+        if not isinstance(cond, IRBoolExpr) or cond.op != IRBoolExpr.CompareType.NEQ:
+            return None
+        if not isinstance(cond.left, IRConst) or cond.left.const_type != IRConst.ConstType.GLOBAL_OBJ:
+            return None
+        if cond.right != binding or test.false_block is None or test.true_block is None:
+            return None
+        name = classes.pop(disasm.type_name(code, cond.left.get_type()), None)
+        if name is None or _contains_local_name(binding.name, test.false_block):
+            return None
+        if _find_assignment_recursive(binding.name, test.false_block) is not None:
+            return None
+        arms.append((name, test.false_block))
+        body = test.true_block
+
+    if not switch.default or len(switch.default.statements) != 1 or len(body.statements) != 1:
+        return None
+    a, b = body.statements[0], switch.default.statements[0]
+    if not isinstance(a, IRAssign) or not isinstance(b, IRAssign):
+        return None
+    if not isinstance(a.target, IRLocal) or a.target != b.target or a.target == binding:
+        return None
+    if not isinstance(a.expr, IRConst) or not isinstance(b.expr, IRConst):
+        return None
+    if a.expr.const_type not in (IRConst.ConstType.FLOAT, IRConst.ConstType.INT):
+        return None
+    if a.expr.const_type != b.expr.const_type or repr(a.expr.value) != repr(b.expr.value):
+        return None
+    return arms
+
+
 def _generate_statements(
     statements: List[IRStatement],
     code: Bytecode,
@@ -2612,6 +2779,12 @@ def _generate_statements(
         for key in list(render_subs.keys()):
             if key in redefined_before or render_subs[key][1] & redefined_before:
                 del render_subs[key]
+
+        if isinstance(stmt, IRConditional) and stmt in inline_declarations:
+            local_name, type_str = inline_declarations[stmt]
+            output_lines.append(f"{indent}var {_local_def(local_name, ir_function)}: {type_str};")
+            declared_vars_in_scope.add(local_name)
+            stmt_start_line = len(output_lines)
 
         if isinstance(stmt, IRBlock):  # Nested block, usually from if/else/loop bodies
             # HaxeBlock's content is generated by recursively calling _generate_statements
@@ -3509,6 +3682,16 @@ def _generate_statements(
                 switch_value_expr = stmt.value
             case_subs: List[Dict[IRLocal, Tuple[str, Set[IRLocal]]]] = []
             for case_value, case_block in stmt.cases.items():
+                arms = _value_type_class_arms(code, stmt, case_value, case_block)
+                if arms is not None:
+                    for class_name, arm in arms:
+                        output_lines.append(f"{indent}    case TClass({class_name}):")
+                        branch_subs = render_subs.copy()
+                        output_lines.extend(
+                            _gen(arm.statements, indent_level + 2, declared_vars_in_scope.copy(), branch_subs)
+                        )
+                        case_subs.append(branch_subs)
+                    continue
                 pattern = stmt.enum_patterns.get(case_value)
                 unbound: Optional[Set[str]] = getattr(ir_function, "_unbound_reads", None)
                 if unbound is None and ir_function is not None:
@@ -3704,6 +3887,7 @@ def _generate_statements(
                 registerable = (
                     reads == 1
                     and writes == 1
+                    and not stmt._keep_guard_input
                     and not _source_redefined_before_use(
                         ir_function.block,
                         stmt,
@@ -3711,7 +3895,7 @@ def _generate_statements(
                         {loc.name for loc in _free_locals_in_expr(stmt.expr)},
                     )
                 )
-            if registerable:
+            if registerable and not stmt._loop_bound_copy:
                 free_locals = _free_locals_in_expr(stmt.expr)
                 if stmt.target not in free_locals:
                     rendered_expr = _expression_to_haxe(stmt.expr, code, ir_function)
@@ -4477,6 +4661,22 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     catch_locals = _collect_catch_local_names(ir_func.block)
     foreach_elem_names = _collect_foreach_elem_names(ir_func.block)
     inline_declarations: Dict[IRStatement, Tuple[str, str]] = {}  # stmt → (name, type_str)
+    # Haxe numbers captures by declaration order. A receiver first
+    # mentioned inside a lambda may follow its other captured local.
+    # Reserve a name before local declarations, then emit it only if used.
+    alias = "_capturedThis"
+    if (
+        not is_instance
+        or is_constructor
+        or abstract_constructor
+        or alias in initial_declared_vars
+        or alias in local_types
+        or any(local.name == alias for local in ir_func.locals)
+    ):
+        alias = None
+    setattr(ir_func, "_receiver_alias", alias)
+    setattr(ir_func, "_receiver_used", None)
+    declaration_start = len(output_lines)
     with _memoized_local_reads():
         _plan_declarations(
             ir_func,
@@ -4505,6 +4705,12 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     is_void_return = return_type_str in ("Void", "void") or is_constructor or abstract_constructor
     if is_void_return and body_lines and body_lines[-1].strip() == "return;":
         body_lines = body_lines[:-1]
+    if getattr(ir_func, "_receiver_used", False):
+        output_lines.insert(
+            declaration_start,
+            "    " * (base_indent + 1) + f"var {alias}: {getattr(ir_func, '_receiver_used')} = this;",
+        )
+        op_to_line = {op: line + 1 for op, line in op_to_line.items()}
     output_lines.extend(body_lines)
 
     output_lines.append("}")

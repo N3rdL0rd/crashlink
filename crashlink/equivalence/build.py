@@ -259,6 +259,7 @@ class Builder:
         self.facts_out: Dict[int, Set[int]] = {}
         self.edge_facts: Dict[Tuple[int, int], Set[int]] = {}
         self.facts: Set[int] = set()
+        self.reducible = False
         self.overrides: Dict[int, Dict[Var, Node]] = {}
         self.has_setglobal = any(op.op == "SetGlobal" for b in lifted.blocks for op in b.ops)
         self.cells: Dict[int, int] = {}
@@ -1210,7 +1211,11 @@ class Builder:
         # Redefinition needs no explicit kill: facts name SSA nodes, so a rewritten register's
         # new node is simply absent until something proves it again.
         known = [self.edge_facts.get((p, b), self.facts_out[p]) for p in self.preds[b] if p in self.facts_out]
-        self.facts = set.intersection(*known) if known else set()
+        # A cycle with multiple entries can arrive via an unprocessed edge
+        # without ever taking a known incoming path. Keep the check in that
+        # case. SSA values still use all predecessors when the block seals.
+        complete = self.reducible or len(known) == len(self.preds[b])
+        self.facts = set.intersection(*known) if known and complete else set()
         self.cell_pending = {}
         if b == 0:
             start = self.cur[START]
@@ -1307,7 +1312,7 @@ def processing_order(lifted: Lifted, order: List[int]) -> List[int]:
     return result
 
 
-def check_reducible(lifted: Lifted, order: List[int]) -> None:
+def is_reducible(lifted: Lifted, order: List[int]) -> bool:
     """Every edge that goes back in reverse post-order must lead to a block that dominates its
     source. The facts carried into a loop header (what is known non-null) are only valid then."""
     position = {b: i for i, b in enumerate(order)}
@@ -1341,7 +1346,8 @@ def check_reducible(lifted: Lifted, order: List[int]) -> None:
                 while walk != s and walk != idom[walk]:
                     walk = idom[walk]
                 if walk != s:
-                    raise Unsupported("irreducible control flow")
+                    return False
+    return True
 
 
 def build(
@@ -1364,7 +1370,7 @@ def build(
         if builder.unprocessed_preds[0] == 0:
             builder.seal(0)
         order = rpo(lifted)
-        check_reducible(lifted, order)
+        builder.reducible = is_reducible(lifted, order)
         for b in processing_order(lifted, order):
             builder.process(b)
         g.simplify_phis()

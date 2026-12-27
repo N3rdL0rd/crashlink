@@ -366,9 +366,8 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             raw_succs[start] = [target, fall]
         else:
             raw_succs[start] = list(block.term.succs)
-    if not any(
-        op.op == "Trap" for op in ops
-    ):  # a handler reads registers the body wrote, which liveness over normal edges misses
+    has_traps = any(op.op == "Trap" for op in ops)
+    if not has_traps:  # a handler reads registers the body wrote, which liveness over normal edges misses
         _drop_dead_values(raw, raw_succs, address_taken, {s: c[1] for s, c in pending_cond.items()})
 
     # -- thread empty jump-only blocks ----------------------------------------------------------
@@ -504,6 +503,28 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
     # to opposite constants, the arms have the comparison as their only predecessor,
     # the join has only the arms as predecessors, and the join branches on that
     # register with nothing before the branch. Anything else keeps its shape.
+    def live_after_join(reg: int, successors: Tuple[int, ...]) -> bool:
+        """A removed Bool store must not feed a later read on any path."""
+        pending = list(successors)
+        seen: Set[int] = set()
+        while pending:
+            start = pending.pop()
+            if start in seen:
+                continue
+            seen.add(start)
+            block = raw[start]
+            for op in block.ops:
+                uses, defs = uses_defs(op)
+                if reg in uses:
+                    return True
+                if reg in defs:
+                    break
+            else:
+                if reg in block.term.regs:
+                    return True
+                pending.extend(block.term.succs)
+        return False
+
     def fold_materialized() -> bool:
         reachable, _counts = reach()
         preds_of: Dict[int, Set[int]] = {s: set() for s in reachable}
@@ -569,6 +590,8 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                 ):
                     continue
                 negate = True
+            if live_after_join(reg, jb.term.succs):
+                continue
             s_true, s_false = jb.term.succs
             via = []
             for _reg, value, _j in arms:
@@ -583,7 +606,8 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             return True
         return False
 
-    while fold_materialized():
+    # Normal successors omit exceptional reads in an enclosing handler.
+    while not has_traps and fold_materialized():
         pass
 
     order: List[int] = []
@@ -609,6 +633,23 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
     for i, b in enumerate(blocks):
         for s in b.term.succs:
             preds_list[s].add(i)
+    # A catch target can be shared with normal flow (e.g. an empty catch) or
+    # another trap. The exception register and catch history belong to the
+    # exceptional edge alone. Give each such edge a private landing pad and
+    # let ordinary SSA phis merge its state at the original destination.
+    for i, block in enumerate(blocks):
+        if block.term.kind != "trap":
+            continue
+        body, handler = block.term.succs
+        if handler != 0 and handler != body and preds_list[handler] == {i}:
+            continue
+        pad = len(blocks)
+        blocks.append(Block(-1, term=Term("jump", succs=(handler,))))
+        block.term.succs = (body, pad)
+        preds_list.append({i})
+        if body != handler:
+            preds_list[handler].remove(i)
+        preds_list[handler].add(pad)
     lifted = Lifted(blocks, [sorted(p) for p in preds_list])
     lifted.traps = trap_regions(lifted)
     return lifted

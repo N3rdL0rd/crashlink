@@ -57,7 +57,9 @@ class Namer:
         self.code = code
         self._function_digest = function_digest
         self._types: Dict[int, str] = {}
-        self._active: Set[int] = set()
+        self._active: Dict[int, int] = {}
+        self._recursive_roots: Dict[int, str] = {}
+        self._backrefs = 0
         self._children: Optional[Dict[int, List[Obj]]] = None
         self.unstable = False
         """Set when a name had to fall back to a raw index."""
@@ -89,17 +91,34 @@ class Namer:
     # -- types --------------------------------------------------------------------------------
 
     def type_index(self, index: int) -> str:
+        """Name a type structurally, using distances to its enclosing types.
+
+        A cycle can be entered at different points. A name computed inside a
+        cycle can refer to its caller, and even a complete recursive name may
+        unfold differently under an active ancestor. Only acyclic names may
+        be reused at arbitrary depths.
+        """
         cached = self._types.get(index)
         if cached is not None:
             return cached
+        depth = len(self._active)
+        if not depth and index in self._recursive_roots:
+            return self._recursive_roots[index]
         if index in self._active:
-            return f"rec@{index}"
-        self._active.add(index)
+            self._backrefs += 1
+            # Zero means self, one means the parent, etc. Image-local type
+            # table positions have no meaning across compilations.
+            return f"rec^{depth - 1 - self._active[index]}"
+        before = self._backrefs
+        self._active[index] = depth
         try:
             text = self.type(self.code.types[index])
         finally:
-            self._active.discard(index)
-        self._types[index] = text
+            del self._active[index]
+        if before == self._backrefs:
+            self._types[index] = text
+        elif not depth:
+            self._recursive_roots[index] = text
         return text
 
     def type(self, typ: Type) -> str:

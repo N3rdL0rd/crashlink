@@ -46,6 +46,7 @@ from .ir import (
     IRCall,
     IRBoolExpr,
     IRConst,
+    IRTernary,
     IRConditional,
     IRPrimitiveLoop,
     IRBreak,
@@ -116,6 +117,7 @@ from .opt.clean import (
     IRGuardOrMerger,
     IRShortCircuitValueRecovery,
     IRTernaryRecovery,
+    IRBranchValueRecovery,
 )
 from .opt.strings import (
     IRGlobalStringOptimizer,
@@ -473,6 +475,7 @@ class IRFunction:
                 IRPostIncrementRecovery(self),
                 IRCastCheckRecovery(self),
                 IRTempAssignmentInliner(self, aggressive=False, move_into_reads=True, final=True),
+                IRBranchValueRecovery(self),
             ]
             # Splice in plugin optimizers gated to this bytecode (see
             # crashlink.plugins). Which classes apply is a property of the image, so
@@ -2781,6 +2784,159 @@ class IRFunction:
         finally:
             self.locals, self._new_defined_regs = saved_locals, saved_new_regs
 
+    def _guarded_receiver_test(
+        self,
+        start: CFNode,
+        shared: CFNode,
+        absorbed: Set[CFNode],
+        targets: FrozenSet[CFNode],
+        loop_ctx: Optional[_LoopContext] = None,
+    ) -> Optional[Tuple[IRBoolExpr, CFNode, Set[CFNode]]]:
+        """Keep a null-select receiver inside a short-circuit comparison.
+
+        In (gate && left >= (p == null ? null : p.child).read(...)) || fallback,
+        the null select has two private arms. Neither arm alone reaches fallback.
+        Recover the four blocks together before lifting either copy of fallback.
+        """
+        from .opt.clean import default_arg_regs
+
+        cfg = self.cfg
+        if cfg is None or len(start.ops) != 3 or start.ops[-1].op != "JNotNull":
+            return None
+        lhs, probe, guard = start.ops
+        if lhs.op not in ("GetThis", "Field") or probe.op != lhs.op:
+            return None
+        arms = {edge: node for node, edge in start.branches}
+        if len(start.branches) != 2 or set(arms) != {"true", "false"}:
+            return None
+        yes, no = arms["true"], arms["false"]
+        if [o.op for o in no.ops] != ["Null", "JAlways"]:
+            return None
+        if [o.op for o in yes.ops] != [probe.op, "NullCheck", "Field"]:
+            return None
+        if len(no.branches) != 1 or yes.branches != no.branches or no.branches[0][1] != "unconditional":
+            return None
+        join = no.branches[0][0]
+        region = {start, yes, no, join}
+        if (
+            len(region) != 4
+            or region & (absorbed | targets | {shared})
+            or any(n in cfg.loops for n in region)
+        ):
+            return None
+        if not absorbed.issuperset(cfg.predecessors.get(start, ())):
+            return None
+        if any(set(cfg.predecessors.get(n, ())) != {start} for n in (yes, no)):
+            return None
+        if set(cfg.predecessors.get(join, ())) != {no, yes} or len(join.ops) < 3:
+            return None
+        exits = {edge: node for node, edge in join.branches}
+        if len(join.branches) != 2 or exits.get("true") is not shared or "false" not in exits:
+            return None
+        other = exits["false"]
+        if other in region or other in absorbed or other is shared:
+            return None
+
+        # Both successors and the whole diamond must stay inside this
+        # iteration. Never swallow a break, continue or loop header.
+        if loop_ctx is not None:
+            footprint = region | {shared, other}
+            if loop_ctx.header in footprint or not footprint.issubset(loop_ctx.nodes):
+                return None
+
+        check, *loads, call, cmp = join.ops
+        if check.op != "NullCheck" or call.op not in simple_calls or call.op == "Call0":
+            return None
+        if cmp.op not in ("JNotGte", "JNotLt", "JSLt", "JSGte", "JEq", "JNotEq"):
+            return None
+        reread, nonnull, child = yes.ops
+        receiver = child.df["dst"].value
+        if no.ops[0].df["dst"].value != receiver or check.df["reg"].value != receiver:
+            return None
+        if (
+            probe.df["dst"].value != guard.df["reg"].value
+            or probe.df["field"].value != reread.df["field"].value
+        ):
+            return None
+        if not (reread.df["dst"].value == nonnull.df["reg"].value == child.df["obj"].value):
+            return None
+        if lhs.df["dst"].value != cmp.df["a"].value or call.df["dst"].value != cmp.df["b"].value:
+            return None
+        callee = call.df["fun"].resolve(self.code)
+        if not isinstance(callee, Function) or disasm.is_static(self.code, callee):
+            return None
+        args = (
+            [r.value for r in call.df["args"].value]
+            if call.op == "CallN"
+            else [call.df[f"arg{i}"].value for i in range(int(call.op[-1]))]
+        )
+        if not args or args[0] != receiver:
+            return None
+        # Each argument is one fresh field read, optionally passed by Ref
+        # to a known default parameter. Never erase an arbitrary address.
+        fields = []
+        defaults = default_arg_regs(self.code, callee) if any(op.op == "Ref" for op in loads) else {}
+        pos = 0
+        for index, arg in enumerate(args[1:], 1):
+            if pos >= len(loads) or loads[pos].op != lhs.op:
+                return None
+            field = loads[pos]
+            fields.append(field)
+            pos += 1
+            value = field.df["dst"].value
+            if pos < len(loads) and loads[pos].op == "Ref":
+                if loads[pos].df["src"].value != value or index not in defaults:
+                    return None
+                value = loads[pos].df["dst"].value
+                pos += 1
+            if arg != value:
+                return None
+        if pos != len(loads):
+            return None
+        base = lhs.df["obj"].value if lhs.op == "Field" else 0
+        if lhs.op == "Field" and any(f.df["obj"].value != base for f in [probe, reread, *fields]):
+            return None
+        live = [lhs.df["dst"].value, receiver, *(o.df["dst"].value for o in loads)]
+        if len(set(live)) != len(live) or lhs.df["dst"].value in (
+            probe.df["dst"].value,
+            reread.df["dst"].value,
+            call.df["dst"].value,
+        ):
+            return None
+        writes = {o.df["dst"].value for n in region for o in n.ops if "dst" in o.df}
+        if base in writes or any(self._register_live_at(n, reg) for n in (shared, other) for reg in writes):
+            return None
+
+        saved = self.locals.copy(), self._new_defined_regs.copy()
+        try:
+            scratch = IRBlock(self.code)
+            self._lift_ops_into_block(scratch, [lhs, probe, *yes.ops, *join.ops[:-1]])
+            if not all(isinstance(s, IRAssign) and isinstance(s.target, IRLocal) for s in scratch.statements):
+                return None
+            exprs = [s.expr for s in scratch.statements if isinstance(s, IRAssign)]
+            if len(exprs) != 5 + len(loads) or not isinstance(exprs[-1], IRCall):
+                return None
+            left, tested, again, access = exprs[:4]
+            values = [e for e, op in zip(exprs[4:-1], loads) if op.op != "Ref"]
+            if not isinstance(access, IRField) or not all(
+                isinstance(e, IRField) for e in [left, tested, again, *values]
+            ):
+                return None
+            access.target = again
+            null = IRConst(self.code, IRConst.ConstType.NULL)
+            test = IRBoolExpr(self.code, IRBoolExpr.CompareType.NULL, tested)
+            selected = IRTernary(self.code, test, null, access, self.func.regs[receiver])
+            invoke = exprs[-1]
+            invoke.args = [selected, *values]
+            condition = self._build_bool_expr_from_op(cmp)
+            condition.left, condition.right = left, invoke
+            condition.adopt(*scratch.statements)
+            return condition, other, region
+        except DecompError:
+            return None
+        finally:
+            self.locals, self._new_defined_regs = saved
+
     def _short_circuit_group(
         self,
         start: Optional[CFNode],
@@ -2799,6 +2955,8 @@ class IRFunction:
             return None
         test = self._short_circuit_test(start, loop_ctx, absorbed)
         if test is None:
+            if not nested:
+                return self._guarded_receiver_test(start, shared, absorbed, targets, loop_ctx)
             return None
         condition, then_node, else_node = test
         group = absorbed | {start}

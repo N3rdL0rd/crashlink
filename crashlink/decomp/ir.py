@@ -444,6 +444,8 @@ class IRTypeKind(IRExpression):
 class IRAssign(IRStatement):
     """Assignment of an expression result to a target (local variable, field, etc.)"""
 
+    _loop_bound_copy: bool = False
+
     def __init__(self, code: Bytecode, target: IRExpression, expr: IRExpression):
         super().__init__(code)
         is_global_target = isinstance(target, IRConst) and target.const_type == IRConst.ConstType.GLOBAL_OBJ
@@ -452,6 +454,8 @@ class IRAssign(IRStatement):
                 f"Invalid target for IRAssign: {type(target).__name__}. "
                 "Must be IRLocal, IRField, IRArrayAccess, IREnumField, or a GLOBAL_OBJ IRConst (SetGlobal)."
             )
+        # Keep render-time constant substitution from undoing guard recovery.
+        self._keep_guard_input: bool = False
         self.target = target
         self.expr = expr
 

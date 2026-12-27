@@ -351,6 +351,11 @@ def _read_write_counts(root: IRStatement) -> Dict[str, Tuple[int, int]]:
     pending: List[Optional[IRStatement]] = [root]
     while pending:
         s = pending.pop()
+        # Each incoming edge to an interned local is a read. Deduplicating
+        # the leaf turns repeated guards into a single substitution site.
+        if isinstance(s, IRLocal):
+            reads[s.name] = reads.get(s.name, 0) + 1
+            continue
         if s is None or id(s) in seen:
             continue
         seen.add(id(s))
@@ -358,8 +363,6 @@ def _read_write_counts(root: IRStatement) -> Dict[str, Tuple[int, int]]:
             writes[s.target.name] = writes.get(s.target.name, 0) + 1
             pending.append(s.expr)
             continue
-        if isinstance(s, IRLocal):
-            reads[s.name] = reads.get(s.name, 0) + 1
         if isinstance(s, IRArithmetic):
             pending.extend((s.left, s.right))
             continue
@@ -558,6 +561,84 @@ def _param_def(param: str, ir_function: IRFunction) -> str:
     return name[:at] + _local_def(bare, ir_function) + name[at + len(bare) :] + colon + rest
 
 
+def _nested_join_declaration(name: str, block: IRBlock) -> Optional[IRConditional]:
+    """Locate a nested null test defining a temporary in both arms.
+
+    Keep the temporary inside its original branch. Hoisting it to function
+    scope can reserve a register across unrelated sibling arms in genhl.
+    """
+
+    def touches(stmt: IRStatement) -> bool:
+        return _contains_local_name(name, stmt) or _find_assignment_recursive(name, stmt) is not None
+
+    root = block
+    while True:
+        uses = [stmt for stmt in block.statements if touches(stmt)]
+        if not uses:
+            return None
+        head = uses[0]
+        if len(uses) == 1:
+            if not isinstance(head, (IRConditional, IRSwitch)):
+                return None
+            children = [child for child in head.get_children() if child is not None and touches(child)]
+            if len(children) != 1 or not isinstance(children[0], IRBlock):
+                return None
+            block = children[0]
+            continue
+        if block is root or not isinstance(head, IRConditional) or len(uses) != 2:
+            return None
+        if not isinstance(uses[1], IRAssign) or _find_assignment_recursive(name, uses[1]) is not None:
+            return None
+        guard = head.condition
+        if not isinstance(guard, IRBoolExpr) or guard.op not in (
+            IRBoolExpr.CompareType.NULL,
+            IRBoolExpr.CompareType.NOT_NULL,
+        ):
+            return None
+        if touches(guard):
+            return None
+        for arm in (head.true_block, head.false_block):
+            if not arm or not arm.statements or _contains_local_name(name, arm):
+                return None
+            last = arm.statements[-1]
+            if (
+                not isinstance(last, IRAssign)
+                or not isinstance(last.target, IRLocal)
+                or last.target.name != name
+            ):
+                return None
+            if any(touches(stmt) for stmt in arm.statements[:-1]):
+                return None
+        return head
+
+
+def _switch_float_definition(name: str, block: IRBlock) -> Optional[IRAssign]:
+    """Place a compiler float temporary at its first write inside a single case."""
+
+    def touches(stmt: IRStatement) -> bool:
+        return _contains_local_name(name, stmt) or _find_assignment_recursive(name, stmt) is not None
+
+    in_case = False
+    while True:
+        uses = [stmt for stmt in block.statements if touches(stmt)]
+        if not uses:
+            return None
+        head = uses[0]
+        if in_case and isinstance(head, IRAssign):
+            if _find_defining_assignment(name, block) is head and isinstance(
+                head.expr, (IRArrayAccess, IRArithmetic)
+            ):
+                return head
+            return None
+        if len(uses) != 1 or not isinstance(head, (IRConditional, IRSwitch)):
+            return None
+        in_case |= isinstance(head, IRSwitch)
+        branches = [child for child in head.get_children() if child is not None and touches(child)]
+        if len(branches) != 1 or not isinstance(branches[0], IRBlock):
+            return None
+        block = branches[0]
+
+
 def _plan_declarations(
     ir_func: IRFunction,
     local_types: Dict[str, str],
@@ -602,6 +683,20 @@ def _plan_declarations(
         inner_stmt = (
             _find_inner_defining_assignment(local_name, ir_func.block) if assigned_before_use else None
         )
+        if (
+            inner_stmt is None
+            and assigned_before_use
+            and type_str == "Int"
+            and re.fullmatch(r"var[0-9]+", local_name)
+        ):
+            inner_stmt = _nested_offset(local_name, ir_func.block)
+        if (
+            inner_stmt is None
+            and assigned_before_use
+            and type_str == "Float"
+            and re.fullmatch(r"var[0-9]+", local_name)
+        ):
+            inner_stmt = _switch_float_definition(local_name, ir_func.block)
         if inner_stmt is not None:
             inline_declarations[inner_stmt] = (local_name, type_str)
             continue
@@ -616,6 +711,11 @@ def _plan_declarations(
         # Elsewhere a proven variable stays uninitialised, as recompiling it must give the same code.
         in_try = _assigned_in_try(local_name, ir_func.block)
         if assigned_before_use and not in_try:
+            if type_str in ("Float", "Int") and re.fullmatch(r"var[0-9]+", local_name):
+                join = _nested_join_declaration(local_name, ir_func.block)
+                if join is not None and join not in inline_declarations:
+                    inline_declarations[join] = (local_name, type_str)
+                    continue
             output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str};")
             continue
         default_init = {
@@ -923,6 +1023,41 @@ def _find_defining_assignment(local_name: str, block: IRBlock) -> Optional[Union
         if _contains_local_name(local_name, stmt) or _find_assignment_recursive(local_name, stmt) is not None:
             return None
     return None
+
+
+def _nested_offset(name: str, block: IRBlock) -> Optional[IRAssign]:
+    """Keep an integer offset at its definition when confined to nested ifs.
+    Hoisting it can force an extra Mov between the bounds and array reads.
+    """
+
+    def touches(node: IRStatement) -> bool:
+        return _contains_local_name(name, node) or _find_assignment_recursive(name, node) is not None
+
+    while True:
+        uses = [stmt for stmt in block.statements if touches(stmt)]
+        if len(uses) != 1 or not isinstance(uses[0], IRConditional):
+            return None
+        branch = uses[0]
+        if _contains_local_name(name, branch.condition):
+            return None
+        arms = [arm for arm in (branch.true_block, branch.false_block) if arm is not None and touches(arm)]
+        if len(arms) != 1:
+            return None
+        block = arms[0]
+        definition = _find_defining_assignment(name, block)
+        if definition is None:
+            continue
+        if not isinstance(definition, IRAssign) or not isinstance(definition.expr, IRArithmetic):
+            return None
+        expr = definition.expr
+        if (
+            expr.op in (IRArithmetic.ArithmeticType.ADD, IRArithmetic.ArithmeticType.SUB)
+            and isinstance(expr.left, IRLocal)
+            and isinstance(expr.right, IRConst)
+            and expr.right.const_type == IRConst.ConstType.INT
+        ):
+            return definition
+        return None
 
 
 def _find_inner_defining_assignment(local_name: str, block: IRBlock) -> Optional[Union[IRAssign, IRSwitch]]:
