@@ -316,21 +316,16 @@ def _count_local_reads_and_writes(root: IRStatement, name: str) -> Tuple[int, in
 
     def walk(s: Optional[IRStatement]) -> None:
         nonlocal reads, writes
+        if isinstance(s, IRLocal):
+            if s.name == name:
+                reads += 1
+            return
         if s is None or id(s) in seen:
             return
         seen.add(id(s))
         if isinstance(s, IRAssign) and isinstance(s.target, IRLocal) and s.target.name == name:
             writes += 1
             walk(s.expr)
-            return
-        if isinstance(s, IRLocal) and s.name == name:
-            reads += 1
-        # IRArithmetic doesn't expose left/right via get_children (several
-        # passes rely on that to avoid auto-recursing into operands), so walk
-        # them explicitly here instead.
-        if isinstance(s, IRArithmetic):
-            walk(s.left)
-            walk(s.right)
             return
         for child in s.get_children():
             if isinstance(child, IRBlock):
@@ -710,12 +705,17 @@ def _plan_declarations(
         # written there is initialised even when proven assigned: the value is never observed.
         # Elsewhere a proven variable stays uninitialised, as recompiling it must give the same code.
         in_try = _assigned_in_try(local_name, ir_func.block)
+        if (
+            assigned_before_use
+            and not in_try
+            and type_str in ("Float", "Int")
+            and re.fullmatch(r"var[0-9]+", local_name)
+        ):
+            join = _nested_join_declaration(local_name, ir_func.block)
+            if join is not None and join not in inline_declarations:
+                inline_declarations[join] = (local_name, type_str)
+                continue
         if assigned_before_use and not in_try:
-            if type_str in ("Float", "Int") and re.fullmatch(r"var[0-9]+", local_name):
-                join = _nested_join_declaration(local_name, ir_func.block)
-                if join is not None and join not in inline_declarations:
-                    inline_declarations[join] = (local_name, type_str)
-                    continue
             output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str};")
             continue
         default_init = {

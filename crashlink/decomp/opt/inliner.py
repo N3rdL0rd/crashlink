@@ -808,8 +808,8 @@ def _guard_input(stmt: IRAssign, uses: Iterable[IRStatement]) -> bool:
     if not isinstance(value, IRConst) or not isinstance(local, IRLocal):
         return False
     null = value.const_type == IRConst.ConstType.NULL
+    kind = local.get_type().kind.value if null else None
     if null:
-        kind = local.get_type().kind.value
         if kind not in (Type.Kind.FUN.value, Type.Kind.OBJ.value):
             return False
     elif not _zero(value):
@@ -3418,19 +3418,13 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                         and self._use_is_speculative(statements[i + 1])
                     ):
                         next_stmt = statements[i + 1]
-                        # An adjacent arithmetic use can still evaluate a call
-                        # before this read. Keep the binding across that call.
-                        value = (
-                            next_stmt.expr
-                            if isinstance(next_stmt, IRAssign)
-                            else next_stmt.value
-                            if isinstance(next_stmt, IRReturn)
-                            else None
-                        )
+                        # A preceding argument or store destination can mutate the
+                        # array just as an arithmetic operand can. Move the read
+                        # only to a single, unconditional use before such effects.
                         if (
                             isinstance(expr_to_inline, IRArrayAccess)
-                            and isinstance(value, IRArithmetic)
-                            and not self._reaches_unconditionally(value, temp_local)
+                            and not pure_move
+                            and not self._pure_move_ok(next_stmt, temp_local, expr_to_inline)
                         ):
                             new_statements.append(current_stmt)
                             i += 1
@@ -3637,6 +3631,39 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                         hazardous=hazardous or self._is_hazard_block(stmt, child),
                     )
 
+    @staticmethod
+    def _isolated_switch_read(block: IRBlock, i: int, switch: IRSwitch, local: IRLocal) -> bool:
+        """Prove a later reference cannot observe the switch temporary.
+
+        Require a fresh register at function level and a straight-line overwrite
+        before any further read, counting references even through renamed webs.
+        """
+        index = IRMentionIndex(block)
+        span = index.span(block)
+        if index.unreliable or span is None or switch.enum_patterns:
+            return False
+        aliases = _ScopedLocalLifetime.kills
+        if index.first_read(local, 0, span[2][i + 1], aliases) is not None:
+            return False
+
+        def safe(statements: Iterable[IRStatement]) -> bool:
+            for stmt in statements:
+                if index.may_read(stmt, local, aliases):
+                    return False
+                if (
+                    isinstance(stmt, IRAssign)
+                    and isinstance(stmt.target, IRLocal)
+                    and aliases(stmt.target, local)
+                ):
+                    break
+            return True
+
+        return (
+            (switch.default is None or safe(switch.default.statements))
+            and all(safe(arm.statements) for arm in switch.cases.values())
+            and safe(itertools.islice(block.statements, i + 2, None))
+        )
+
     def _visit_block_aggressive(
         self,
         block: IRBlock,
@@ -3662,38 +3689,22 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
 
                 temp_local = stmt.target
 
-                # A later Ref can refer to an unrelated lifetime of the
-                # switch register. Require an immediate overwrite before
-                # that Ref and a single read of the switch temporary.
-                if (
-                    isinstance(stmt.expr, IRField)
-                    and len(stmt.src_op_idxs) == 1
-                    and i + 1 < len(block.statements)
-                    and isinstance(block.statements[i + 1], IRSwitch)
-                    and not self._is_user_local(temp_local)
-                ):
-                    switch = cast(IRSwitch, block.statements[i + 1])
-                    pos = next(iter(stmt.src_op_idxs))
-                    ops = self.func.ops
+                if self._is_user_local(temp_local):
+                    continue
+                if self._is_address_taken(temp_local):
                     if (
-                        switch.value == temp_local
-                        and 0 <= pos
-                        and pos + 4 < len(ops)
-                        and [op.op for op in ops[pos : pos + 5]]
-                        == ["GetThis", "Switch", "GetGlobal", "GetThis", "Ref"]
-                        and ops[pos].df["dst"].value
-                        == temp_local.reg_idx
-                        == ops[pos + 1].df["reg"].value
-                        == ops[pos + 3].df["dst"].value
-                        == ops[pos + 4].df["src"].value
-                        and self._count_local_reads(self.func.block, temp_local) == 1
+                        block is self.func.block
+                        and isinstance(stmt.expr, IRField)
+                        and isinstance(stmt.expr.target, IRLocal)
+                        and i + 1 < len(block.statements)
+                        and isinstance(switch := block.statements[i + 1], IRSwitch)
+                        and switch.value == temp_local
+                        and self._isolated_switch_read(block, i, switch, temp_local)
                     ):
                         switch.adopt(stmt)
                         switch.value = stmt.expr
                         statements_to_remove.append(stmt)
                         made_change_in_pass = True
-                        continue
-                if self._is_user_local(temp_local) or self._is_address_taken(temp_local):
                     continue
                 if self._is_preheader_copy(stmt):
                     continue

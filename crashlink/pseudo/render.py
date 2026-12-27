@@ -892,30 +892,33 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             rendered[i] = _expression_to_haxe(made.target, code, ir_function)
         elif not isinstance(params[i], Ref):
             rendered[i] = f"{rendered[i]}.get()"
-    # A method read through Dynamic and called on the spot has no signature to fill an omitted argument.
-    through_dynamic = isinstance(expr.target, IRField) and expr.target.dynamic
-    while rendered and not through_dynamic:
-        last = call_args[len(rendered) - 1]
-        if not (
-            isinstance(last, IRConst)
-            and last.const_type == IRConst.ConstType.NULL
-            and isinstance(params[len(rendered) - 1], Ref)
-        ):
-            break
-        rendered.pop()
-
-    # An omitted optional basic argument that later arguments follow: the callee's own default stands in
-    # for it, since `null` is not accepted for a basic type.
+    # A Ref can be a required parameter. For a resolved function, require
+    # evidence from the callee before treating a null reference as omitted.
+    through_dynamic = expr.dynamic_callee or (isinstance(expr.target, IRField) and expr.target.dynamic)
+    callee_defaults = None
     if isinstance(expr.target, IRConst) and isinstance(expr.target.value, Function):
         callee_defaults = {
             reg: found[1] for reg, found in overriding_default_arg_regs(code, expr.target.value).items()
         }
         callee_defaults.update(default_arg_regs(code, expr.target.value))
+
+    def omitted_ref(i: int) -> bool:
+        return (
+            not through_dynamic
+            and isinstance(params[i], Ref)
+            and _is_null_const(call_args[i])
+            and (callee_defaults is None or offset + i in callee_defaults)
+        )
+
+    while rendered and omitted_ref(len(rendered) - 1):
+        rendered.pop()
+
+    # An omitted optional basic argument that later arguments follow: the callee's own default stands in
+    # for it, since `null` is not accepted for a basic type.
+    if callee_defaults:
         for k in range(len(rendered)):
-            if not (_is_null_const(call_args[k]) and k < len(params) and isinstance(params[k], Ref)):
-                continue
-            entry = callee_defaults.get(skip + k)
-            if entry is not None and optional_basic_name(code, params[k]):
+            if omitted_ref(k) and optional_basic_name(code, params[k]):
+                entry = callee_defaults[offset + k]
                 rendered[k] = _expression_to_haxe(default_arg_value(code, entry), code, ir_function)
 
     # An omitted optional argument before required ones is left out too, which Haxe resolves
@@ -928,16 +931,20 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
     # null so Haxe skips the Bool. Only handle a single omitted Ref with
     # one or two trailing nullable numbers and a resolved direct target.
     if (
-        len(rendered) == len(params) == len(call_args)
-        and isinstance(expr.target, IRConst)
-        and isinstance(expr.target.value, Function)
+        callee_defaults
+        and expr.call_type == IRCall.CallType.FUNC
+        and not through_dynamic
+        and len(rendered) == len(params) == len(call_args)
         and not getattr(expr, "omitted_trailing", 0)
     ):
         for k in range(max(0, len(params) - 3), len(params) - 1):
+            arg = call_args[k]
             if (
                 isinstance(params[k], Ref)
                 and _basic(params[k]) == "Bool"
-                and getattr(call_args[k], "from_omitted_ref", False)
+                and isinstance(arg, IRConst)
+                and arg.const_type == IRConst.ConstType.BOOL
+                and getattr(arg, "from_omitted_ref", False)
                 and not any(isinstance(p, Ref) for p in params[:k])
                 and all(
                     isinstance(params[j], Null)
@@ -945,7 +952,7 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
                     and _is_null_const(call_args[j])
                     for j in range(k + 1, len(params))
                 )
-                and skip + k in default_arg_regs(code, expr.target.value)
+                and offset + k in callee_defaults
             ):
                 name = "Int" if _basic(params[k + 1]) == "I32" else "Float"
                 typed = f"(null : Null<{name}>)"
@@ -953,12 +960,8 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
 
     kept = []
     for i, text in enumerate(rendered):
-        arg = call_args[i]
         if (
-            not through_dynamic
-            and isinstance(arg, IRConst)
-            and arg.const_type == IRConst.ConstType.NULL
-            and isinstance(params[i], Ref)
+            omitted_ref(i)
             # A later bare `null` could be taken for this parameter, leaving the one it was for unfilled.
             and not any(
                 isinstance(later := call_args[j], IRConst) and later.const_type == IRConst.ConstType.NULL
@@ -1675,6 +1678,7 @@ def _render_expression(
                     alias
                     and len(captured) == 2
                     and strip(captured[0]) == "this"
+                    and f"{_CTX_MARK}0{_CTX_MARK}" in body
                     and alias not in body
                     and not any(alias in p for p in params)
                 ):
@@ -4660,7 +4664,6 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             local_types[name] = boxed.group(1)
     catch_locals = _collect_catch_local_names(ir_func.block)
     foreach_elem_names = _collect_foreach_elem_names(ir_func.block)
-    inline_declarations: Dict[IRStatement, Tuple[str, str]] = {}  # stmt → (name, type_str)
     # Haxe numbers captures by declaration order. A receiver first
     # mentioned inside a lambda may follow its other captured local.
     # Reserve a name before local declarations, then emit it only if used.
@@ -4671,12 +4674,13 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         or abstract_constructor
         or alias in initial_declared_vars
         or alias in local_types
-        or any(local.name == alias for local in ir_func.locals)
+        or any(local.name == alias for local in ir_func.all_locals)
     ):
         alias = None
     setattr(ir_func, "_receiver_alias", alias)
     setattr(ir_func, "_receiver_used", None)
     declaration_start = len(output_lines)
+    inline_declarations: Dict[IRStatement, Tuple[str, str]] = {}  # stmt → (name, type_str)
     with _memoized_local_reads():
         _plan_declarations(
             ir_func,
@@ -4705,10 +4709,12 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     is_void_return = return_type_str in ("Void", "void") or is_constructor or abstract_constructor
     if is_void_return and body_lines and body_lines[-1].strip() == "return;":
         body_lines = body_lines[:-1]
-    if getattr(ir_func, "_receiver_used", False):
+    receiver = getattr(ir_func, "_receiver_used", None)
+    setattr(ir_func, "_receiver_alias", None)
+    setattr(ir_func, "_receiver_used", None)
+    if receiver:
         output_lines.insert(
-            declaration_start,
-            "    " * (base_indent + 1) + f"var {alias}: {getattr(ir_func, '_receiver_used')} = this;",
+            declaration_start, "    " * (base_indent + 1) + f"var {alias}: {receiver} = this;"
         )
         op_to_line = {op: line + 1 for op, line in op_to_line.items()}
     output_lines.extend(body_lines)
