@@ -1,12 +1,13 @@
 """Regression checks for mixed catch/normal continuations and multi-entry cycles."""
 
-from crashlink.core import Bytecode, Opcode
+import pytest
+
+from crashlink.core import Bytecode, Dyn, Fun, Function, Opcode, Ref, Type, tIndex
+from crashlink.equivalence.build import build
+from crashlink.equivalence.digest import digest
+from crashlink.equivalence.lift import Unsupported, lift
 from crashlink.equivalence.names import Namer
 from crashlink.opcodes import opcodes
-from crashlink.core import Dyn, Fun, Function, Type, tIndex
-from crashlink.equivalence.build import build
-from crashlink.equivalence.lift import lift
-from crashlink.equivalence.digest import digest
 
 
 def op(code, **fields):
@@ -24,11 +25,16 @@ def graph(ops):
     dynamic.kind.value = 9
     dynamic.definition = Dyn()
     code.types.append(dynamic)
-    regs = [3, 4, 4, 4]
+    ref = Type()
+    ref.kind.value = Type.TYPEDEFS.index(Ref)
+    ref.definition = Ref()
+    ref.definition.type = tIndex(4)
+    code.types.append(ref)
+    regs = [3, 4, 4, 4, 5]
     func = Function()
     func.regs = [tIndex(r) for r in regs]
     fun = Fun()
-    fun.args = list(func.regs)
+    fun.args = func.regs[:4]
     fun.ret = tIndex(4)
     typ = Type()
     typ.kind.value = 10
@@ -87,6 +93,68 @@ def test_shared_catches_keep_separate_exception_histories():
     result = find(built.term_nodes[join][0])
     assert {find(v).attrs[0] for v in result.args if find(v).kind == "exc"} == set(cfg.traps)
     assert all(find(built.exit_mem[p]).kind == "catchmem" for p in pads)
+
+
+def test_shared_catch_distinguishes_last_write_before_throw():
+    def signature(first, last):
+        built = graph(
+            [
+                op("Trap", exc=3, offset=5),
+                op("Mov", dst=2, src=first),
+                op("Mov", dst=2, src=last),
+                op("NullCheck", reg=1),
+                op("Null", dst=2),
+                op("EndTrap", exc=1),
+                op("Ret", ret=2),
+            ]
+        )
+        return digest(built, ())
+
+    assert signature(1, 3) != signature(3, 1)
+
+
+def test_shared_catch_reads_address_taken_register_through_alias():
+    def signature(exc, source):
+        built = graph(
+            [
+                op("Ref", dst=4, src=2),
+                op("Trap", exc=exc, offset=4),
+                op("Mov", dst=2, src=source),
+                op("NullCheck", reg=1),
+                op("Null", dst=2),
+                op("EndTrap", exc=1),
+                op("Unref", dst=1, src=4),
+                op("Ret", ret=1),
+            ]
+        )
+        return digest(built, ())
+
+    # On failure r2 holds either the last write or the caught exception.
+    assert signature(3, 1) != signature(3, 3)
+    assert signature(3, 1) != signature(2, 1)
+
+
+def test_outer_catch_observes_inner_exception_assignment():
+    def signature(inner_exc):
+        built = graph(
+            [
+                op("Trap", exc=3, offset=5),
+                op("Trap", exc=inner_exc, offset=2),
+                op("NullCheck", reg=1),
+                op("EndTrap", exc=1),
+                op("Throw", exc=1),
+                op("EndTrap", exc=1),
+                op("Ret", ret=2),
+            ]
+        )
+        return digest(built, ())
+
+    assert signature(2) != signature(3)
+
+
+def test_loop_cannot_accumulate_unbounded_trap_depth():
+    with pytest.raises(Unsupported, match="re-enters a trap"):
+        graph([op("Trap", exc=3, offset=1), op("JAlways", offset=-2), op("Ret", ret=3)])
 
 
 def test_irreducible_loop_keeps_check_when_other_entry_allows_null():

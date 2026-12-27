@@ -526,11 +526,7 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
         return False
 
     def fold_materialized() -> bool:
-        reachable, _counts = reach()
-        preds_of: Dict[int, Set[int]] = {s: set() for s in reachable}
-        for s in reachable:
-            for t in dict.fromkeys(raw[s].term.succs):
-                preds_of[t].add(s)
+        reachable, counts = reach()
         for c in reachable:
             cb = raw[c]
             cterm = cb.term
@@ -564,9 +560,9 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             reg, join = arms[0][0], arms[0][2]
             if reg in address_taken or join in (c, cterm.succs[0], cterm.succs[1]):
                 continue
-            if preds_of.get(cterm.succs[0]) != {c} or preds_of.get(cterm.succs[1]) != {c}:
-                continue
-            if preds_of.get(join) != {cterm.succs[0], cterm.succs[1]}:
+            # The two edges to the arms and both edges to the join are known.
+            # Count the implicit entry edge too: none of these blocks may be entry.
+            if counts[cterm.succs[0]] != 1 or counts[cterm.succs[1]] != 1 or counts[join] != 2:
                 continue
             jb = raw.get(join)
             if (
@@ -651,7 +647,8 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             preds_list[handler].remove(i)
         preds_list[handler].add(pad)
     lifted = Lifted(blocks, [sorted(p) for p in preds_list])
-    lifted.traps = trap_regions(lifted)
+    if has_traps:
+        lifted.traps = trap_regions(lifted)
     return lifted
 
 
@@ -689,6 +686,7 @@ def trap_regions(lifted: Lifted) -> Dict[int, TrapInfo]:
     blocks = lifted.blocks
     live_in, _live_out, defs = liveness(lifted)
     infos: Dict[int, TrapInfo] = {}
+    trap_count = sum(block.term.kind == "trap" for block in blocks)
     for trap_id, block in enumerate(blocks):
         if block.term.kind != "trap":
             continue
@@ -699,6 +697,8 @@ def trap_regions(lifted: Lifted) -> Dict[int, TrapInfo]:
         stack = [(body, 0)]
         while stack:
             cur, depth = stack.pop()
+            if depth >= trap_count:
+                raise Unsupported("a loop re-enters a trap without leaving it")
             if (cur, depth) in seen:
                 continue
             seen.add((cur, depth))
@@ -710,6 +710,8 @@ def trap_regions(lifted: Lifted) -> Dict[int, TrapInfo]:
                     continue
                 depth -= 1
             if cb.term.kind == "trap":
+                # Entering the inner handler writes the caught exception.
+                written.add(cb.term.regs[0])
                 stack.append((cb.term.succs[0], depth + 1))
                 stack.append((cb.term.succs[1], depth))
             else:

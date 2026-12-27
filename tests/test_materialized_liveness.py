@@ -1,12 +1,11 @@
 """Synthetic HashLink control flow, independent of any game image."""
 
-from crashlink.core import Bytecode, Opcode
-from crashlink.equivalence.names import Namer
-from crashlink.opcodes import opcodes
-
 import pytest
 
+from crashlink.core import Bytecode, Opcode
 from crashlink.equivalence.lift import lift
+from crashlink.equivalence.names import Namer
+from crashlink.opcodes import opcodes
 
 
 def op(code, **fields):
@@ -61,6 +60,21 @@ def test_dead_or_redefined_boolean_can_fold(negate):
 
 def test_handler_may_observe_value():
     assert diamond([ret(0), ret(2)], trapped=True) == 2
+
+
+def test_loop_join_at_entry_still_tests_the_incoming_argument():
+    ops = [
+        op("JFalse", cond=1, offset=1),
+        ret(2),
+        op("JTrue", cond=0, offset=2),
+        op("Bool", dst=1, value=False),
+        op("JAlways", offset=-5),
+        op("Bool", dst=1, value=True),
+        op("JAlways", offset=-7),
+    ]
+    cfg = lift(ops, [3] * 3, Namer(Bytecode.create_empty(), lambda _: ""))
+    assert cfg.blocks[0].term.regs == (1,)
+    assert cfg.blocks[cfg.blocks[0].term.succs[0]].term.kind == "ret"
 
 
 def test_inverting_stores_and_branch_changes_return_value():
