@@ -26,7 +26,16 @@ def snapshot(path, targets):
     image = Bytecode.from_path(str(path))
 
     def lines(code, fn):
-        return to_asm_resolved(fn, code).splitlines()
+        # A lifted helper's generated name contains an image-local function ID.
+        # Compare its body at this site, not the spelling of the helper.
+        ops = to_asm_resolved(fn, code).splitlines()
+        for i, line in enumerate(ops):
+            if line.startswith(("StaticClosure. ", "InstanceClosure. ")):
+                parts = line.split(". ")
+                if parts[2].rsplit(".", 1)[-1].startswith("__anon_"):
+                    parts[2] = "<none>"
+                    ops[i] = ". ".join(parts)
+        return ops
 
     return dict(functions=anonymous.capture(image, targets, lines), types=anonymous.array_metadata(image))
 
@@ -56,6 +65,8 @@ def main():
         return
     left, right = (json.loads(path.read_bytes()) for path in (args.reference, args.trial))
     ref, other = left["functions"], right["functions"]
+    if not args.select and ref.keys() != other.keys():
+        parser.error("Reference and trial manifests differ")
     targets = set(names(args.select)) if args.select else set(ref)
     if not targets or not targets <= ref.keys() or not targets <= other.keys():
         parser.error("Missing or empty selection")

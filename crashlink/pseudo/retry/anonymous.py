@@ -41,8 +41,10 @@ def capture(image, names, instructions):
             if op.op not in ("StaticClosure", "InstanceClosure"):
                 continue
             target = op.df["fun"].resolve(image)
-            if isinstance(target, Function) and image.full_func_name(target) == "<none>":
-                children[str(offset)] = visit(target, ancestors | {index})
+            if isinstance(target, Function):
+                name = image.full_func_name(target)
+                if name == "<none>" or name.rsplit(".", 1)[-1].startswith("__anon_"):
+                    children[str(offset)] = visit(target, ancestors | {index})
         sig = signer.signature(fn)
         cache[index] = dict(
             id=index,
@@ -230,7 +232,6 @@ def prepare(
     arguments are the corresponding results of array_metadata. Only use
     trusted inputs. No compiler, macro or other command is invoked.
     """
-    import shutil
     import textwrap
     from pathlib import Path
     from ..paired import construction, locations
@@ -291,8 +292,7 @@ def prepare(
         modules, ref_fields, built_fields, ref_methods, built_methods, dynamic=dynamic
     )
     modules.update(related)
-    shutil.copytree(base, destination, ignore=shutil.ignore_patterns("bin", ".git"))
-    (destination / "bin").mkdir()
+    locations.copy_project(base, destination)
     files = {Path(p).as_posix() for p in changes} | set(edited) | set(related)
     for path in sorted(files):
         (destination / "src/game" / path).write_text(modules[path], encoding="utf-8")
