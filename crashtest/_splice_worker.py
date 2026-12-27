@@ -40,121 +40,73 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 
 
-def _match_brace(text: str, open_pos: int):
-    depth = 0
-    i = open_pos
-    n = len(text)
-    while i < n:
-        c = text[i]
-        if text.startswith("//", i):
-            j = text.find("\n", i)
-            i = n if j == -1 else j + 1
-            continue
-        if text.startswith("/*", i):
-            j = text.find("*/", i + 2)
-            i = n if j == -1 else j + 2
-            continue
-        if c == '"':
-            i += 1
-            while i < n and text[i] != '"':
-                i += 2 if text[i] == "\\" else 1
-            i += 1
-            continue
-        if c == "{":
+_NON_CODE = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""", re.S)
+
+
+def _code_only(text: str) -> str:
+    """Mask strings and comments without changing character offsets."""
+    return _NON_CODE.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+
+
+def _matching(text: str, start: int, closing: str):
+    opening = text[start]
+    depth = 1
+    for i in range(start + 1, len(text)):
+        if text[i] == opening:
             depth += 1
-        elif c == "}":
+        elif text[i] == closing:
             depth -= 1
             if depth == 0:
                 return i
-        i += 1
     return None
 
 
-def find_class_span(content: str, class_name: str):
-    """(start, end) char offsets of `class <class_name> { ... }` (first match),
-    or None. Tolerates dotted package prefixes and a leading '$'."""
-    m = re.search(r"\bclass\s+(?:\w+\.)*\$?" + re.escape(class_name) + r"\b[^{]*\{", content)
-    if not m:
-        return None
-    end = _match_brace(content, m.end() - 1)
-    if end is None:
-        return None
-    return (m.start(), end + 1)
-
-
-def find_function_span(content: str, class_name: str, method_name: str):
-    """(start, end) of one method's full declaration inside `class_name`, or
-    None when missing/ambiguous. Same contract as agent_pipeline's."""
-    class_m = re.search(r"\bclass\s+(?:\w+\.)*\$?" + re.escape(class_name) + r"\b[^{]*\{", content)
-    if not class_m:
-        return None
-    class_body_end = _match_brace(content, class_m.end() - 1)
-    if class_body_end is None:
-        return None
-    class_body = content[class_m.end() : class_body_end]
-    method_re = re.compile(r"\bfunction\s+" + re.escape(method_name) + r"\s*\(")
-    matches = list(method_re.finditer(class_body))
-    if len(matches) != 1:
-        return None
-    func_m = matches[0]
-    open_brace = class_body.find("{", func_m.end())
-    if open_brace == -1:
-        return None
-    close_brace = _match_brace(class_body, open_brace)
-    if close_brace is None:
-        return None
-    line_start = class_body.rfind("\n", 0, func_m.start()) + 1
-    return (class_m.end() + line_start, class_m.end() + close_brace + 1)
+def _class_methods(content: str, class_name: str):
+    text = _code_only(content)
+    header = re.search(r"\bclass\s+(?:\w+\.)*\$?" + re.escape(class_name) + r"\b[^{]*\{", text)
+    if not header:
+        return
+    depth = 0
+    for match in re.finditer(r"[{}]|\bfunction\s+(\w+)\s*\(", text[header.end() :]):
+        if match[0] == "{":
+            depth += 1
+        elif match[0] == "}":
+            if not depth:
+                return
+            depth -= 1
+        elif not depth:
+            start = header.end() + match.start()
+            end = header.end() + match.end()
+            yield match[1], text, header.end(), start, end
 
 
 def list_class_methods(content: str, class_name: str):
-    """All `function name(` declarations at brace depth 0 of the first matching
-    class body -> list of method names (constructors reported as 'new')."""
-    span = find_class_span(content, class_name)
-    if span is None:
-        return []
-    body = content[span[0] : span[1]]
-    # find the class body's opening brace, then scan depth-0 for `function`
-    open_brace = body.find("{")
-    if open_brace == -1:
-        return []
-    names = []
-    depth = 0
-    i = open_brace
-    n = len(body)
-    pat = re.compile(r"\bfunction\s+(\w+)\s*\(")
-    while i < n:
-        c = body[i]
-        if body.startswith("//", i):
-            j = body.find("\n", i)
-            i = n if j == -1 else j + 1
-            continue
-        if body.startswith("/*", i):
-            j = body.find("*/", i + 2)
-            i = n if j == -1 else j + 2
-            continue
-        if c == '"':
-            i += 1
-            while i < n and body[i] != '"':
-                i += 2 if body[i] == "\\" else 1
-            i += 1
-            continue
-        if c == "{":
-            depth += 1
-            i += 1
-            continue
-        if c == "}":
-            depth -= 1
-            i += 1
-            continue
-        if depth == 1:
-            m = pat.match(body, i)
-            if m:
-                names.append(m.group(1))
-                # skip past the parameter list's opening paren region is
-                # unnecessary; the '{' of the body will bump depth anyway
-        i += 1
-    return names
+    return [method for method, *_ in _class_methods(content, class_name)]
+
+
+def find_function_span(content: str, class_name: str, method_name: str):
+    """Locate a unique block-bodied class member, never a nested function."""
+    matches = [m for m in _class_methods(content, class_name) if m[0] == method_name]
+    if len(matches) != 1:
+        return None
+    _, text, body_start, start, end = matches[0]
+    params_end = _matching(text, end - 1, ")")
+    if params_end is None:
+        return None
+    # An expression-bodied method can be followed by another declaration.
+    # Its neighbour's opening brace is not the start of this method.
+    opening = text.find("{", params_end + 1)
+    if opening == -1:
+        return None
+    suffix = text[params_end + 1 : opening].strip()
+    if suffix and not re.fullmatch(r":\s*[\w.$][\w.$<>,?()\s\-]*", suffix):
+        return None
+    closing = _matching(text, opening, "}")
+    if closing is None:
+        return None
+    # A previous declaration can end on the same line.
+    boundary = max(body_start, *(text.rfind(c, body_start, start) + 1 for c in "\n;}"))
+    return boundary, closing + 1
 
 
 def splice_method(file_content: str, span, method_text: str) -> str:
@@ -190,7 +142,7 @@ class Image:
         from crashlink.core import Function
 
         funcs = self.index._full.get(name)
-        if funcs and isinstance(funcs[0], Function):
+        if funcs and len(funcs) == 1 and isinstance(funcs[0], Function):
             return funcs[0]
         return None
 
@@ -210,7 +162,7 @@ class DecompWorker:
         self._stub_mods = {}  # lazily imported DC stub_build module
         if haxe_home:
             os.environ["PATH"] = haxe_home + os.pathsep + os.environ.get("PATH", "")
-            os.environ.setdefault("HAXE_STD_PATH", str(Path(haxe_home) / "std"))
+            os.environ["HAXE_STD_PATH"] = str(Path(haxe_home) / "std")
         os.environ.setdefault("HAXE_GUARD_SLOTS", "4")
 
     def _log(self, msg: str) -> None:
@@ -233,7 +185,7 @@ class DecompWorker:
             except Exception as exc:  # pseudo() itself never raises, be safe
                 out[name] = {"error": f"{type(exc).__name__}: {exc}"}
                 continue
-            if "decompilation failed:" in src:
+            if src.startswith("// decompilation failed:"):
                 out[name] = {"error": src.splitlines()[0].strip("/").strip()}
                 continue
             out[name] = {"src": src}
@@ -281,11 +233,7 @@ class DecompWorker:
         out_dir.mkdir(parents=True, exist_ok=True)
         proj = out_dir / "proj"
         src_dir = proj / "src"
-        if src_dir.exists():
-            import shutil
-
-            shutil.rmtree(src_dir)
-        src_dir.mkdir(parents=True, exist_ok=True)
+        src_dir.mkdir(parents=True)
         hl_path = out_dir / "out.hl"
 
         builder = mod.Builder(index, stubber, proj)
@@ -407,11 +355,7 @@ class DecompWorker:
         out_dir = Path(req["out_dir"])
         proj = out_dir / "proj"
         src_dir = proj / "src"
-        if proj.exists():
-            import shutil
-
-            shutil.rmtree(proj)
-        src_dir.mkdir(parents=True, exist_ok=True)
+        src_dir.mkdir(parents=True)
         for rel, text in req["files"].items():
             dest = src_dir / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -458,20 +402,17 @@ class DecompWorker:
             from crashlink.core import Function
 
             names = [
-                n for n, funcs in self.image.index._full.items() if funcs and isinstance(funcs[0], Function)
+                n for n, funcs in self.image.index._full.items() if len(funcs) == 1 and isinstance(funcs[0], Function)
             ]
             return {"ok": True, "names": names}
         if op == "build":
             backend = req.get("backend", "dc")
-            try:
-                if backend == "dc":
-                    res = self.build_dc(req)
-                elif backend == "haxe":
-                    res = self.build_haxe(req)
-                else:
-                    res = {"ok": False, "error": f"unknown backend {backend!r}", "hl": None}
-            except Exception as exc:
-                res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "hl": None}
+            if backend == "dc":
+                res = self.build_dc(req)
+            elif backend == "haxe":
+                res = self.build_haxe(req)
+            else:
+                raise ValueError(f"unknown backend {backend!r}")
             return {"ok": True, "build": res}
         return {"ok": False, "error": f"unknown op {op!r}"}
 
@@ -533,38 +474,30 @@ def opcode_score(a_lines, b_lines) -> float:
 class ScoreWorker:
     def __init__(self, original: str):
         self.image = Image(original)
-        self._cache = {}  # hl_path -> (mtime, size, Image|None, error)
+        self._last_key = None
+        self._last_image = None
 
     def _load_recompiled(self, hl: str):
-        p = Path(hl)
-        st = p.stat()
-        key = (str(p), st.st_mtime_ns, st.st_size)
-        hit = self._cache.get(key)
-        if hit is not None:
-            return hit[2], hit[3]
-        try:
-            img = Image(str(p))
-            err = None
-        except Exception as exc:
-            img, err = None, f"{type(exc).__name__}: {exc}"
-        # bound the cache: stub .hl images are small but keep it tidy
-        if len(self._cache) > 24:
-            self._cache.clear()
-        self._cache[key] = (st.st_mtime_ns, st.st_size, img, err)
-        return img, err
+        # Keep only the current build for repeated diff requests. Full images
+        # can each occupy several GB.
+        st = Path(hl).stat()
+        key = (hl, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+        if key != self._last_key:
+            self._last_image = None
+            self._last_key = None
+            self._last_image = Image(hl)
+            self._last_key = key
+        return self._last_image
 
     def score(self, hl: str, names: list[str], want_diff: bool) -> list[dict]:
         from crashlink.equivalence import signature
 
-        img, err = self._load_recompiled(hl)
+        img = self._load_recompiled(hl)
         results = []
         for name in names:
             of = self.image.func(name)
             if of is None:
                 results.append({"name": name, "verdict": "MISSING", "missing_in": "original", "score": 0.0})
-                continue
-            if img is None:
-                results.append({"name": name, "verdict": "ERROR", "error": err, "score": 0.0})
                 continue
             rf = img.func(name)
             if rf is None:
@@ -585,9 +518,12 @@ class ScoreWorker:
                 so = signature(self.image.code, of)
                 sr = signature(img.code, rf)
                 equiv = so.digest is not None and so.matches(sr)
-            except Exception:
-                equiv = False
-            if s == 1.0:
+            except Exception as exc:
+                results.append({"name": name, "verdict": "ERROR", "score": s, "error": str(exc)})
+                continue
+            # Display operands omit information such as field identity and
+            # register types. Equal opcode text alone cannot prove a match.
+            if equiv and s == 1.0:
                 verdict = "EXACT"
             elif equiv:
                 verdict = "EQUIVALENT"
@@ -626,12 +562,14 @@ def main() -> int:
     ap.add_argument("--haxe-home")
     args = ap.parse_args()
 
+    # Keep diagnostics from imported tools out of the JSON-lines channel.
+    out = sys.stdout
+    sys.stdout = sys.stderr
     if args.role == "score":
         worker = ScoreWorker(args.original)
     else:
         worker = DecompWorker(args.original, args.dc_tools, args.haxe_home)
 
-    out = sys.stdout
     for line in sys.stdin:
         line = line.strip()
         if not line:

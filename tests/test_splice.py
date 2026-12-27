@@ -9,19 +9,26 @@ for the trivial bodies used here). Skipped without a haxe compiler.
 import json
 import shutil
 import subprocess
+from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from crashtest.splice import (
+    _error_owner,
+    _protect_files,
+    _validate_projects,
     curated_method_names,
     extract_method_text,
     find_regressions,
     first_diff_hunk,
     owner_key,
     owner_variants,
+    process_class,
+    score_class,
 )
-from crashtest._splice_worker import find_function_span, splice_method
+from crashtest._splice_worker import DecompWorker, ScoreWorker, find_function_span, splice_method
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -74,8 +81,7 @@ def toy(tmp_path):
         text=True,
         timeout=120,
     )
-    if r.returncode != 0 or not hl.is_file():
-        pytest.skip(f"toy haxe build failed: {r.stderr[:300]}")
+    assert r.returncode == 0 and hl.is_file(), r.stderr
     return proj, hl
 
 
@@ -91,6 +97,136 @@ def test_span_helpers():
     # splice_method round-trips
     out = splice_method(text, span, "    public function add(x: Int): Int {\n        return x;\n    }")
     assert "return x;" in out and "return this.base + x;" not in out
+
+
+def test_splice_respects_member_boundaries():
+    text = """class Foo {
+    function short():Int return 1;
+    // function target() {}
+    function keep() {} public function target() {
+        var closing = '}';
+    }
+    function outer() { function nested() {} }
+}
+"""
+    assert find_function_span(text, "Foo", "short") is None
+    assert find_function_span(text, "Foo", "nested") is None
+    span = find_function_span(text, "Foo", "target")
+    assert span is not None
+    out = splice_method(text, span, "public function target() {}")
+    assert "function keep()" in out and "function outer()" in out
+    assert "var closing" not in out
+
+
+def test_error_must_be_inside_the_spliced_method():
+    text = """class Foo {
+    function same() {}
+    var notAMethod:Int;
+}
+class Bar {
+    function same() {}
+}
+"""
+    names = ["Foo.same", "Bar.same"]
+    assert _error_owner(text, 6, names) == "Bar.same"
+    assert _error_owner(text, 3, names) is None
+
+
+@pytest.fixture()
+def projects(tmp_path):
+    root, a, b = (tmp_path / name for name in ("root", "a", "b"))
+    src = root / "deadcells/src/game/Foo.hx"
+    src.parent.mkdir(parents=True)
+    src.write_text(FOO_HX)
+    (root / "deadcells/build.opengl.hxml").write_text("-hl bin/hlboot.dat")
+    for dest in (a, b):
+        shutil.copytree(root, dest)
+    return root, a, b
+
+
+def test_dc_full_rejects_aliases_and_modified_copies(projects):
+    root, a, b = projects
+    with pytest.raises(ValueError):
+        _validate_projects(root, a, root)
+    with pytest.raises(ValueError):
+        _validate_projects(root, b, b)
+    src = b / "deadcells/src/game/Foo.hx"
+    src.write_text("// user edits\n" + FOO_HX)
+    with pytest.raises(ValueError):
+        _validate_projects(root, a, b)
+    assert src.read_text().startswith("// user edits")
+
+
+def test_dc_full_rejects_link_to_curated_file(projects):
+    root, a, b = projects
+    rel = Path("deadcells/src/game/Foo.hx")
+    (a / rel).unlink()
+    (a / rel).symlink_to(root / rel)
+    with pytest.raises(ValueError):
+        _validate_projects(root, a, b)
+
+
+def test_dc_full_restores_sources_and_prior_image_on_failure(projects):
+    root, a, b = projects
+    rel = Path("deadcells/src/game/Foo.hx")
+    image = a / "deadcells/bin/hlboot.dat"
+    image.parent.mkdir()
+    image.write_bytes(b"previous build")
+    _validate_projects(root, a, b)
+    with pytest.raises(RuntimeError, match="build failed"), ExitStack() as stack:
+        _protect_files(stack, a, root, [{"path": str(root / rel)}])
+        assert not image.exists()
+        (a / rel).write_text("spliced")
+        image.write_bytes(b"incomplete")
+        raise RuntimeError("build failed")
+    assert (a / rel).read_bytes() == (root / rel).read_bytes()
+    assert image.read_bytes() == b"previous build"
+
+
+def test_unspliced_and_failed_trials_are_not_scored(toy, tmp_path, monkeypatch):
+    proj, hl = toy
+    monkeypatch.setenv("HAXE_GUARD_SLOTS", "1")
+    args = SimpleNamespace(backend="haxe", project=proj, main="Main", timeout=120)
+    job = {"rel": "Foo.hx", "path": proj / "src/Foo.hx", "funcs": ["Foo.add", "Foo.scale", "Foo.new"]}
+    worker = DecompWorker(str(hl), None, None)
+    scorer = ScoreWorker(str(hl))
+    results = {}
+    pseudo = {"Foo.add": FOO_HX}
+    process_class(args, job, pseudo, worker, tmp_path, "A", scorer, tmp_path, results)
+    assert results["Foo.add"]["A"]["status"] in ("exact", "equivalent")
+    assert results["Foo.scale"]["A"]["status"] == "no-pseudo"
+    broken = FOO_HX.replace("return this.base", "return unknownVariable")
+    pseudo = {"Foo.add": broken, "Foo.scale": broken}
+    process_class(args, job, pseudo, worker, tmp_path, "B", scorer, tmp_path, results)
+    assert results["Foo.new"]["B"]["status"] == "no-pseudo"
+    for name in ("Foo.add", "Foo.scale"):
+        assert results[name]["B"]["status"] == "compile-error"
+        assert results[name]["B"]["hl"] is None
+    assert [reg["name"] for reg in find_regressions(results)] == ["Foo.add"]
+
+
+def test_same_output_path_different_signature_is_not_a_match(toy, tmp_path):
+    proj, hl = toy
+    foo = proj / "src/Foo.hx"
+
+    def build_identity(typ):
+        foo.write_text(FOO_HX.replace("add(x: Int): Int", f"add(x: {typ}): {typ}").replace("this.base + x", "x"))
+        subprocess.run(
+            ["haxe", "-cp", str(proj / "src"), "-main", "Main", "-dce", "no", "-hl", str(hl)],
+            check=True,
+            timeout=120,
+        )
+
+    build_identity("Int")
+    scorer = ScoreWorker(str(hl))
+    names = ["Foo.add"]
+    results = {}
+    score_class(scorer, tmp_path, str(hl), names, results, "A")
+    build_identity("Float")
+    score_class(scorer, tmp_path, str(hl), names, results, "B")
+    # Both methods just return the argument register, but the ABI changed.
+    assert results["Foo.add"]["A"]["status"] == "exact"
+    assert results["Foo.add"]["B"]["status"] == "partial"
 
 
 def test_owner_helpers():

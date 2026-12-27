@@ -4,57 +4,59 @@
 on real code: it decompiles a sample of functions with two crashlink trees
 (A = baseline, B = candidate), splices the pseudo-Haxe back into a curated
 project, compiles, and scores the recompiled bytecode against the original
-`hlboot.dat` with the equivalence engine + opcode diff.
+bytecode. A match requires equal behavioural signatures. `exact` also
+requires identical opcode text; `equivalent` allows different instructions.
+The opcode similarity score alone does not establish a match. A method
+that could not be emitted or spliced is `no-pseudo`, even if the curated
+method would have matched.
 
 ## Backends
 
 - `dc` (default): per-class stub builds via DeadCellsDecomp's
-  `tools/stub_build.py`. Fast but the stub graph is incomplete, so most
-  classes fail to compile.
-- `haxe`: toy multi-file project, no Dead Cells dependencies.
+  `tools/stub_build.py`. Missing dependency stubs can cause compile errors.
+- `haxe`: a project with `src/` and a main class (`Main` by default), no
+  Dead Cells dependencies.
 - `dc-full`: splice into two **full copies** of the curated Dead Cells
-  project and run the real `haxe build.opengl.hxml`. Compile errors are
+  project and run `haxe build.opengl.hxml`. Compile errors are
   attributed to a spliced function by `file:line` + span bookkeeping; that
   function is reverted to curated text and the build retried (cap
   `--dc-full-max-reverts`, default 12). A function that compiles in only one
   variant is itself a result (`compile-error` status). Everything that
   survives is scored from the built `deadcells/bin/hlboot.dat`.
 
-## dc-full usage
+## Usage
+
+Install Haxe on `PATH` or pass `--haxe-home` pointing to a toolchain
+directory containing `haxe` and `std/`. Use `--scorer-tree` to select the
+scoring implementation (default: `--tree-a`).
 
 ```bash
-# two pristine copies of the curated project (DeadCellsDecomp checkout,
-# including deadcells/hlboot.dat link and .haxe405-libs)
-cp -r ~/code/DeadCellsDecomp /mnt/storage/improve/proj-A
-cp -r ~/code/DeadCellsDecomp /mnt/storage/improve/proj-B
-
-HAXELIB_PATH=<proj>/.haxe405-libs/haxelib \
-python -m crashtest splice \
-  --backend dc-full \
-  --tree-a <baseline crashlink tree> \
-  --tree-b <candidate crashlink tree> \
-  --scorer-tree <baseline crashlink tree> \
-  --original ~/code/DeadCellsDecomp/hlboot.dat \
-  --dc-root ~/code/DeadCellsDecomp \
-  --dc-full-a /mnt/storage/improve/proj-A \
-  --dc-full-b /mnt/storage/improve/proj-B \
-  --dc-full-haxe-guard ~/code/DeadCellsDecomp/tools/haxe_guard.sh \
-  --sample random --n 120 --seed 1 \
-  --workdir <workdir> --json-out results.json
+python -m crashtest splice --backend haxe \
+  --tree-a ./baseline --tree-b ./candidate \
+  --project ./example --original ./example/original.hl \
+  --sample all --workdir ./work --json-out results.json
 ```
 
-Notes:
+For `dc-full`, configure the project's Haxe libraries (including castle,
+hscript and hlsteam) and prepare two separate, disposable copies. Their
+`deadcells/src/` Haxe files and `deadcells/build.opengl.hxml` must match
+`--dc-root`. Do not use symlinks for these paths or the build output, or
+run another build in either copy during the comparison.
 
-- Do **not** wrap the main process in `/mnt/storage/improve/heavy`: the
-  worker subprocesses already take heavy slots, and the main process holding
-  one starves the last worker (deadlock). Workers are wrapped automatically.
-- `HAXELIB_PATH` must point at the 4.0.5 haxelib
-  (`.haxe405-libs/haxelib`) so `haxe build.opengl.hxml` resolves castle /
-  hscript / hlsteam.
-- The build is incremental after the first run; each revert iteration costs
-  ~10 s. Expect ~100 s for the first full build per variant.
-- Decompiles are disk-cached under `<workdir>/decomp/<variant>/` and scores
-  under `<workdir>/scores/`; re-running with the same trees reuses both.
-- Curated files differ from raw decompiler output (hand-fixed, ~83% already
-  match), so identical A/B pseudo text is skipped implicitly: it produces
-  identical outcomes. The A-vs-B delta is what matters.
+```bash
+python -m crashtest splice --backend dc-full \
+  --tree-a ./baseline --tree-b ./candidate \
+  --original ./DeadCellsDecomp/hlboot.dat --dc-root ./DeadCellsDecomp \
+  --dc-full-a ./project-a --dc-full-b ./project-b \
+  --sample random --n 120 --seed 1 \
+  --workdir ./work --json-out results.json
+```
+
+The harness restores the selected sources and any previous
+`deadcells/bin/hlboot.dat` after each build, including on build errors.
+Other project build outputs may change. To use a compiler slot guard,
+pass its path with `--dc-full-haxe-guard`.
+
+Reuse a `--workdir` to cache successful decompilations and scores. Builds
+run in fresh directories or project copies. The work directory retains
+compiled images and worker logs; remove it when you no longer need them.
