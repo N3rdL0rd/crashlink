@@ -91,10 +91,10 @@ def original(tmp_path: Path) -> Path:
     if not shutil.which("haxe"):
         pytest.skip("building the fixture needs Haxe")
     (tmp_path / "src" / "pk").mkdir(parents=True)
-    (tmp_path / "src" / "Main.hx").write_text(MAIN)
-    (tmp_path / "src" / "pk" / "Dyn.hx").write_text(DYN)
-    (tmp_path / "src" / "pk" / "Mod.hx").write_text(MOD)
-    (tmp_path / "src" / "pk" / "Other.hx").write_text(OTHER)
+    (tmp_path / "src" / "Main.hx").write_text(MAIN, encoding="utf-8")
+    (tmp_path / "src" / "pk" / "Dyn.hx").write_text(DYN, encoding="utf-8")
+    (tmp_path / "src" / "pk" / "Mod.hx").write_text(MOD, encoding="utf-8")
+    (tmp_path / "src" / "pk" / "Other.hx").write_text(OTHER, encoding="utf-8")
     target = tmp_path / "original.hl"
     result = subprocess.run(
         ["haxe", "-cp", str(tmp_path / "src"), "-main", "Main", "-hl", str(target)],
