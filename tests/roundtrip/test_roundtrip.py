@@ -1,5 +1,9 @@
 """Small independent tests for the source-assisted mode."""
 
+import shutil
+import subprocess
+import sys
+
 import pytest
 
 from crashlink.pseudo.roundtrip import (
@@ -98,3 +102,51 @@ def test_verification():
 def test_invalid_path(tmp_path):
     with pytest.raises(ValueError):
         list(generate(tmp_path, [], [("../Other.x", "", ([], []))]))
+
+
+@pytest.mark.skipif(not shutil.which("git") or not shutil.which("haxe"), reason="Requires Git and Haxe")
+def test_build_verifies_the_requested_owner_and_withholds_mismatches(tmp_path):
+    project = tmp_path / "project"
+    game = project / "src/game"
+    game.mkdir(parents=True)
+    (project / "bin").mkdir()
+    # Both classes have the same method. Only the second owns the requested symbol.
+    method = """    public var dir:Int;
+    public var onDirChange:Int->Void;
+    @:keep
+    public function turn():Void {
+        if (this.onDirChange != null && this.dir != 2) {
+            this.onDirChange(2);
+        }
+        this.dir = 2;
+    }"""
+    other = "private class Other {\n" + method + "\n}\n"
+    sample = "class Sample {\n    static function main() {}\n" + method + "\n}"
+    source = game / "Sample.hx"
+    original = (other + sample).replace("\n", "\r\n").encode()
+    source.write_bytes(original)
+    (project / "build.hxml").write_text("-cp src/game\n-main Sample\n-hl bin/hlboot.dat\n")
+    subprocess.run(["haxe", "build.hxml"], cwd=project, check=True)
+    manifest = tmp_path / "names.txt"
+    manifest.write_text("Sample.turn\n")
+    cmd = [
+        sys.executable,
+        "-m",
+        "crashlink.pseudo.roundtrip",
+        str(project),
+        str(project / "bin/hlboot.dat"),
+        str(manifest),
+        "--build",
+        "build.hxml",
+    ]
+    diff = subprocess.run(cmd, stdout=subprocess.PIPE, check=True).stdout
+    assert source.read_bytes() == original
+    subprocess.run(["git", "apply", "--no-index", "-"], input=diff, cwd=project, check=True)
+    patched = source.read_bytes()
+    assert patched.startswith(other.replace("\n", "\r\n").encode())
+    assert b"var rtDirection = 2;\r\n" in patched
+    assert patched.endswith(b"}")
+    source.write_bytes(original.replace(b" = 2;", b" = 3;"))
+    rejected = subprocess.run(cmd, capture_output=True)
+    assert rejected.returncode and b"Strict mismatch: Sample.turn" in rejected.stderr
+    assert not rejected.stdout

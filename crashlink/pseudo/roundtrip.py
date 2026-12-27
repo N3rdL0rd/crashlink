@@ -4,7 +4,6 @@ import argparse
 import difflib
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +13,7 @@ from pathlib import Path
 
 from crashlink import disasm
 from crashlink.equivalence import signature
+from .paired import locations
 
 
 def block(lines, i):
@@ -143,7 +143,7 @@ def inline_wrapper(s, root):
     file = root / (typ.replace(".", "/") + ".hx")
     if not file.is_file() or obj + "." + table + ".get(" + key + ")" not in body or "|| !false)" not in body:
         return s
-    defs = file.read_text()
+    defs = file.read_text(encoding="utf-8")
     for a in re.finditer(
         r"inline function (\w+)\((\w+): Int, (\w+): Float, (\w+): Bool\): Bool \{\s*return this\.(\w+)\(\2, \3 \* this\."
         + unit
@@ -383,13 +383,13 @@ def infer_provider(root, ctor):
     path = root / (ctor.replace(".", "/") + ".hx")
     if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
         return None
-    s = path.read_text()
+    s = path.read_text(encoding="utf-8")
     getter = re.search(r"function new\(.*?, (\w+): \(Void -> Array<Dynamic>\)\)", s)
     if not getter:
         return None
     types = set()
     for f in root.rglob("*.hx"):
-        text = f.read_text()
+        text = f.read_text(encoding="utf-8")
         for name in re.findall(r"new " + re.escape(ctor) + r"\(.*?, this\.(\w+)\);", text):
             types.update(re.findall(r"function " + name + r"\(\): Array<([\w.]+)>", text))
     if len(types) != 1 or "Dynamic" in types:
@@ -872,7 +872,7 @@ def decision_provider(root, s):
         path = root / "level/LevelDisp.hx"
         if not path.resolve().is_relative_to(root.resolve()):
             raise ValueError(path)
-        module = path.read_text()
+        module = path.read_text(encoding="utf-8")
         anchor = "function getParallaxOnAddCallback(p: ParallaxGroup, tiles: Array<Dynamic>,"
         if module.count(anchor) != 1:
             raise ValueError("Unrecognized parallax provider")
@@ -882,7 +882,7 @@ def decision_provider(root, s):
     path = root / "tool/DecisionHelper.hx"
     if not path.resolve().is_relative_to(root.resolve()):
         raise ValueError(path)
-    module = path.read_text()
+    module = path.read_text(encoding="utf-8")
     anchor = '@:native("tool._DecisionHelper.DecisionElement")\nclass DecisionElement {\n    public var item: Dynamic;'
     if module.count(anchor) != 1 or module.count("function new(item: Dynamic)") != 1:
         raise ValueError("Unrecognized decision provider")
@@ -3062,7 +3062,7 @@ def local_sprite_set(root, s):
         return s
     match = re.search(
         r"public inline function set\(l: SpriteLib, g: String, frame: Int = 0, stopAllAnims: Bool = false\): Void \{\n(.*?)^    }",
-        path.read_text(),
+        path.read_text(encoding="utf-8"),
         re.M | re.S,
     )
     if not match:
@@ -3593,7 +3593,7 @@ def level_rows(root, s):
         if path.is_file() and path.resolve().is_relative_to(root.resolve()):
             row = re.search(
                 r"function new\(p: pr.Level, map: LevelMap, parallaxInfo: (Array<\{ .*? \}>)\) \{",
-                path.read_text(),
+                path.read_text(encoding="utf-8"),
             )
             if row:
                 s = s.replace("parallax_: Dynamic", "parallax_: Array<DynElem>")
@@ -3635,7 +3635,7 @@ def related_sources(root, s):
         )
     for path, pattern, sub in edits:
         if path.is_file() and path.resolve().is_relative_to(root.parent.resolve()):
-            before = path.read_text()
+            before = path.read_text(encoding="utf-8")
             after, n = re.subn(pattern, sub, before)
             if n == 1:
                 yield path, after
@@ -4217,7 +4217,7 @@ def list_owner_sources(root):
     for path in sorted((root / "en/mob").glob("*.hx")):
         if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
             continue
-        original = path.read_text()
+        original = path.read_text(encoding="utf-8")
         if list_owner_shape(original) != original:
             yield path
 
@@ -5274,26 +5274,42 @@ def candidate(root, source, p, metadata):
     return level_rows(root, local_sprite_set(root, followup(refine(s, p, aliases), p)))
 
 
+def _patch(path, rel, after):
+    # Match the bytes in the working tree, including CRLF and an unterminated last line.
+    before = path.read_bytes().decode("utf-8")
+    if "\r\n" in before:
+        after = after.replace("\n", "\r\n")
+    for line in difflib.unified_diff(before.splitlines(True), after.splitlines(True), "a/" + rel, "b/" + rel):
+        yield line
+        if not line.endswith("\n"):
+            yield "\n\\ No newline at end of file\n"
+
+
 def generate(root, names, items):
-    """Yield a review diff. Group changes so methods sharing a module compose."""
+    """Resolve all method ranges against the same unmodified source tree."""
+    paths = locations.index(root, names)
+    missing = set(names) - paths.keys()
+    if missing:
+        raise ValueError("Missing Haxe methods: " + ", ".join(sorted(missing)))
+    modules = {}
+    edits = {}
     changes = {}
+
+    def provider_edit(path, updated):
+        if path in changes and changes[path] != updated:
+            raise ValueError("Conflicting edits to " + str(path))
+        changes[path] = updated
+
     for n, p, metadata in items:
-        cls, name = n.rsplit(".", 1)
-        if not re.fullmatch(r"[\w$]+(?:\.[\w$]+)*", cls) or not re.fullmatch(r"\w+", name):
-            raise ValueError("Bad method name " + n)
-        file = root / (cls.replace("$", "").replace(".", "/") + ".hx")
-        if not file.resolve().is_relative_to(root.resolve()):
-            raise ValueError(file)
-        module = changes.get(file) or file.read_text()
-        name = name.replace("__constructor__", "new")
-        start = re.search(r"^    (?:\w+ )*function " + re.escape(name) + r"\s*\(", module, re.M)
-        if start is None:
-            raise ValueError("Missing function " + n)
-        a = start.start()
-        end = re.search(r"^    } *$", module[a:], re.M)
-        if end is None:
-            raise ValueError("Missing closing brace for " + n)
-        b = a + end.end()
+        if n not in paths:
+            raise ValueError("Unexpected or duplicate method " + n)
+        rel, a, b = paths.pop(n)
+        file = root / rel
+        if file not in modules:
+            if not file.resolve().is_relative_to(root.resolve()):
+                raise ValueError(file)
+            modules[file] = file.read_text(encoding="utf-8")
+        module = modules[file]
         source = textwrap.dedent(module[a:b])
         if re.search(r"\broundtrip(?:Receiver|Scale|Index)\b", source):
             raise ValueError("Reserved name collision in " + n)
@@ -5302,35 +5318,42 @@ def generate(root, names, items):
             s = staged_comparisons(locals_and_literals(captured_callbacks(s, p, module), p), p)
         s = skill_cells(s, p, module)
         for path, updated in related_sources(root, s):
-            if path in changes and changes[path] != updated:
-                raise ValueError("Conflicting edits to " + str(path))
-            changes[path] = updated
+            provider_edit(path, updated)
         provider = decision_provider(root, s)
         if provider:
-            path, updated = provider
-            if path in changes and changes[path] != updated:
-                raise ValueError("Conflicting edits to " + str(path))
-            changes[path] = updated
+            provider_edit(*provider)
         for ctor in metadata[1]:
             result = infer_provider(root, ctor)
             if result:
-                path, updated = result
-                if path in changes and changes[path] != updated:
-                    raise ValueError("Conflicting edits to " + str(path))
-                changes[path] = updated
-        changes[file] = module[:a] + textwrap.indent(s, "    ") + module[b:]
+                provider_edit(*result)
+        if s != source:
+            edits.setdefault(file, []).append((a, b, textwrap.indent(s, "    ")))
+    if paths:
+        raise ValueError("Missing evidence: " + ", ".join(sorted(paths)))
+    for file, module in modules.items():
+        if file not in edits:
+            changes.setdefault(file, module)
+            continue
+        parts = []
+        pos = 0
+        for a, b, text in sorted(edits[file]):
+            if a < pos:
+                raise ValueError("Overlapping edits to " + str(file))
+            parts.extend((module[pos:a], text))
+            pos = b
+        parts.append(module[pos:])
+        provider_edit(file, "".join(parts))
     typed_lists = root / "tool/skill/mobSkill/TeleJump.hx" in changes
     if typed_lists:
         for path in list_owner_sources(root):
-            changes.setdefault(path, path.read_text())
+            if path not in changes:
+                changes[path] = path.read_text(encoding="utf-8")
     for f, after in changes.items():
         if typed_lists:
             after = list_owner_shape(after)
         after = provider_shapes(after)
         rel = "src/" + f.relative_to(root.parent).as_posix()
-        yield from difflib.unified_diff(
-            f.read_text().splitlines(True), after.splitlines(True), "a/" + rel, "b/" + rel
-        )
+        yield from _patch(f, rel, after)
 
 
 def recover(image, names, expected):
@@ -5342,12 +5365,16 @@ def recover(image, names, expected):
 
     c = Bytecode.from_path(image)
     fs = {}
+    wanted = set(names)
     for f in c.functions:
         name = c.full_func_name(f)
-        if name in names:
+        if name in wanted:
             if name in fs:
                 raise ValueError("Ambiguous method " + name)
             fs[name] = f
+    missing = wanted - fs.keys()
+    if missing:
+        raise ValueError("Missing original methods: " + ", ".join(sorted(missing)))
     for n in names:
         f = fs[n]
         expected[n] = score(c, f)
@@ -5393,7 +5420,7 @@ def main():
     )
     args = parser.parse_args()
     root = args.project.resolve()
-    names = args.manifest.read_text().splitlines()
+    names = args.manifest.read_text(encoding="utf-8").splitlines()
     if not names or len(set(names)) != len(names) or not all(names):
         raise ValueError("Empty or duplicate method")
     # Release bytecode and analysis caches before invoking the compiler.
@@ -5411,16 +5438,14 @@ def main():
         if set(names) != expected.keys():
             raise ValueError("Incomplete original manifest")
         with tempfile.TemporaryDirectory(dir=root.parent, prefix="roundtrip-") as work:
-            project = Path(work)
-            shutil.copytree(root, project, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", "bin"))
-            (project / "bin").mkdir()
+            project = Path(work) / root.name
+            locations.copy_project(root, project)
             if diff:
                 subprocess.run(
-                    ["git", "apply", "-"],
+                    ["git", "apply", "--no-index", "-"],
                     cwd=project,
                     env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(root.parent)),
-                    input=diff,
-                    text=True,
+                    input=diff.encode("utf-8"),
                     check=True,
                 )
             subprocess.run(["haxe", args.build], cwd=project, stdout=sys.stderr, check=True)
@@ -5434,7 +5459,7 @@ def main():
                     built[n] = score(code, f)
             validate(expected, built)
             print(f"{len(names)}/{len(names)} strict matches", file=sys.stderr)
-    sys.stdout.write(diff)
+    sys.stdout.buffer.write(diff.encode("utf-8"))
 
 
 if __name__ == "__main__":

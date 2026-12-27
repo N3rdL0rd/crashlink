@@ -3,13 +3,22 @@ slug: /paired-recovery
 title: Source-assisted recovery
 ---
 
-Use this experimental workflow to propose source edits when the generated Haxe already compiles. The ordinary decompiler never runs the project compiler or edits the source tree. The optional passes assume an existing Haxe project with generated methods under `src/game`. Their text rules depend on the output style and in some cases project-specific helper names. They can make incorrect proposals. Always rebuild and verify.
+Use this workflow to propose edits to generated Haxe that already compiles. The ordinary decompiler never runs the project compiler or edits the source tree. The optional passes expect UTF-8 Haxe modules under `src/game`. Many rules target specific Dead Cells methods, local names and library versions. They are not general Haxe transformations. Always rebuild and verify.
 
 ## Pick a starting point
 
-- `python -m crashlink.pseudo.roundtrip --help` proposes a unified diff using an original image, a Haxe tree and a list of methods. Its optional `--build` runs the specified HXML file in a temporary project and expects `bin/hlboot.dat`. Haxe macros run project code. Use only trusted projects.
+- `python -m crashlink.pseudo.roundtrip project original.hl methods.txt --build build.hxml > proposal.diff` checks the methods listed in `methods.txt` (one fully qualified name per line) against a temporary build. The HXML file must be in the project root and produce `bin/hlboot.dat`. Omit `--build` to generate a diff without compiling. Haxe macros run project code. Use only trusted projects.
 - `python -m crashlink.pseudo.paired --help` and `python -m crashlink.pseudo.refine --help` take paired disassembly directories and additional layout evidence. Each file in a disassembly directory is named for a fully qualified method and contains a zlib-compressed JSON array of resolved opcode lines. Use the same formatter on both images. The two commands propose a new tree and produce a record of the rules used. The Python API `crashlink.pseudo.retry.propose` also takes the two register type lists.
 - Use the workflow below for the narrower case of matching parent instructions with different anonymous child signatures.
+
+**Check the whole diff.** `--build` checks only the listed methods. A proposal can also change shared declarations, other methods and vendor code. Compare previously passing functions before accepting the patch.
+
+## Paired input formats
+
+Both `paired` and `refine` take a JSON object mapping method names to `[originalOpcodeCount, rebuiltOpcodeCount]`. For a missing rebuilt method, `paired` accepts `null` as the second count to propose a class name correction. `passed`, `--include` and `--exclude` are text files with one name per line. Selecting methods does not restrict project-wide layout and type proposals.
+
+- For `paired`, each field file maps class names to ordered lists of field names.
+- For `refine`, each field file maps class names to ordered lists of `[fieldName, typeName]` pairs. Each shapes file is an array of such lists, one per virtual record. Use the same type names as the snapshot command, for example `obj:hl.types.ArrayObj`.
 
 ## Checking anonymous children
 
