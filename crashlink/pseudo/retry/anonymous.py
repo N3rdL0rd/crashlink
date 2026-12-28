@@ -11,9 +11,10 @@ from collections import defaultdict
 
 from ...equivalence import Signer, Namer
 from ...core import Function
-from ..paired import callback_types
+from ..paired import callback_types, helper_bodies
 from . import (
     capture_scopes,
+    child_inputs,
     child_values,
     cineclosures,
     effects,
@@ -144,6 +145,10 @@ def propose(source, original, trial, signatures, module=""):
                 return source, []
             source = candidate
             rules.append("capture_scopes")
+        candidate = helper_bodies.recover(source, original, trial, module)
+        if candidate != source:
+            source = candidate
+            rules.append("helper_bodies")
         changed = [
             (child, trial["children"][site])
             for site, child in original["children"].items()
@@ -156,6 +161,7 @@ def propose(source, original, trial, signatures, module=""):
                 source = candidate
                 rules.append("callback_types")
         for rule in (
+            child_inputs,
             child_values,
             cineclosures,
             gfxclosures,
@@ -167,7 +173,7 @@ def propose(source, original, trial, signatures, module=""):
         ):
             candidate = (
                 rule.recover(source, original, trial)
-                if rule in (child_values, gfxclosures, hammer, effects, loopclosures)
+                if rule in (child_inputs, child_values, gfxclosures, hammer, effects, loopclosures)
                 else rule.recover(source, original, trial, signatures)
             )
             if candidate != source:

@@ -87,7 +87,7 @@ _RETURN = re.compile(
 
 def _child_pairs(original, trial):
     """Pair bytecode sites only while the enclosing bodies still align."""
-    if original["type"] != trial["type"] or original["ops"] != trial["ops"]:
+    if not original.get("type") or original["type"] != trial.get("type") or original["ops"] != trial["ops"]:
         return
     left, right = original["children"], trial["children"]
     if left.keys() != right.keys():
