@@ -18,12 +18,15 @@ from crashlink.decomp.ir import (
     IRConditional,
     IRConst,
     IREnumConstruct,
+    IREnumIndex,
     IRLocal,
     IRPrimitiveLoop,
     IRReturn,
+    IRSwitch,
     IRWhileLoop,
 )
 from crashlink.decomp.opt.clean import IRLoopConditionOptimizer
+from crashlink.decomp.opt.switches import IREnumSwitchOptimizer
 from crashtest.behavior import compare_programs, compile_haxe, execute
 
 
@@ -91,16 +94,49 @@ def test_typed_catch_rethrows_original_payload(tmp_path):
             source = IRClass(code, code.get_test_obj(name)).pseudo()
 
 
-def test_loop_setup_value_remains_available_to_enum_argument():
-    code = Bytecode.from_path(str(Path(__file__).parent / "haxe" / "EnumMixedSwitch.hl"))
-    float_type = tIndex(next(i for i, t in enumerate(code.types) if isinstance(t.definition, F64)))
-    enum_type = tIndex(
+def _shape_type(code):
+    return tIndex(
         next(
             i
             for i, t in enumerate(code.types)
             if isinstance(t.definition, Enum) and t.definition.name.resolve(code) == "Shape"
         )
     )
+
+
+@pytest.mark.parametrize("escaping_arm", [0, 1, None])
+def test_shared_enum_dispatch_keeps_tag_needed_on_either_path(escaping_arm):
+    code = Bytecode.from_path(str(Path(__file__).parent / "haxe" / "EnumMixedSwitch.hl"))
+    value = IRLocal("shape", _shape_type(code), code)
+    index = IREnumIndex(code, value)
+    tag = IRLocal("tag", tIndex(code.types.index(index.get_type())), code)
+    zero = IRConst(code, IRConst.ConstType.INT, value=0)
+    shared = IRBlock(code)
+    definition = IRAssign(code, tag, index)
+    shared.statements = [definition, IRSwitch(code, tag, {zero: IRBlock(code)}, IRBlock(code))]
+    arms = IRBlock(code), IRBlock(code)
+    for i, arm in enumerate(arms):
+        arm.statements = [shared]
+        if i != escaping_arm:
+            arm.statements.append(IRAssign(code, tag, zero))
+    root = IRBlock(code)
+    root.statements = [
+        IRConditional(code, IRConst(code, IRConst.ConstType.BOOL, value=True), *arms),
+        IRReturn(code, tag),
+    ]
+    function = cast(IRFunction, SimpleNamespace(code=code, block=root))
+    IREnumSwitchOptimizer(function).optimize()
+
+    if escaping_arm is None:
+        assert isinstance(shared.statements[0], IRSwitch) and shared.statements[0].value is value
+    else:
+        assert shared.statements[0] is definition
+
+
+def test_loop_setup_value_remains_available_to_enum_argument():
+    code = Bytecode.from_path(str(Path(__file__).parent / "haxe" / "EnumMixedSwitch.hl"))
+    float_type = tIndex(next(i for i, t in enumerate(code.types) if isinstance(t.definition, F64)))
+    enum_type = _shape_type(code)
     radius = IRLocal("var0", float_type, code)
     setup, body, root = IRBlock(code), IRBlock(code), IRBlock(code)
     setup.statements = [

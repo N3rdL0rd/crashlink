@@ -255,6 +255,10 @@ class IREnumSwitchOptimizer(TraversingIROptimizer):
 
     TARGET_OPCODES = {"EnumIndex", "EnumField"}
 
+    # Rewrites accumulate in a separate list. Until it replaces the block, all
+    # candidates in this sweep see the same paths to tag definitions and blocks.
+    _parents: Optional[Dict[int, List[int]]] = None
+
     def _is_parameter(self, local: IRLocal) -> bool:
         signature = self.func.func.type.resolve(self.func.code).definition
         return isinstance(signature, Fun) and any(local is p for p in self.func.locals[: len(signature.args)])
@@ -283,6 +287,7 @@ class IREnumSwitchOptimizer(TraversingIROptimizer):
                 new_statements.append(stmt)
                 i += 1
             block.statements = new_statements
+            self._parents = None
 
     def _try_conjunction_switch(self, stmts: List[IRStatement], start: int) -> Optional[Tuple[IRSwitch, int]]:
         """`if (idx(e) == K && e.p0 == c && idx(e.p1) == J) A else B` is the one-case switch it was
@@ -444,9 +449,22 @@ class IREnumSwitchOptimizer(TraversingIROptimizer):
         dispatches: Optional[Set[int]] = None,
     ) -> bool:
         """Follow tag definitions through joins; a write on one arm kills only that arm."""
+        # With no incoming tag, only paths to a definition can change the result.
+        # Include every parent of a shared continuation, not just the first one.
+        parents = self._parent_edges()
+        paths = set(definitions)
+        pending = list(definitions)
+        while pending:
+            for parent in parents.get(pending.pop(), ()):
+                if parent not in paths:
+                    paths.add(parent)
+                    pending.append(parent)
+
         memo: Dict[Tuple[int, bool], Tuple[bool, bool]] = {}
 
         def visit(node: IRStatement, live: bool) -> Tuple[bool, bool]:
+            if not live and id(node) not in paths:
+                return False, False
             key = (id(node), live)
             if key in memo:
                 return memo[key]
@@ -494,22 +512,26 @@ class IREnumSwitchOptimizer(TraversingIROptimizer):
 
         return visit(self.func.block, False)[1]
 
+    def _parent_edges(self) -> Dict[int, List[int]]:
+        if self._parents is None:
+            parents: Dict[int, List[int]] = {}
+            pending: List[IRStatement] = [self.func.block]
+            while pending:
+                node = pending.pop()
+                for child in node.get_children():
+                    if isinstance(child, (IRLocal, IRConst)):
+                        continue
+                    edges = parents.get(id(child))
+                    if edges is None:
+                        parents[id(child)] = [id(node)]
+                        pending.append(child)
+                    else:
+                        edges.append(id(node))
+            self._parents = parents
+        return self._parents
+
     def _private_block(self, block: IRBlock) -> bool:
-        seen: Set[int] = set()
-        incoming = 0
-
-        def visit(node: IRStatement) -> None:
-            nonlocal incoming
-            if id(node) in seen:
-                return
-            seen.add(id(node))
-            for child in node.get_children():
-                if child is block:
-                    incoming += 1
-                visit(child)
-
-        visit(self.func.block)
-        return incoming == 1
+        return len(self._parent_edges().get(id(block), ())) == 1
 
     def _literal_patterns(
         self, body: IRBlock, default: IRBlock, value: IRLocal, pattern: IREnumPattern
@@ -841,7 +863,8 @@ class IREnumSwitchOptimizer(TraversingIROptimizer):
         value: Optional[IRLocal] = None
         pattern: Optional[IREnumPattern] = None
         destinations: Set[str] = set()
-        for node in statements[start:]:
+        for position in range(start, len(statements)):
+            node = statements[position]
             if isinstance(node, IRAssign) and isinstance(node.target, IRLocal):
                 field = node.expr
             elif isinstance(node, IRReturn):
