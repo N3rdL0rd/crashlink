@@ -22,6 +22,22 @@ def test_candidate_keeps_bin_package_and_skips_unselected_native_method(tmp_path
     assert report["shared"] == []
 
 
+def test_method_includes_tail_after_outdented_callback(tmp_path):
+    method = """    public function run(): Void {
+        var cb = () -> {
+    if (a) {
+        trace("}"); // }
+    }
+    /* } */ test(~/}/);
+};
+        cb();
+    }"""
+    source = "class Demo {\n" + method + "\n    function other() {}\n}\n"
+    (tmp_path / "Demo.hx").write_text(source)
+    _, start, end = locations.index(tmp_path, {"Demo.run"})["Demo.run"]
+    assert source[start:end] == method
+
+
 def test_single_line_method_does_not_consume_following_block(tmp_path):
     (tmp_path / "Demo.hx").write_text(
         "class Demo {\n    public function run(): Void {}\n    var settings = {\n        id: 1\n    }\n}\n"

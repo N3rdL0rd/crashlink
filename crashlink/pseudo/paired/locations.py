@@ -7,6 +7,22 @@ from pathlib import Path
 
 from .skills import _QUOTED
 
+_BRACE = re.compile(_QUOTED.pattern + r"|//[^\n]*|/\*[\s\S]*?\*/|~/(?:\\.|[^/\\\n])*/|[{}]")
+
+
+def _method_end(body, header, limit):
+    # Lifted callbacks may close at the method's indentation. Start after
+    # the signature so structural parameter and return types don't count.
+    depth = 1
+    for token in _BRACE.finditer(body, header, limit):
+        if token[0] == "{":
+            depth += 1
+        elif token[0] == "}":
+            depth -= 1
+            if not depth:
+                return token.start()
+    return None
+
 
 def copy_project(base, destination):
     """Keep source packages named bin, but start with a clean build directory."""
@@ -58,7 +74,8 @@ def _methods(root, names, paths):
                 header = body.find("\n", m.end(), b)
                 if header < 0 or not body[m.end() : header].rstrip().endswith("{"):
                     raise ValueError(("Method boundary", n))
-                u = end.search(body, header, b)
+                close = _method_end(body, header, b)
+                u = end.match(body, close - 4, b) if close is not None else None
                 if not u or method.search(body, header, u.start()):
                     raise ValueError(("Method boundary", n))
                 if n in seen:
