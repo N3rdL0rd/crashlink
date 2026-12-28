@@ -291,9 +291,9 @@ class IRMentionIndex:
                 at += 1
         return best
 
-    def read_outside(self, block: IRBlock, local: IRLocal, aliases: Any) -> bool:
-        """Whether a read of `local`'s storage happens anywhere but inside `block`."""
-        info = self._nodes.get(id(block))
+    def read_outside(self, node: IRStatement, local: IRLocal, aliases: Any) -> bool:
+        """Whether a read of `local`'s storage happens outside `node`'s subtree."""
+        info = self._nodes.get(id(node))
         inside = (info[2], info[3]) if info is not None else (0, 0)
         before = self._first(local, 0, inside[0], aliases, True)
         return (
@@ -880,6 +880,10 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
         self._user_variable_names: Set[str] = set()
         self._user_reg_indices: Set[int] = set()
         self._outer_loop_of_block: Optional[Dict[int, Optional[IRStatement]]] = None
+        self._indexed_loop: Optional[IRStatement] = None
+        self._loop_reads: Optional[IRMentionIndex] = None
+        self._moved_names: Set[str] = set()
+        self._moved_regs: Set[Tuple[int, Optional[int]]] = set()
         self._mentions: Optional[IRMentionIndex] = None
         self._try_blocks: Optional[Set[int]] = None
         if self.func.func.has_debug and self.func.func.assigns:
@@ -892,6 +896,17 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                         self._user_reg_indices.add(op.df["dst"].value)
                     except KeyError:
                         pass
+
+    def optimize(self) -> None:
+        super().optimize()
+        # IRFunction retains its optimizers, but their indexes describe only this pass.
+        self._loop_reads = None
+        self._indexed_loop = None
+        self._moved_names.clear()
+        self._moved_regs.clear()
+        self._outer_loop_of_block = None
+        self._mentions = None
+        self._try_blocks = None
 
     def _handler_blocks(self) -> Set[int]:
         """The bodies of try statements and their handlers: the blocks whose last values are the
@@ -1135,9 +1150,22 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
             pending.extend(node.get_children())
         return False
 
-    def _read_elsewhere_in_loop(self, block: IRBlock, local: IRLocal, skip: Tuple[IRStatement, ...]) -> bool:
-        """Whether `local` is read, outside the statements in `skip`, anywhere in the outermost
-        loop that contains `block` (false when `block` is not inside a loop)."""
+    def _record_moved_reads(self, expr: IRExpression) -> None:
+        """Only operands of moved expressions can acquire reads outside their original spans."""
+        pending: List[IRStatement] = [expr]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, IRLocal):
+                self._moved_names.add(node.name)
+                if node.reg_idx is not None:
+                    self._moved_regs.add((node.reg_idx, node.web))
+            else:
+                pending.extend(node.get_children())
+
+    def _read_elsewhere_in_loop(
+        self, block: IRBlock, local: IRLocal, definition: IRAssign, consumer: IRAssign
+    ) -> bool:
+        """Whether the outermost enclosing loop reads `local` outside this assignment pair."""
         loops = (IRWhileLoop, IRPrimitiveLoop, IRForEachLoop, IRIntRangeLoop)
 
         def find(node: IRStatement, enclosing: Optional[IRStatement]) -> Optional[IRStatement]:
@@ -1171,16 +1199,26 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
         if loop is None:
             return False
 
-        # Only locals compare structurally; every other node is skipped by identity.
-        skip_ids = {id(s) for s in skip}
-        skip_locals = [s for s in skip if isinstance(s, IRLocal)]
+        # This pass drops assignments and substitutes their operands. For storage that
+        # hasn't moved, the original reads are an upper bound. A possible hit still
+        # needs the live tree: a previous inline may have removed that read.
+        if self._indexed_loop is not loop or self._loop_reads is None:
+            self._indexed_loop = loop
+            self._loop_reads = IRMentionIndex(loop)
+            self._moved_names.clear()
+            self._moved_regs.clear()
+        if (
+            not self._loop_reads.unreliable
+            and local.name not in self._moved_names
+            and (local.reg_idx is None or (local.reg_idx, local.web) not in self._moved_regs)
+            and not self._loop_reads.read_outside(consumer, local, _ScopedLocalLifetime.aliases)
+        ):
+            return False
 
         def reads(node: IRStatement) -> bool:
-            if id(node) in skip_ids:
+            if node is definition or node is consumer:
                 return False
             if isinstance(node, IRLocal):
-                if skip_locals and any(node == s for s in skip_locals):
-                    return False
                 return node == local or node.same_register(local)
             if isinstance(node, IRAssign):
                 if isinstance(node.target, (IRField, IRArrayAccess)) and self._expr_contains_local(
@@ -1441,6 +1479,10 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                         and isinstance(next_stmt.expr, IRExpression)
                     ):
                         assign_next_stmt: IRAssign = next_stmt
+                        if not self._expr_contains_local(assign_next_stmt.expr, assigned_local):
+                            new_statements.append(current_stmt)
+                            i += 1
+                            continue
                         # If the assigned local is read later, inlining it away here
                         # would disconnect that later use from its definition. Keep
                         # the original assignment when the expression is safe to
@@ -1474,7 +1516,7 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                         # keeps the assignment alive (`i = i + 1` feeding `j = i - 1`).
                         if isinstance(assigned_local, IRLocal) and not used_outside:
                             used_outside = self._read_elsewhere_in_loop(
-                                block, assigned_local, (current_stmt, assign_next_stmt)
+                                block, assigned_local, current_stmt, assign_next_stmt
                             )
                         # A block hands its values on: a try body leaves its result in the local for
                         # the code after the try.
@@ -1581,6 +1623,9 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                 new_statements.append(current_stmt)
                 i += 1
             else:
+                if self._loop_reads is not None:
+                    assert isinstance(current_stmt, IRAssign)
+                    self._record_moved_reads(current_stmt.expr)
                 changed = True
 
         block.statements = new_statements
@@ -1804,6 +1849,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         # inline-function calls, ...) match the unfolded shapes.
         self.final = final
         self._census: Optional[_ReadCensus] = None
+        self._cached_function_size = 0
 
         # --- NEW: Pre-calculate the set of all user-named variables ---
         self._user_variable_names: Set[str] = set()
@@ -2301,9 +2347,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             self._census = None
             return
         census[moved.target] = census.get(moved.target, 0) - 1
-        self._census_leaves_slot(statements, i, census)  # the definition leaves the tree...
-        if isinstance(moved.expr, IRExpression):
-            self._census_expr(moved.expr, census)  # ...and its expression turns up in the use
+        # Moving a local definition's RHS into its sole use leaves its operand counts unchanged.
         if new_statements:
             self._census_statement(new_statements[-1], census, 1, "direct")
 
@@ -2312,16 +2356,10 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
         one takes its slot, so it then stands twice in the old list."""
         census = self._census
         if census is not None and new_statements:
-            self._census_leaves_slot(statements, i, census)
+            # The dropped slot is always a local assignment; it owns no nested blocks.
+            self._census_own(statements[i], census, -1)
             self._census_statement(new_statements[-1], census, 1, "direct")
         return self._resume_after_drop(statements, new_statements, i)
-
-    def _census_leaves_slot(self, statements: List[IRStatement], i: int, census: Dict[IRLocal, int]) -> None:
-        """`statements[i]` is about to be replaced. A statement that also stands in another slot
-        shares its blocks with that one, and only loses its own expressions."""
-        gone = statements[i]
-        elsewhere = any(other is gone for k, other in enumerate(statements) if k != i)
-        self._census_statement(gone, census, -1, "direct" if elsewhere else "all")
 
     def _census_rebuilt(self, old: List[IRStatement], new: List[IRStatement]) -> None:
         """A block's statement list was replaced by the one built from it."""
@@ -2994,6 +3032,10 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             return False
         if isinstance(define.expr, IRLocal):
             return False
+        # Keep the first size measurement at the original proof site: this pass shrinks
+        # the tree. Once over the limit, don't scan the suffix for every other candidate.
+        if self._cached_function_size > _WHOLE_FUNCTION_SCAN_LIMIT:
+            return False
         # A value computed from a local this block also writes (a loop counter and its increment) is
         # a snapshot: moving it past the write needs the compensation that counted-loop recovery
         # does not expect. A plain write before the definition (`s = f(); t = s.g()`) is harmless: the
@@ -3016,16 +3058,15 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                 and (position > def_index or counts)
             ):
                 return False
-        if not lifetime.dead_in(statements[def_index + 2 :], temp):
+        if not lifetime.dead_in(_Continuation.after(statements, def_index + 2), temp):
             return False
-        if self._function_size() > _WHOLE_FUNCTION_SCAN_LIMIT:
-            return False  # the whole-function scan below runs once per temp: too costly for huge functions
-        return not lifetime.reads(self.func.block, temp)
+        return self._function_size() <= _WHOLE_FUNCTION_SCAN_LIMIT and not lifetime.reads(
+            self.func.block, temp
+        )
 
     def _function_size(self) -> int:
-        size = getattr(self, "_cached_function_size", None)
-        if size is None:
-            size = 0
+        size = self._cached_function_size
+        if not size:
             stack: List[IRStatement] = [self.func.block]
             while stack:
                 node = stack.pop()
@@ -3038,6 +3079,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
 
     def optimize(self) -> None:
         self._census = None
+        self._cached_function_size = 0
         super().optimize()
 
     def visit_block(self, block: IRBlock) -> None:

@@ -243,6 +243,28 @@ def test_condition_inliner_preserves_self_referential_assignment_value(next_targ
     assert after[next_target] == before[next_target]
 
 
+@pytest.mark.parametrize("same_web", [True, False])
+def test_loop_condition_sees_next_iteration_value_through_register_alias(same_web):
+    code = Bytecode.create_empty()
+    flag = IRLocal("flag", tIndex(3), code, reg_idx=1)
+    temp = IRLocal("var1", tIndex(3), code, reg_idx=1)
+    flag.web = 1
+    temp.web = 1 if same_web else 2
+    result = IRLocal("result", tIndex(3), code, reg_idx=2)
+    stop = IRConst(code, IRConst.ConstType.BOOL, value=False)
+    body = IRBlock(code)
+    update = IRAssign(code, temp, stop)
+    use = IRAssign(code, result, temp)
+    body.statements = [update, use]
+    function = _function(code, [IRWhileLoop(code, flag, body)])
+
+    IRConditionInliner(function).optimize()
+
+    # Removing the write to the condition register would make the loop run forever.
+    assert (update in body.statements) == same_web
+    assert use.expr is stop
+
+
 def test_sequential_folding_does_not_delay_throwing_read_past_call():
     code = Bytecode.create_empty()
     temp = IRLocal("var0", tIndex(1), code)
