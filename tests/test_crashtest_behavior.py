@@ -14,6 +14,7 @@ from crashtest.behavior import (
     execute,
     normalize_positions,
     resolve_hl_runtime,
+    strip_runtime_banner,
 )
 
 
@@ -154,6 +155,14 @@ def test_same_named_external_fixture_is_not_exempt(toolchain, tmp_path, monkeypa
     assert result.behavioral_comparison is not None
     assert not result.behavioral_comparison.passed
     assert result.behavioral_comparison.exemption_reason is None
+
+
+def test_loader_noise_does_not_hide_program_output():
+    banner = "[hlmod] Bytecode SHA256: " + "1" * 64 + "\n"
+    banner += "[hlmod] Start bytecode read.\n[hlmod] Code read took 1.200000 ms.\n"
+    output = "[hlmod] application data\r\npayload\x0b\n"
+    assert strip_runtime_banner(banner + output) == output
+    assert normalize_positions(output, "Main") == output
 
 
 def test_position_normalization_keeps_everything_but_layout():

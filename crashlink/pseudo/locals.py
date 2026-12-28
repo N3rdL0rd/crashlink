@@ -7,7 +7,7 @@ from __future__ import annotations
 import threading
 from contextlib import contextmanager
 import re
-from typing import Optional, List, Set, Dict, FrozenSet, Tuple, Union, Iterator, Any
+from typing import Optional, List, Set, Dict, FrozenSet, Tuple, Union, Iterator, Any, Iterable
 from .doc import mark
 from .symbols import SymbolRef
 from ..core import Bytecode, Obj, Function, Type, is_static_name, gIndex
@@ -316,21 +316,16 @@ def _count_local_reads_and_writes(root: IRStatement, name: str) -> Tuple[int, in
 
     def walk(s: Optional[IRStatement]) -> None:
         nonlocal reads, writes
+        if isinstance(s, IRLocal):
+            if s.name == name:
+                reads += 1
+            return
         if s is None or id(s) in seen:
             return
         seen.add(id(s))
         if isinstance(s, IRAssign) and isinstance(s.target, IRLocal) and s.target.name == name:
             writes += 1
             walk(s.expr)
-            return
-        if isinstance(s, IRLocal) and s.name == name:
-            reads += 1
-        # IRArithmetic doesn't expose left/right via get_children (several
-        # passes rely on that to avoid auto-recursing into operands), so walk
-        # them explicitly here instead.
-        if isinstance(s, IRArithmetic):
-            walk(s.left)
-            walk(s.right)
             return
         for child in s.get_children():
             if isinstance(child, IRBlock):
@@ -351,6 +346,11 @@ def _read_write_counts(root: IRStatement) -> Dict[str, Tuple[int, int]]:
     pending: List[Optional[IRStatement]] = [root]
     while pending:
         s = pending.pop()
+        # Each incoming edge to an interned local is a read. Deduplicating
+        # the leaf turns repeated guards into a single substitution site.
+        if isinstance(s, IRLocal):
+            reads[s.name] = reads.get(s.name, 0) + 1
+            continue
         if s is None or id(s) in seen:
             continue
         seen.add(id(s))
@@ -358,8 +358,6 @@ def _read_write_counts(root: IRStatement) -> Dict[str, Tuple[int, int]]:
             writes[s.target.name] = writes.get(s.target.name, 0) + 1
             pending.append(s.expr)
             continue
-        if isinstance(s, IRLocal):
-            reads[s.name] = reads.get(s.name, 0) + 1
         if isinstance(s, IRArithmetic):
             pending.extend((s.left, s.right))
             continue
@@ -558,6 +556,84 @@ def _param_def(param: str, ir_function: IRFunction) -> str:
     return name[:at] + _local_def(bare, ir_function) + name[at + len(bare) :] + colon + rest
 
 
+def _nested_join_declaration(name: str, block: IRBlock) -> Optional[IRConditional]:
+    """Locate a nested null test defining a temporary in both arms.
+
+    Keep the temporary inside its original branch. Hoisting it to function
+    scope can reserve a register across unrelated sibling arms in genhl.
+    """
+
+    def touches(stmt: IRStatement) -> bool:
+        return _contains_local_name(name, stmt) or _find_assignment_recursive(name, stmt) is not None
+
+    root = block
+    while True:
+        uses = [stmt for stmt in block.statements if touches(stmt)]
+        if not uses:
+            return None
+        head = uses[0]
+        if len(uses) == 1:
+            if not isinstance(head, (IRConditional, IRSwitch)):
+                return None
+            children = [child for child in head.get_children() if child is not None and touches(child)]
+            if len(children) != 1 or not isinstance(children[0], IRBlock):
+                return None
+            block = children[0]
+            continue
+        if block is root or not isinstance(head, IRConditional) or len(uses) != 2:
+            return None
+        if not isinstance(uses[1], IRAssign) or _find_assignment_recursive(name, uses[1]) is not None:
+            return None
+        guard = head.condition
+        if not isinstance(guard, IRBoolExpr) or guard.op not in (
+            IRBoolExpr.CompareType.NULL,
+            IRBoolExpr.CompareType.NOT_NULL,
+        ):
+            return None
+        if touches(guard):
+            return None
+        for arm in (head.true_block, head.false_block):
+            if not arm or not arm.statements or _contains_local_name(name, arm):
+                return None
+            last = arm.statements[-1]
+            if (
+                not isinstance(last, IRAssign)
+                or not isinstance(last.target, IRLocal)
+                or last.target.name != name
+            ):
+                return None
+            if any(touches(stmt) for stmt in arm.statements[:-1]):
+                return None
+        return head
+
+
+def _switch_float_definition(name: str, block: IRBlock) -> Optional[IRAssign]:
+    """Place a compiler float temporary at its first write inside a single case."""
+
+    def touches(stmt: IRStatement) -> bool:
+        return _contains_local_name(name, stmt) or _find_assignment_recursive(name, stmt) is not None
+
+    in_case = False
+    while True:
+        uses = [stmt for stmt in block.statements if touches(stmt)]
+        if not uses:
+            return None
+        head = uses[0]
+        if in_case and isinstance(head, IRAssign):
+            if _find_defining_assignment(name, block) is head and isinstance(
+                head.expr, (IRArrayAccess, IRArithmetic)
+            ):
+                return head
+            return None
+        if len(uses) != 1 or not isinstance(head, (IRConditional, IRSwitch)):
+            return None
+        in_case |= isinstance(head, IRSwitch)
+        branches = [child for child in head.get_children() if child is not None and touches(child)]
+        if len(branches) != 1 or not isinstance(branches[0], IRBlock):
+            return None
+        block = branches[0]
+
+
 def _plan_declarations(
     ir_func: IRFunction,
     local_types: Dict[str, str],
@@ -566,10 +642,13 @@ def _plan_declarations(
     foreach_elem_names: Set[str],
     inline_declarations: Dict[IRStatement, Tuple[str, str]],
     output_lines: List[str],
+    sunk_declarations: Optional[Dict[IRStatement, List[Tuple[str, str, Optional[str]]]]] = None,
 ) -> None:
     """Decide where each local is declared: inline at its defining statement (recorded in
-    `inline_declarations`) or up front (appended to `output_lines`)."""
+    `inline_declarations`), sunk to first use (`sunk_declarations`), or up front
+    (appended to `output_lines`)."""
     dead_temps = _dead_pure_temps(ir_func.block)
+    sunk_scopes: Optional[Dict[int, _SunkScope]] = None
     for local_name in local_types:
         if local_name in dead_temps:
             continue  # never read, and every write is pure: no declaration is observable
@@ -602,6 +681,20 @@ def _plan_declarations(
         inner_stmt = (
             _find_inner_defining_assignment(local_name, ir_func.block) if assigned_before_use else None
         )
+        if (
+            inner_stmt is None
+            and assigned_before_use
+            and type_str == "Int"
+            and re.fullmatch(r"var[0-9]+", local_name)
+        ):
+            inner_stmt = _nested_offset(local_name, ir_func.block)
+        if (
+            inner_stmt is None
+            and assigned_before_use
+            and type_str == "Float"
+            and re.fullmatch(r"var[0-9]+", local_name)
+        ):
+            inner_stmt = _switch_float_definition(local_name, ir_func.block)
         if inner_stmt is not None:
             inline_declarations[inner_stmt] = (local_name, type_str)
             continue
@@ -615,8 +708,25 @@ def _plan_declarations(
         # written there is initialised even when proven assigned: the value is never observed.
         # Elsewhere a proven variable stays uninitialised, as recompiling it must give the same code.
         in_try = _assigned_in_try(local_name, ir_func.block)
+        if (
+            assigned_before_use
+            and not in_try
+            and type_str in ("Float", "Int")
+            and re.fullmatch(r"var[0-9]+", local_name)
+        ):
+            join = _nested_join_declaration(local_name, ir_func.block)
+            if join is not None and join not in inline_declarations:
+                inline_declarations[join] = (local_name, type_str)
+                continue
         if assigned_before_use and not in_try:
-            output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str};")
+            if sunk_declarations is not None:
+                # Defer: the renderer places the declaration just before the
+                # first statement that mentions the local (see _sunk_declarations).
+                if sunk_scopes is None:
+                    sunk_scopes = _sunk_scopes(ir_func.block)
+                _sunk_declaration(ir_func.block, local_name, type_str, None, sunk_declarations, sunk_scopes)
+            else:
+                output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str};")
             continue
         default_init = {
             "Int": "0",
@@ -633,7 +743,20 @@ def _plan_declarations(
             nullable = "<" in type_str or "->" in type_str or type_str.startswith(("{", "("))
             default_init = "null" if nullable else "cast null"
         init = f" = {default_init}" if default_init is not None else ""
-        output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str}{init};")
+        if sunk_declarations is not None:
+            if sunk_scopes is None:
+                sunk_scopes = _sunk_scopes(ir_func.block)
+            # Store the bare initialiser; the renderer writes ` = init` itself.
+            _sunk_declaration(
+                ir_func.block,
+                local_name,
+                type_str,
+                default_init,
+                sunk_declarations,
+                sunk_scopes,
+            )
+        else:
+            output_lines.append(f"    var {_local_def(local_name, ir_func)}: {type_str}{init};")
 
 
 def _assigned_in_try(local_name: str, stmt: IRStatement) -> bool:
@@ -925,6 +1048,41 @@ def _find_defining_assignment(local_name: str, block: IRBlock) -> Optional[Union
     return None
 
 
+def _nested_offset(name: str, block: IRBlock) -> Optional[IRAssign]:
+    """Keep an integer offset at its definition when confined to nested ifs.
+    Hoisting it can force an extra Mov between the bounds and array reads.
+    """
+
+    def touches(node: IRStatement) -> bool:
+        return _contains_local_name(name, node) or _find_assignment_recursive(name, node) is not None
+
+    while True:
+        uses = [stmt for stmt in block.statements if touches(stmt)]
+        if len(uses) != 1 or not isinstance(uses[0], IRConditional):
+            return None
+        branch = uses[0]
+        if _contains_local_name(name, branch.condition):
+            return None
+        arms = [arm for arm in (branch.true_block, branch.false_block) if arm is not None and touches(arm)]
+        if len(arms) != 1:
+            return None
+        block = arms[0]
+        definition = _find_defining_assignment(name, block)
+        if definition is None:
+            continue
+        if not isinstance(definition, IRAssign) or not isinstance(definition.expr, IRArithmetic):
+            return None
+        expr = definition.expr
+        if (
+            expr.op in (IRArithmetic.ArithmeticType.ADD, IRArithmetic.ArithmeticType.SUB)
+            and isinstance(expr.left, IRLocal)
+            and isinstance(expr.right, IRConst)
+            and expr.right.const_type == IRConst.ConstType.INT
+        ):
+            return definition
+        return None
+
+
 def _find_inner_defining_assignment(local_name: str, block: IRBlock) -> Optional[Union[IRAssign, IRSwitch]]:
     """If `local_name` is only used inside a single sub-block of a single top-level
     compound statement, return the first assignment to it in that sub-block.
@@ -1081,7 +1239,7 @@ def _read_names(stmt: Optional[IRStatement], memo: Dict[int, FrozenSet[str]]) ->
         found = frozenset((stmt.name,))
         memo[key] = found
         return found
-    parts: List[Optional[IRStatement]]
+    parts: Iterable[Optional[IRStatement]]
     if isinstance(stmt, (IRArithmetic, IRBoolExpr)):
         parts = [stmt.left, stmt.right]
     elif isinstance(stmt, IRCall):
@@ -1097,20 +1255,20 @@ def _read_names(stmt: Optional[IRStatement], memo: Dict[int, FrozenSet[str]]) ->
     elif isinstance(stmt, IRRefSet):
         parts = [stmt.ref, stmt.value]
     elif isinstance(stmt, IREnumConstruct):
-        parts = list(stmt.args)
+        parts = stmt.args
     elif isinstance(stmt, (IREnumIndex, IREnumField)):
         parts = [stmt.value]
     elif isinstance(stmt, IRNew):
-        parts = list(stmt.constructor_args)
+        parts = stmt.constructor_args
     elif isinstance(stmt, IRTrace):
-        parts = [stmt.msg]
+        parts = stmt.get_children()
     elif isinstance(stmt, IRReturn):
         parts = [stmt.value]
     elif isinstance(stmt, IRAssign):
         # A local target is a write; a field/array target reads its receiver/index.
         parts = [stmt.expr] if isinstance(stmt.target, IRLocal) else [stmt.expr, stmt.target]
     elif isinstance(stmt, IRBlock):
-        parts = list(stmt.statements)
+        parts = stmt.statements
     elif isinstance(stmt, IRConditional):
         parts = [stmt.condition, stmt.true_block, stmt.false_block]
     elif isinstance(stmt, (IRWhileLoop, IRPrimitiveLoop)):
@@ -1125,7 +1283,7 @@ def _read_names(stmt: Optional[IRStatement], memo: Dict[int, FrozenSet[str]]) ->
             stmt.catch_local,
         ]
     else:
-        parts = list(stmt.get_children())
+        parts = stmt.get_children()
     names: Set[str] = set()
     for part in parts:
         names |= _read_names(part, memo)
@@ -1187,7 +1345,7 @@ def _contains_local_name_walk(local_name: str, stmt: IRStatement) -> bool:
     if isinstance(stmt, IRNew):
         return any(_contains_local_name_walk(local_name, arg) for arg in stmt.constructor_args)
     if isinstance(stmt, IRTrace):
-        return _contains_local_name_walk(local_name, stmt.msg)
+        return any(_contains_local_name_walk(local_name, arg) for arg in stmt.get_children())
     if isinstance(stmt, IRReturn):
         return stmt.value is not None and _contains_local_name_walk(local_name, stmt.value)
     if isinstance(stmt, IRAssign):
@@ -1682,3 +1840,260 @@ def _tag_map_allocations(root: IRStatement, code: Bytecode, findex: int, locals_
             visit(child)
 
     visit(root)
+
+
+# --- sunk local declarations -------------------------------------------------
+#
+# Haxe allocates a register where the source declares the local, so a declaration
+# hoisted to the top of the method shifts every later register away from the
+# original. `_plan_declarations` therefore hands each local that cannot be
+# declared inline to `_sunk_declaration`, which places the `var` just before the
+# first statement that mentions it, inside the smallest braced scope holding all
+# of its uses (never inside a `switch` body, which shares one scope across its
+# cases). The result is consumed by `_generate_statements` through
+# `sunk_declarations`: IRStatement -> [(name, type_str, init), ...].
+
+
+def _sunk_declaration(
+    root: IRBlock,
+    local_name: str,
+    type_str: str,
+    init: Optional[str],
+    out: Dict[IRStatement, List[Tuple[str, str, Optional[str]]]],
+    scopes: Optional[Dict[int, _SunkScope]] = None,
+) -> None:
+    """Record `local_name`'s declaration for emission before its first use."""
+    target = _sunk_declaration_target(root, local_name, scopes, initialized=init is not None)
+    out.setdefault(target, []).append((local_name, type_str, init))
+
+
+def _sunk_declaration_target(
+    root: IRBlock,
+    local_name: str,
+    scopes: Optional[Dict[int, _SunkScope]] = None,
+    *,
+    initialized: bool = False,
+) -> IRStatement:
+    """The statement before which `var local_name;` must be emitted.
+
+    Returns the statement (a direct child of some rendered scope) whose subtree
+    first mentions the local, chosen so the declaration lands in the smallest
+    braced scope containing every use. Falls back to `root`'s first statement
+    when no mention is found (an unused declaration is then emitted at the top,
+    preserving the previous behaviour).
+    """
+    if scopes is None:
+        scopes = _sunk_scopes(root)
+    mentions = _sunk_mentions(root, local_name, scopes, initialized)
+    if not mentions:
+        return root.statements[0] if root.statements else root
+    # Innermost scope of each mention, then their lowest common ancestor.
+    common = _sunk_common_scope([scope for _, scope in mentions])
+    # The statement in `common` whose subtree holds a mention: the first one.
+    for stmt in common.block.statements:
+        if _sunk_subtree_mentions(stmt, local_name):
+            return stmt
+    return common.block.statements[0] if common.block.statements else root
+
+
+def _sunk_scopes(root: IRBlock) -> Dict[int, _SunkScope]:
+    """Every braced scope in the function, keyed by id() of its IRBlock.
+
+    A scope is an IRBlock whose statements render inside `{ }`. IRBlocks and
+    switch case/default blocks render without their own braces and are
+    transparent: their statements belong to the enclosing scope.
+    """
+    scopes: Dict[int, _SunkScope] = {}
+
+    def register(block: IRBlock, parent: Optional[_SunkScope]) -> _SunkScope:
+        scope = _SunkScope(block, parent)
+        scopes[id(block)] = scope
+        return scope
+
+    def visit_stmts(stmts: List[IRStatement], scope: _SunkScope) -> None:
+        for stmt in stmts:
+            for child, is_scope in _sunk_child_scopes(stmt):
+                if is_scope:
+                    visit_stmts(child.statements, register(child, scope))
+                else:
+                    # Transparent container: same scope, but a *braced* scope may
+                    # still hide inside it (e.g. an `if` inside a switch case).
+                    visit_transparent(child, scope)
+
+    def visit_transparent(block: IRBlock, scope: _SunkScope) -> None:
+        visit_stmts(block.statements, scope)
+
+    root_scope = register(root, None)
+    visit_stmts(root.statements, root_scope)
+    return scopes
+
+
+def _sunk_child_scopes(stmt: IRStatement) -> List[Tuple[IRBlock, bool]]:
+    """(block, is_braced_scope) pairs a statement introduces.
+
+    `is_scope` False marks containers rendered without braces (IRBlock), whose
+    statements stay in the enclosing scope. Switch cases are *not* scopes: every
+    arm shares the switch's scope, so their mentions are attributed to the
+    switch statement itself (the declaration goes before the `switch`).
+    """
+    if isinstance(stmt, IRBlock):
+        return [(stmt, False)]
+    if isinstance(stmt, IRConditional):
+        out: List[Tuple[IRBlock, bool]] = []
+        true_stmts = stmt.true_block.statements if stmt.true_block else []
+        # The renderer drops the `else` when the true branch always exits, and
+        # renders the false statements at the *enclosing* level in that case —
+        # so the false block is only a scope when it stays inside `else { }`.
+        ends_cf = bool(true_stmts) and isinstance(true_stmts[-1], (IRBreak, IRContinue, IRReturn))
+        if stmt.true_block is not None:
+            out.append((stmt.true_block, True))
+        if stmt.false_block is not None and (not true_stmts or not ends_cf):
+            out.append((stmt.false_block, True))
+        elif stmt.false_block is not None:
+            out.append((stmt.false_block, False))
+        return out
+    if isinstance(stmt, (IRWhileLoop, IRForEachLoop, IRIntRangeLoop)):
+        return [(stmt.body, True)]
+    if isinstance(stmt, IRPrimitiveLoop):
+        return [(stmt.condition, True), (stmt.body, True)]
+    if isinstance(stmt, IRTryCatch):
+        out = [(stmt.try_block, True), (stmt.catch_block, True)]
+        out.extend((block, True) for _, block in stmt.extra_catches)
+        return out
+    if isinstance(stmt, IRSwitch):
+        # Case/default blocks share the switch's scope; attribute their mentions
+        # to the switch statement by treating them as transparent containers.
+        out = []
+        for block in stmt.cases.values():
+            out.append((block, False))
+        if stmt.default is not None:
+            out.append((stmt.default, False))
+        return out
+    return []
+
+
+class _SunkScope:
+    """One braced scope: the IRBlock whose statements render inside `{ }`.
+
+    `parent` is None only for the function body itself."""
+
+    __slots__ = ("block", "parent")
+
+    def __init__(self, block: IRBlock, parent: Optional["_SunkScope"]):
+        self.block = block
+        self.parent = parent
+
+
+def _sunk_mentions(
+    root: IRBlock, local_name: str, scopes: Dict[int, _SunkScope], initialized: bool
+) -> List[Tuple[int, _SunkScope]]:
+    """(id(stmt), scope) for each statement that mentions `local_name`, where
+    `scope` is the innermost braced scope containing that mention."""
+    found: List[Tuple[int, _SunkScope]] = []
+
+    def visit_stmt(stmt: IRStatement, scope: _SunkScope) -> None:
+        if initialized and isinstance(stmt, (IRWhileLoop, IRForEachLoop, IRIntRangeLoop, IRPrimitiveLoop)):
+            # A default initializes the local once. Moving it inside the loop
+            # would reset a value carried from the previous iteration.
+            if _sunk_subtree_mentions(stmt, local_name):
+                found.append((id(stmt), scope))
+            return
+        if _sunk_header_mentions(stmt, local_name):
+            found.append((id(stmt), scope))
+        for child, is_scope in _sunk_child_scopes(stmt):
+            if is_scope:
+                child_scope = scopes.get(id(child))
+                if child_scope is not None:
+                    for sub in child.statements:
+                        visit_stmt(sub, child_scope)
+            else:
+                # Transparent: the child's statements live in `scope`.
+                for sub in child.statements:
+                    visit_stmt(sub, scope)
+
+    root_scope = scopes.get(id(root))
+    assert root_scope is not None
+    for stmt in root.statements:
+        visit_stmt(stmt, root_scope)
+    return found
+
+
+def _sunk_header_mentions(stmt: IRStatement, local_name: str) -> bool:
+    """Whether `stmt` mentions `local_name` outside any nested braced scope —
+    i.e. in its own expressions (condition, operands, call args, assignment
+    value) but not inside a child block's statements."""
+    found = False
+
+    def walk(node: IRStatement) -> None:
+        nonlocal found
+        if found:
+            return
+        if isinstance(node, IRLocal):
+            if node.name == local_name:
+                found = True
+            return
+        if isinstance(node, IRBlock):
+            return  # nested scope: handled by the scope walk, not a header mention
+        for child in node.get_children():
+            walk(child)
+
+    walk(stmt)
+    if (
+        not found
+        and isinstance(stmt, IRWhileLoop)
+        and isinstance(stmt.condition, IRBoolExpr)
+        and stmt.condition.op == IRBoolExpr.CompareType.TRUE
+    ):
+        # The renderer can turn a trailing break test (or continue test
+        # followed by break) into `} while (test);`, outside the body.
+        body = stmt.body.statements
+        end = len(body) - 1
+        if end >= 0 and isinstance(body[end], IRBreak):
+            end -= 1
+        if end >= 0 and isinstance(tail := body[end], IRConditional):
+            walk(tail.condition)
+    return found
+
+
+def _sunk_subtree_mentions(stmt: IRStatement, local_name: str) -> bool:
+    """Whether `stmt`'s whole subtree (including nested scopes) mentions the
+    local — used to pick the first statement of the common scope."""
+    found = False
+
+    def walk(node: IRStatement) -> None:
+        nonlocal found
+        if found:
+            return
+        if isinstance(node, IRLocal):
+            if node.name == local_name:
+                found = True
+            return
+        for child in node.get_children():
+            walk(child)
+
+    walk(stmt)
+    return found
+
+
+def _sunk_common_scope(scope_list: List[_SunkScope]) -> _SunkScope:
+    """The deepest scope that is an ancestor of (or equal to) every scope in
+    `scope_list`."""
+
+    # Ancestor chain of the first scope, root last.
+    def chain(scope: _SunkScope) -> List[_SunkScope]:
+        out = []
+        current: Optional[_SunkScope] = scope
+        while current is not None:
+            out.append(current)
+            current = current.parent
+        return out
+
+    first = chain(scope_list[0])
+    common = first[0]
+    for scope in scope_list[1:]:
+        ancestors = set(chain(scope))
+        # Walk up from `common` until it is an ancestor of `scope`.
+        while common not in ancestors:
+            assert common.parent is not None
+            common = common.parent
+    return common

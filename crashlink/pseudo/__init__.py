@@ -265,6 +265,7 @@ from .classes import (
 from .api import (
     pseudo as pseudo,
     pseudo_oplines as pseudo_oplines,
+    function_pseudo as function_pseudo,
     _pseudo_wrapped as _pseudo_wrapped,
     pseudo_spans as pseudo_spans,
     decompile_file as decompile_file,

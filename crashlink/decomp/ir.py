@@ -444,6 +444,8 @@ class IRTypeKind(IRExpression):
 class IRAssign(IRStatement):
     """Assignment of an expression result to a target (local variable, field, etc.)"""
 
+    _loop_bound_copy: bool = False
+
     def __init__(self, code: Bytecode, target: IRExpression, expr: IRExpression):
         super().__init__(code)
         is_global_target = isinstance(target, IRConst) and target.const_type == IRConst.ConstType.GLOBAL_OBJ
@@ -452,6 +454,8 @@ class IRAssign(IRStatement):
                 f"Invalid target for IRAssign: {type(target).__name__}. "
                 "Must be IRLocal, IRField, IRArrayAccess, IREnumField, or a GLOBAL_OBJ IRConst (SetGlobal)."
             )
+        # Keep render-time constant substitution from undoing guard recovery.
+        self._keep_guard_input: bool = False
         self.target = target
         self.expr = expr
 
@@ -511,8 +515,17 @@ class IRPostIncrement(IRExpression):
         return f"<IRPostIncrement: {self.target}{'++' if self.delta > 0 else '--'}>"
 
 
+class IRPreIncrement(IRPostIncrement):
+    """`++target` / `--target` used as a value: it bumps the field first and yields the new value."""
+
+    def __repr__(self) -> str:
+        return f"<IRPreIncrement: {'++' if self.delta > 0 else '--'}{self.target}>"
+
+
 class IRCall(IRExpression):
     """Function call expression"""
+
+    typed_null_args: frozenset[int] = frozenset()
 
     class CallType(_Enum):
         FUNC = "func"
@@ -1164,6 +1177,11 @@ class IRField(IRExpression):
         # Set when this field access is a method closure lifted from a
         # VirtualClosure opcode; see IRFunction._lift_ops_into_block.
         self.virtual_dispatch_fun: Optional["Function"] = None
+        # For a CallMethod/CallThis target: the function the method-table slot
+        # resolves to. Its declaring class is the receiver type that keeps the
+        # call virtual on recompile (a subclass-typed receiver would devirtualise
+        # a method the subclass does not override into a direct Call).
+        self.call_method_fun: Optional["Function"] = None
         # Set for a DynGet/DynSet: the compiler saw the receiver as Dynamic, whatever type its
         # register has (`var d:Dynamic = this` reads through `this` itself).
         self.dynamic = False
@@ -1191,6 +1209,10 @@ class IRBoundClosure(IRExpression):
         # The values of an anonymous capture context this closure was bound to, once the
         # renderer has taken the context apart (see pseudo._hoist_closure_contexts).
         self.captures: Optional[List[IRExpression]] = None
+        # Set when the closure is the unwrapped inner value of a Dynamic-typed
+        # function adapter (see opt.dynclosures): an arrow lambda would infer its
+        # types from the adapted signature, so it renders as `function` instead.
+        self.prefer_function_form: bool = False
 
     def get_type(self) -> Type:
         return self.fun.type.resolve(self.code)
@@ -1206,6 +1228,8 @@ class IRBoundClosure(IRExpression):
 
 class IRNew(IRExpression):
     """Represents object allocation, e.g., `new MyClass()` or `{}`"""
+
+    typed_null_args: frozenset[int] = frozenset()
 
     def __init__(
         self,
@@ -1372,8 +1396,18 @@ class IRCast(IRExpression):
         self.untyped = False
         # An UnsafeCast (not a SafeCast): the compiler read a Dynamic<T> as T, unchecked.
         self.unsafe = False
+        # A ToDyn/ToVirtual/ToInt/ToSFloat/ToUFloat conversion: a register move the
+        # compiler emits for a value it already knows has the target shape, never a
+        # runtime-checked SafeCast. Set by the IR builder; optimizers may rely on it
+        # being unable to throw.
+        self.coercion = False
         # The value type recovered for a map this casts out of Dynamic (see `recovery.typeargs`).
         self.map_value: Optional[str] = None
+        # Set when this cast is a `ToUFloat` (unsigned int -> float): HL has no
+        # separate UInt, so the conversion itself is the only evidence the source
+        # used `UInt`; the source local's `is_unsigned` flag does not survive
+        # inlining, this one does.
+        self.is_unsigned: bool = False
 
     def get_type(self) -> Type:
         return self.target_type_idx.resolve(self.code)

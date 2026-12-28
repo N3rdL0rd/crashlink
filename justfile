@@ -48,7 +48,7 @@ serve-docs:
 
 # Run tests
 test:
-    pytest -n 24 --ignore pyhl/
+    uv run --extra dev pytest -n 24 --ignore pyhl/
 
 # Download or build libpython for pyhl
 pyhl-prepare:

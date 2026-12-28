@@ -66,6 +66,12 @@ from ..ir import (
     IRStringConvert,
     IRArrayLiteral,
     IRArrayAccess,
+    IRClassCast,
+    IRDowncast,
+    IRObjectLiteral,
+    IRPosInfos,
+    IRPostIncrement,
+    IRStoreExpr,
     IRRef,
     IRRefNew,
     IRRefGet,
@@ -79,6 +85,7 @@ from ..ir import (
 from . import (
     TraversingIROptimizer,
     _has_observable_effects,
+    _structurally_equal,
 )
 
 
@@ -602,6 +609,26 @@ class _ReferenceAwareOptimizer(TraversingIROptimizer):
         loop header (`for (x in it)` copies the iterator first). They are the loop's
         preheader block, so dropping them merges the loop header into the entry block."""
         ops = self.func.ops
+        # A range bound can also be copied immediately before an inner
+        # loop. Preserve the snapshot even when the source looks invariant.
+        if (
+            isinstance(stmt, IRAssign)
+            and isinstance(stmt.target, IRLocal)
+            and isinstance(stmt.expr, IRLocal)
+            and len(stmt.src_op_idxs) == 1
+        ):
+            i = next(iter(stmt.src_op_idxs))
+            if (
+                0 <= i
+                and i + 2 < len(ops)
+                and ops[i].op == "Mov"
+                and ops[i + 1].op == "Label"
+                and ops[i + 2].op == "JSGte"
+                and ops[i].df["dst"].value == stmt.target.reg_idx == ops[i + 2].df["b"].value
+                and ops[i].df["src"].value == stmt.expr.reg_idx
+            ):
+                stmt._loop_bound_copy = True
+                return True
         leading = 0
         while leading < len(ops) and ops[leading].op == "Mov":
             leading += 1
@@ -763,6 +790,80 @@ class IRPrimitiveJumpLifter(TraversingIROptimizer):
         bool_condition_expr.adopt(last_cond_stmt)
         loop.condition.statements[-1] = bool_condition_expr
         dbg_print(f"IRPrimitiveJumpLifter: Lifted jump to {bool_condition_expr}")
+
+
+def _zero(expr: Optional[IRExpression]) -> bool:
+    # The pool wraps integers in SerialisableInt. Synthesized constants use int.
+    return (
+        isinstance(expr, IRConst)
+        and expr.const_type == IRConst.ConstType.INT
+        and getattr(expr.value, "value", expr.value) == 0
+    )
+
+
+def _guard_input(stmt: IRAssign, uses: Iterable[IRStatement]) -> bool:
+    """Keep a default argument when substitution would fold its guard.
+
+    Two shapes arise after inline expansion: a nullable callback or object
+    forwarded in its non-null arm, and a zero index tested against both bounds.
+    Only inhibit propagation. Never introduce a binding or change a comparison.
+    """
+    # Ternary recovery can hide the branch from a later inlining pass.
+    if stmt._keep_guard_input:
+        return True
+    local, value = stmt.target, stmt.expr
+    if not isinstance(value, IRConst) or not isinstance(local, IRLocal):
+        return False
+    null = value.const_type == IRConst.ConstType.NULL
+    kind = local.get_type().kind.value if null else None
+    if null:
+        if kind not in (Type.Kind.FUN.value, Type.Kind.OBJ.value):
+            return False
+    elif not _zero(value):
+        return False
+
+    cmp = IRBoolExpr.CompareType
+    pending = list(uses)
+    seen: Set[int] = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IRConditional) and isinstance(node.condition, IRBoolExpr):
+            guard = node.condition
+            if null and guard.left == local and guard.op in (cmp.NULL, cmp.NOT_NULL):
+                arm = node.false_block if guard.op == cmp.NULL else node.true_block
+                if arm and any(
+                    isinstance(s, IRAssign)
+                    and s.expr == local
+                    and (isinstance(s.target, IRField) or kind == Type.Kind.FUN.value)
+                    for s in arm.statements
+                ):
+                    stmt._keep_guard_input = True
+                    return True
+            if not null and guard.op == cmp.AND:
+                tests = [guard]
+                lower = upper = False
+                while tests:
+                    part = tests.pop()
+                    if part.op == cmp.AND:
+                        tests.extend(t for t in (part.left, part.right) if isinstance(t, IRBoolExpr))
+                    elif part.left == local:
+                        if part.op == cmp.GTE and _zero(part.right):
+                            lower = True
+                        if part.op == cmp.LT and isinstance(part.right, (IRField, IRLocal)):
+                            upper = True
+                if lower and upper:
+                    stmt._keep_guard_input = True
+                    return True
+        if isinstance(node, (IRBlock, IRConditional, IRSwitch, IRWhileLoop)):
+            pending.extend(
+                c
+                for c in node.get_children()
+                if isinstance(c, (IRBlock, IRConditional, IRSwitch, IRWhileLoop))
+            )
+    return False
 
 
 class IRConditionInliner(_ReferenceAwareOptimizer):
@@ -930,6 +1031,30 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
             [expr.target] if isinstance(expr, IRField) else [expr.array, expr.index]
         )
         return all(not _has_observable_effects(operand) for operand in operands)
+
+    def _unconditional_read(self, expr: IRExpression, local: IRLocal) -> bool:
+        """One use, reached before any other effect or short circuit."""
+        if expr == local:
+            return True
+        if not isinstance(expr, (IRArithmetic, IRBoolExpr, IRCast, IRField)):
+            return False
+        found = False
+        for child in expr.get_children():
+            if not isinstance(child, IRExpression):
+                continue
+            if self._expr_contains_local(child, local):
+                if found or not self._unconditional_read(child, local):
+                    return False
+                found = True
+            elif not found and (
+                _has_observable_effects(child)
+                or (
+                    isinstance(expr, IRBoolExpr)
+                    and expr.op in (IRBoolExpr.CompareType.AND, IRBoolExpr.CompareType.OR)
+                )
+            ):
+                return False
+        return found
 
     def _stmt_contains_local_read(self, stmt: IRStatement, local: IRLocal) -> bool:
         """Like _stmt_contains_local but ignoring assignment targets (redefinitions)."""
@@ -1122,6 +1247,10 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                 expr_to_inline: IRExpression = current_stmt.expr
 
                 peek = block.statements[i + 1] if i + 1 < len(block.statements) else None
+                if peek is not None and _guard_input(current_stmt, (peek,)):
+                    new_statements.append(current_stmt)
+                    i += 1
+                    continue
                 move_only = _has_observable_effects(expr_to_inline)
                 if (
                     not isinstance(assigned_local, IRLocal)
@@ -1155,6 +1284,10 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
 
                     if isinstance(next_stmt, IRConditional):
                         conditional_stmt: IRConditional = next_stmt
+                        if _guarded_literal(expr_to_inline, assigned_local, next_stmt):
+                            new_statements.append(current_stmt)
+                            i += 1
+                            continue
                         used_outside = isinstance(
                             assigned_local, IRLocal
                         ) and self._local_used_outside_condition(
@@ -1167,9 +1300,30 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                             new_statements.append(current_stmt)
                             i += 1
                             continue
-                        if move_only and used_outside:
-                            # Keeping the assignment alive for that later read
-                            # would evaluate the read twice.
+                        # An offset used by both bounds and the indexed read is
+                        # computed once in HL. Keep its binding across the guard.
+                        if (
+                            isinstance(expr_to_inline, IRArithmetic)
+                            and expr_to_inline.op
+                            in (IRArithmetic.ArithmeticType.ADD, IRArithmetic.ArithmeticType.SUB)
+                            and isinstance(expr_to_inline.left, IRLocal)
+                            and expr_to_inline.left.get_type().kind.value == Type.Kind.I32.value
+                            and isinstance(expr_to_inline.right, IRConst)
+                            and expr_to_inline.right.const_type == IRConst.ConstType.INT
+                            and isinstance(conditional_stmt.condition, IRBoolExpr)
+                            and conditional_stmt.condition.op == IRBoolExpr.CompareType.AND
+                            and used_outside
+                            and self._expr_contains_local(conditional_stmt.condition, assigned_local)
+                        ):
+                            new_statements.append(current_stmt)
+                            i += 1
+                            continue
+                        if move_only and (
+                            used_outside
+                            or not self._unconditional_read(conditional_stmt.condition, assigned_local)
+                        ):
+                            # A field or array read can throw. It must still run
+                            # once, even when the condition short-circuits.
                             new_statements.append(current_stmt)
                             i += 1
                             continue
@@ -1395,6 +1549,15 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                                 inlined_something = True
 
                     elif not inlined_something and isinstance(next_stmt, IRExpression):
+                        # A call can leave this block (even by throwing) before
+                        # another read. Keep a live definition in its original
+                        # position instead of replaying it after the call.
+                        if self._read_beyond(assigned_local, next_stmt) and not _ScopedLocalLifetime(
+                            self.func.block
+                        ).dead_after(block, i + 1, assigned_local):
+                            new_statements.append(current_stmt)
+                            i += 1
+                            continue
                         modified_next_expr = self._try_inline_into_generic_expr(
                             next_stmt, assigned_local, expr_to_inline
                         )
@@ -1402,9 +1565,14 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
                             dbg_print(
                                 f"IRCondInliner: Inlining {expr_to_inline} into IRExpression statement {next_stmt} (now {modified_next_expr}) for {assigned_local}"
                             )
-                            # modified_next_expr may be a brand-new node replacing next_stmt
-                            # outright, so both original opcodes need to be carried forward.
-                            modified_next_expr.adopt(current_stmt, next_stmt)
+                            # The generic rewriter only descends into known
+                            # operands. A read in another argument can remain.
+                            if _ScopedLocalLifetime(self.func.block).reads(
+                                modified_next_expr, assigned_local
+                            ):
+                                new_statements.append(current_stmt)
+                            else:
+                                modified_next_expr.adopt(current_stmt, next_stmt)
                             new_statements.append(modified_next_expr)
                             i += 2
                             inlined_something = True
@@ -1528,6 +1696,71 @@ class IRConditionInliner(_ReferenceAwareOptimizer):
             return None
 
         return None
+
+
+def _casts_local(arm: IRBlock, local: IRLocal) -> bool:
+    """Look for a checked conversion of the tested value inside the non-null arm."""
+    pending: List[IRStatement] = [arm]
+    seen: Set[int] = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IRCast) and node.expr == local and not node.unsafe:
+            return True
+        pending.extend(c for c in node.get_children() if c is not None)
+    return False
+
+
+def _guarded_literal(value: IRExpression, local: IRLocal, stmt: IRStatement) -> bool:
+    """Do not fold a nullable value tested then unboxed, or a flag
+    choosing between method values. Haxe would discard an entire arm.
+    """
+    if not isinstance(value, IRConst) or value.const_type not in (
+        IRConst.ConstType.NULL,
+        IRConst.ConstType.BOOL,
+    ):
+        return False
+    pending = [stmt]
+    seen: Set[int] = set()
+    cmp = IRBoolExpr.CompareType
+    tests = 0
+    selects_method = False
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, IRConditional):
+            cond = node.condition
+            if isinstance(cond, IRBoolExpr) and cond.left == local:
+                if value.const_type == IRConst.ConstType.NULL and cond.op in (cmp.NULL, cmp.NOT_NULL):
+                    arm = node.true_block if cond.op == cmp.NOT_NULL else node.false_block
+                    if arm is not None and _casts_local(arm, local):
+                        return True
+                if value.const_type == IRConst.ConstType.BOOL and cond.op in (cmp.ISTRUE, cmp.ISFALSE):
+                    tests += 1
+                    left, right = node.true_block, node.false_block
+                    if left and right and len(left.statements) == len(right.statements) == 1:
+                        a, b = left.statements[0], right.statements[0]
+                        if (
+                            isinstance(a, IRAssign)
+                            and isinstance(b, IRAssign)
+                            and isinstance(a.target, IRLocal)
+                            and a.target == b.target
+                            and isinstance(a.expr, IRField)
+                            and isinstance(b.expr, IRField)
+                            and a.target.get_type().kind.value == Type.Kind.FUN.value
+                        ):
+                            selects_method = True
+        if isinstance(node, (IRBlock, IRConditional, IRSwitch, IRWhileLoop)):
+            pending.extend(
+                c
+                for c in node.get_children()
+                if isinstance(c, (IRBlock, IRConditional, IRSwitch, IRWhileLoop))
+            )
+    return selects_method and tests > 1
 
 
 class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
@@ -2200,6 +2433,45 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                     break
         return count
 
+    @staticmethod
+    def _repeated_guard(value: IRExpression, local: IRLocal, uses: Iterable[IRStatement]) -> bool:
+        """Keep anonymous guard locals introduced by expanding an inline call.
+
+        Substituting a literal into multiple tests lets Haxe erase complete
+        branches on recompilation, including calls and stores. Only count
+        direct guards here, not copies or unrelated literal arguments.
+        """
+        if not isinstance(value, IRConst) or value.const_type not in (
+            IRConst.ConstType.NULL,
+            IRConst.ConstType.BOOL,
+        ):
+            return False
+        cmp = IRBoolExpr.CompareType
+        tests = (
+            (cmp.NULL, cmp.NOT_NULL)
+            if value.const_type == IRConst.ConstType.NULL
+            else (cmp.ISTRUE, cmp.ISFALSE)
+        )
+        seen: Set[int] = set()
+        pending = list(uses)
+        found = 0
+        while pending:
+            node = pending.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, IRBoolExpr) and node.op in tests and node.left == local:
+                found += 1
+                if found == 2:
+                    return True
+            if isinstance(node, IRBlock):
+                pending.extend(node.statements)
+            elif isinstance(node, IRBoolExpr):
+                pending.extend(x for x in (node.left, node.right) if isinstance(x, IRBoolExpr))
+            elif isinstance(node, (IRConditional, IRSwitch, IRWhileLoop)):
+                pending.extend(node.get_children())
+        return False
+
     def _has_nontrivial_computation(self, expr: IRExpression) -> bool:
         """True if duplicating `expr` would re-execute real work (arithmetic or a
         narrowing/widening cast) rather than just re-reading a field chain.
@@ -2404,6 +2676,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                 IRTypeOf,
                 IRTypeKind,
                 IRCall,
+                IRStringConvert,
             ),
         ):
             return [(op, False) for op in self._expr_operands(expr)]
@@ -2457,7 +2730,11 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
             if isinstance(target, IRLocal):
                 pass
             elif isinstance(target, IRField):
-                if not self._is_effect_free(target.target) or self._expr_contains_local(target.target, temp):
+                # `t = a[i]; t.field = v` still reads a[i] first. The
+                # occurrence count above rules out another read in v.
+                if self._expr_contains_local(target.target, temp):
+                    return self._reaches_unconditionally(target.target, temp)
+                if not self._is_effect_free(target.target):
                     return False
             elif isinstance(target, IRArrayAccess):
                 if not (
@@ -3090,6 +3367,10 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
 
             if isinstance(current_stmt, IRAssign) and isinstance(current_stmt.target, IRLocal):
                 temp_local = current_stmt.target
+                if i + 1 < len(statements) and _guard_input(current_stmt, (statements[i + 1],)):
+                    new_statements.append(current_stmt)
+                    i += 1
+                    continue
                 if self._is_address_taken(temp_local) or self._reads_address_taken(current_stmt.expr):
                     new_statements.append(current_stmt)
                     i += 1
@@ -3190,6 +3471,21 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                         and self._use_is_speculative(statements[i + 1])
                     ):
                         next_stmt = statements[i + 1]
+                        # A preceding argument or store destination can mutate the
+                        # array just as an arithmetic operand can. Move the read
+                        # only to a single, unconditional use before such effects.
+                        if (
+                            isinstance(expr_to_inline, IRArrayAccess)
+                            and not pure_move
+                            and not self._pure_move_ok(next_stmt, temp_local, expr_to_inline)
+                        ):
+                            new_statements.append(current_stmt)
+                            i += 1
+                            continue
+                        if _guarded_literal(expr_to_inline, temp_local, next_stmt):
+                            new_statements.append(current_stmt)
+                            i += 1
+                            continue
                         # A bare `temp = temp` next statement is the
                         # self-referential kill the compiler emits when a value
                         # is recomputed in place. Folding `temp = expr` into it
@@ -3231,6 +3527,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                             free_locals.discard(f"reg:{next_stmt.target.reg_idx}")
                         if (
                             self._stmt_contains_local(next_stmt, temp_local)
+                            and not self._repeated_guard(expr_to_inline, temp_local, (next_stmt,))
                             # A loop condition re-runs every iteration; real work (a call, arithmetic)
                             # hoisted into it would run once per iteration instead of once.
                             and not (
@@ -3387,6 +3684,39 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                         hazardous=hazardous or self._is_hazard_block(stmt, child),
                     )
 
+    @staticmethod
+    def _isolated_switch_read(block: IRBlock, i: int, switch: IRSwitch, local: IRLocal) -> bool:
+        """Prove a later reference cannot observe the switch temporary.
+
+        Require a fresh register at function level and a straight-line overwrite
+        before any further read, counting references even through renamed webs.
+        """
+        index = IRMentionIndex(block)
+        span = index.span(block)
+        if index.unreliable or span is None or switch.enum_patterns:
+            return False
+        aliases = _ScopedLocalLifetime.kills
+        if index.first_read(local, 0, span[2][i + 1], aliases) is not None:
+            return False
+
+        def safe(statements: Iterable[IRStatement]) -> bool:
+            for stmt in statements:
+                if index.may_read(stmt, local, aliases):
+                    return False
+                if (
+                    isinstance(stmt, IRAssign)
+                    and isinstance(stmt.target, IRLocal)
+                    and aliases(stmt.target, local)
+                ):
+                    break
+            return True
+
+        return (
+            (switch.default is None or safe(switch.default.statements))
+            and all(safe(arm.statements) for arm in switch.cases.values())
+            and safe(itertools.islice(block.statements, i + 2, None))
+        )
+
     def _visit_block_aggressive(
         self,
         block: IRBlock,
@@ -3412,7 +3742,22 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
 
                 temp_local = stmt.target
 
-                if self._is_user_local(temp_local) or self._is_address_taken(temp_local):
+                if self._is_user_local(temp_local):
+                    continue
+                if self._is_address_taken(temp_local):
+                    if (
+                        block is self.func.block
+                        and isinstance(stmt.expr, IRField)
+                        and isinstance(stmt.expr.target, IRLocal)
+                        and i + 1 < len(block.statements)
+                        and isinstance(switch := block.statements[i + 1], IRSwitch)
+                        and switch.value == temp_local
+                        and self._isolated_switch_read(block, i, switch, temp_local)
+                    ):
+                        switch.adopt(stmt)
+                        switch.value = stmt.expr
+                        statements_to_remove.append(stmt)
+                        made_change_in_pass = True
                     continue
                 if self._is_preheader_copy(stmt):
                     continue
@@ -3486,6 +3831,8 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                 use_indices = [
                     j for j, s in enumerate(remaining_statements) if self._stmt_contains_local(s, temp_local)
                 ]
+                if _guard_input(stmt, (remaining_statements[j] for j in use_indices)):
+                    continue
                 boundary_subject: Optional[IRExpression] = None
                 if boundary_stmt is not None:
                     subject = (
@@ -3500,6 +3847,10 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                         boundary_subject = subject
                 if not use_indices and boundary_subject is None:
                     continue
+                if any(
+                    _guarded_literal(expr_to_inline, temp_local, remaining_statements[j]) for j in use_indices
+                ):
+                    continue
                 # Inlining duplicates expr_to_inline's computation into every use
                 # site. For a bare const/local that's free (same op count either
                 # way); for anything else (casts, arithmetic, field reads...)
@@ -3511,6 +3862,18 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                 )
                 if boundary_subject is not None:
                     total_uses += self._count_local_reads(boundary_subject, temp_local)
+                # Duplicating a shared floating constant emits a second
+                # Float load. Keep one definition for repeated reads.
+                if (
+                    total_uses == 2
+                    and isinstance(expr_to_inline, IRConst)
+                    and expr_to_inline.const_type == IRConst.ConstType.FLOAT
+                ):
+                    continue
+                if total_uses > 1 and self._repeated_guard(
+                    expr_to_inline, temp_local, (remaining_statements[j] for j in use_indices)
+                ):
+                    continue
                 if total_uses > 1 and self._has_nontrivial_computation(expr_to_inline):
                     continue
                 # A while-loop condition re-evaluates on every iteration, so even
@@ -3977,3 +4340,247 @@ class IRCopyPropOptimizer(_ReferenceAwareOptimizer):
                     if "dst" in op.df and op.df["dst"].value == idx:
                         return True
         return False
+
+
+class IRRecomputeUseFolder(_ReferenceAwareOptimizer):
+    """Replaces a recomputed expression with the still-live temp that already
+    holds it.
+
+    The decompiler expands `v = a - b; ... (a - b < 0 ? -v : v)` when the
+    original kept the difference in a variable and reused it in the condition
+    (see Dead Cells' abs idiom, `tools/abs_cond_fold.py`). The bytecode computed
+    `a - b` once; the second occurrence is the lifter re-expanding a register
+    the inliner had folded. For each straight-line `local = E` where `E` is
+    pure and non-trivial, later statements in the same block that recompute `E`
+    verbatim get the local instead — but only while neither `local` nor any of
+    `E`'s free variables is reassigned, and only inside statements that
+    evaluate unconditionally (no branches/loops, whose skipped paths would
+    change when the read happens).
+    """
+
+    def visit_block(self, block: IRBlock) -> None:
+        stmts = block.statements
+        # Candidate definitions: local = pure non-trivial expr.
+        for i, stmt in enumerate(stmts):
+            if not (
+                isinstance(stmt, IRAssign)
+                and isinstance(stmt.target, IRLocal)
+                and isinstance(stmt.expr, IRExpression)
+                and not isinstance(stmt.expr, (IRLocal, IRConst))
+                and not _has_observable_effects(stmt.expr)
+                and self._nontrivial(stmt.expr)
+                and not self._expr_contains_local(stmt.expr, stmt.target)
+                and not self._is_address_taken(stmt.target)
+                and not self._reads_address_taken(stmt.expr)
+            ):
+                continue
+            local = stmt.target
+            expr = stmt.expr
+            free = self._collect_free(expr)
+            if local.reg_idx is not None and f"reg:{local.reg_idx}" in free:
+                continue
+            j = i + 1
+            while j < len(stmts):
+                nxt = stmts[j]
+                # A conditional's test evaluates unconditionally on every path
+                # that reaches it, so a recompute there folds the same way; its
+                # branches don't (a skipped path would move the read).
+                if isinstance(nxt, IRConditional):
+                    if self._stmt_kills_any(nxt.condition, local, free):
+                        break
+                    self._fold_recomputes(nxt.condition, local, expr)
+                    break
+                # Terminators evaluate their value unconditionally too.
+                if isinstance(nxt, (IRReturn, IRThrow)):
+                    if nxt.value is not None and not self._stmt_kills_any(nxt.value, local, free):
+                        self._fold_recomputes(nxt.value, local, expr)
+                    break
+                # Stop at anything else that isn't a plain statement: branches
+                # and loops make "still live / unchanged" path-dependent.
+                if isinstance(
+                    nxt,
+                    (IRWhileLoop, IRPrimitiveLoop, IRForEachLoop, IRIntRangeLoop, IRSwitch, IRTryCatch),
+                ):
+                    break
+                # A write to the temp or to anything `expr` reads ends the window.
+                if self._stmt_kills_any(nxt, local, free):
+                    break
+                replaced = self._fold_recomputes(nxt, local, expr)
+                if replaced:
+                    nxt.adopt(stmt)
+                j += 1
+
+    def _expr_contains_local(self, expr: Optional[IRExpression], local: IRLocal) -> bool:
+        if expr is None:
+            return False
+        if expr == local:
+            return True
+        for child in expr.get_children():
+            if isinstance(child, IRExpression) and self._expr_contains_local(child, local):
+                return True
+        return False
+
+    def _collect_free(self, expr: IRExpression) -> Set[str]:
+        """Names/registers `expr` reads, including field names (a write to the
+        same field between def and use would change the recomputed value)."""
+        names: Set[str] = set()
+        seen: Set[int] = set()
+        pending: List[IRExpression] = [expr]
+        while pending:
+            node = pending.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, IRLocal):
+                names.add(node.name)
+                if node.reg_idx is not None:
+                    names.add(f"reg:{node.reg_idx}")
+            elif isinstance(node, IRField):
+                names.add(f"field:{node.field_name}")
+            for child in node.get_children():
+                if isinstance(child, IRExpression):
+                    pending.append(child)
+        return names
+
+    def _nontrivial(self, expr: IRExpression) -> bool:
+        """Whether `expr` is real computation worth keeping in a temp (mirrors
+        `_has_nontrivial_computation`: arithmetic/casts/negation, not a bare
+        field chain)."""
+        if isinstance(expr, (IRConst, IRLocal)):
+            return False
+        if isinstance(expr, (IRArithmetic, IRCast, IRNeg, IRNot, IRTernary, IRCall, IRNew)):
+            return True
+        return any(self._nontrivial(c) for c in self._expr_operands(expr))
+
+    def _expr_operands(self, expr: IRExpression) -> List[IRExpression]:
+        return IRTempAssignmentInliner._expr_operands(expr)
+
+    def _stmt_kills_any(self, stmt: IRStatement, local: IRLocal, free: Set[str]) -> bool:
+        """Whether `stmt` reassigns `local` or any name/register `expr` reads."""
+        pending: List[IRStatement] = [stmt]
+        while pending:
+            node = pending.pop()
+            # IRStoreExpr exposes its operands, not the IRAssign node.
+            if isinstance(node, (IRAssign, IRStoreExpr)) and isinstance(node.target, IRLocal):
+                t = node.target
+                if t.name == local.name or (local.reg_idx is not None and t.reg_idx == local.reg_idx):
+                    return True
+                if t.name in free or (t.reg_idx is not None and f"reg:{t.reg_idx}" in free):
+                    return True
+            pending.extend(c for c in node.get_children() if isinstance(c, IRStatement))
+        return False
+
+    def _fold_recomputes(self, stmt: IRStatement, local: IRLocal, expr: IRExpression) -> bool:
+        """Replace structurally-equal subexpressions of `stmt` with `local`."""
+        made = False
+        pending: List[IRStatement] = [stmt]
+        seen: Set[int] = set()
+        while pending:
+            node = pending.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, IRBlock):
+                pending.extend(node.statements)
+                continue
+            for name, value in vars(node).items():
+                if name in ("code", "src_op_idxs", "comment", "src_line", "src_file_idx"):
+                    continue
+                if isinstance(value, IRExpression):
+                    new, ch = self._subst_expr(value, local, expr)
+                    if ch:
+                        setattr(node, name, new)
+                        made = True
+                elif isinstance(value, list):
+                    for k, item in enumerate(value):
+                        if isinstance(item, IRExpression):
+                            new, ch = self._subst_expr(item, local, expr)
+                            if ch:
+                                value[k] = new
+                                made = True
+                        elif isinstance(item, IRStatement):
+                            pending.append(item)
+                elif isinstance(value, IRStatement):
+                    pending.append(value)
+        return made
+
+    def _subst_expr(
+        self, node: IRExpression, local: IRLocal, expr: IRExpression
+    ) -> Tuple[IRExpression, bool]:
+        """Bottom-up: replace the largest matching subtrees with `local`."""
+        # Don't descend into the definition's own RHS position markers; plain
+        # structural walk over expression operands.
+        for attr in self._expr_attr_names(node):
+            value = getattr(node, attr, None)
+            if isinstance(value, IRExpression):
+                new, ch = self._subst_expr(value, local, expr)
+                if ch:
+                    setattr(node, attr, new)
+                    return node, True
+            elif isinstance(value, list):
+                for k, item in enumerate(value):
+                    if isinstance(item, IRExpression):
+                        new, ch = self._subst_expr(item, local, expr)
+                        if ch:
+                            value[k] = new
+                            return node, True
+        if _structurally_equal(node, expr):
+            return local, True
+        return node, False
+
+    @staticmethod
+    def _expr_attr_names(node: IRExpression) -> List[str]:
+        """Expression-valued attributes to recurse into, per node kind — mirrors
+        `_expr_operands` without allocating."""
+        if isinstance(node, (IRArithmetic, IRBoolExpr)):
+            return [a for a in ("left", "right") if getattr(node, a, None) is not None]
+        if isinstance(node, IRCall):
+            return ["target", "args"] if node.target is not None else ["args"]
+        if isinstance(
+            node,
+            (
+                IRField,
+                IRArrayAccess,
+                IRCast,
+                IRNeg,
+                IRNot,
+                IRTypeOf,
+                IRTypeKind,
+                IRStringConvert,
+                IRBoundClosure,
+            ),
+        ):
+            return (
+                ["target"]
+                if isinstance(node, IRField)
+                else (["array", "index"] if isinstance(node, IRArrayAccess) else ["expr"])
+            )
+        if isinstance(node, IRTernary):
+            return ["condition", "then_expr", "else_expr"]
+        if isinstance(node, IRNew):
+            return ["constructor_args"]
+        if isinstance(node, IRArrayLiteral):
+            return ["elements"]
+        if isinstance(node, (IREnumConstruct,)):
+            return ["args"]
+        if isinstance(node, (IREnumIndex, IREnumField)):
+            return ["value"]
+        if isinstance(node, IRNativeArrayNew):
+            return ["size"]
+        if isinstance(node, IRStoreExpr):
+            return ["assign"]
+        if isinstance(node, IRPostIncrement):
+            return ["target"]
+        if isinstance(node, (IRRef, IRRefGet)):
+            return ["target"] if hasattr(node, "target") else ["ref"]
+        if isinstance(node, IRRefNew):
+            return ["target"]
+        if isinstance(node, IRNullCoalesce):
+            return [a for a in ("left", "right") if getattr(node, a, None) is not None]
+        if isinstance(node, IRPosInfos):
+            return ["value"] if hasattr(node, "value") else []
+        if isinstance(node, IRObjectLiteral):
+            return []
+        if isinstance(node, (IRClassCast, IRDowncast)):
+            return ["expr"]
+        return []

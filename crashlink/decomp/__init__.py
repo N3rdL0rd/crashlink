@@ -73,6 +73,7 @@ from .ir import (
     IRObjectLiteral,
     IRPosInfos,
     IRPostIncrement,
+    IRPreIncrement,
     IRArrayAccess,
     IRRef,
     IRRefNew,
@@ -137,6 +138,7 @@ from .opt.strings import (
 from .opt.arrays import (
     IRNativeArrayAllocOptimizer,
     IRArrayObjWrapperOptimizer,
+    IRNativeArrayLiteralOptimizer,
     IRNativeMapAllocOptimizer,
     IRArrayPatternOptimizer,
 )
@@ -174,6 +176,7 @@ __all__ = [
     "IRArrayLiteral",
     "IRArrayObjWrapperOptimizer",
     "IRArrayPatternOptimizer",
+    "IRNativeArrayLiteralOptimizer",
     "IRBlock",
     "IRBlockFlattener",
     "IRBoolExpr",
@@ -228,6 +231,7 @@ __all__ = [
     "IRObjectLiteral",
     "IRPosInfos",
     "IRPostIncrement",
+    "IRPreIncrement",
     "IROptimizer",
     "IRPrimitiveJump",
     "IRPrimitiveJumpLifter",

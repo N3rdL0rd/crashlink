@@ -32,10 +32,13 @@ For anything that doesn't need a live session, there are subcommands that run on
 | `sig` | Behavioural signature of a function: equal signatures prove equal behaviour (`--relaxed`, `--explain`; see [Behavioural Signatures](/equivalence)) |
 | `info` | Summary info: version, counts, etc. |
 | `search` | Search strings by substring |
+| `explain` | Render the canonical value-graph form a behavioural signature is hashed from, for one function of one or two images (two images print a diff of the renders) |
+| `diff` | Diff same-named functions of two images: opcode text with canonicalised registers, `--semantic` for the signature/explain forms, `--census` to bucket every non-matching function by difference shape |
+| `toylab` | Compile a `.hx` file and print opcodes for named functions or `--all`. `--keep` saves the sibling `.hl` without overwriting an existing file. `CRASHLINK_HAXE` and `CRASHLINK_HAXE_STD` select another Haxe version. |
 | `inlines` | Find function bodies the compiler inlined, with their parameter types and per-site constants (`--at File.hx:line`, `--func <findex>`) |
 | `db` | Inspect a `.cldb` debug-info database (`db info`, `db check`, `db renames`, `db comments`) |
 | `hlasm` | Write a whole bytecode image as `.hlasm` source (see [Writing HashLink Bytecode by Hand](/hlasm)) |
-| `project` | Export a whole image as a Haxe project that compiles with `haxe build.hxml`: bodies decompiled, or stubbed with `--stubs` |. `--haxe-version 4.0` writes source an older compiler accepts (no `??`, `Std.is`)
+| `project` | Export a Haxe project with decompiled bodies or `--stubs`. `--haxe-version 4.0` targets older compilers. `--exclude-package PKG` leaves a package out and `--lib NAME` adds `-lib NAME` to `build.hxml` when a library provides it. |
 | `hlc` | Transpile bytecode to C, optionally build it (`--build`) |
 | `mcp` | Run crashlink as an MCP server |
 | `gui` | Launch the graphical bytecode inspector |

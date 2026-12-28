@@ -124,15 +124,26 @@ def compile_haxe(source: str, class_name: str, directory: Path) -> tuple[Path, s
     return target, error
 
 
-def normalize_positions(text: str, class_name: str, modules: tuple = ()) -> str:
-    """Strip source positions that only encode the module's own layout.
+_HLMOD_BANNER = re.compile(
+    r"\A(?:\[hlmod\] Bytecode SHA256: [0-9a-f]{64}\r?\n)?"
+    r"(?:\[hlmod\] Searching for bytecode\.\.\.\r?\n)*"
+    r"\[hlmod\] Start bytecode read\.\r?\n"
+    r"\[hlmod\] Code read took [0-9]+\.[0-9]+ (?:ms|μs)\.\r?\n"
+)
 
-    The fixture is compiled from `tests/haxe/<Class>.hx` and the decompiled
-    program from `<Class>.hx` in a sandbox, and the decompiled source has its
-    own line numbering, so neither trace prefixes (`<Class>.hx:12: `) nor stack
-    frames (`Called from $C.main(<Class>.hx:12)`) are comparable. Everything
-    else — values, messages, frame order, function names — is.
-    """
+
+def strip_runtime_banner(text: str) -> str:
+    """Ignore only the loader's leading image identifier and timing, not program output."""
+    return _HLMOD_BANNER.sub("", text, count=1)
+
+
+def normalize_positions(text: str, class_name: str, modules: tuple = ()) -> str:
+    """Strip source positions that only encode the module's own layout."""
+    # The fixture is compiled from `tests/haxe/<Class>.hx` and the decompiled
+    # program from `<Class>.hx` in a sandbox, and the decompiled source has its
+    # own line numbering, so neither trace prefixes (`<Class>.hx:12: `) nor stack
+    # frames (`Called from $C.main(<Class>.hx:12)`) are comparable. Everything
+    # else — values, messages, frame order, function names — is.
     for name in (class_name, *modules):
         module = re.escape(name)
         text = re.sub(rf"(?m)^[^\s:]*{module}\.hx:\d+: ", "", text)
@@ -143,9 +154,16 @@ def normalize_positions(text: str, class_name: str, modules: tuple = ()) -> str:
 
 
 def compare_programs(
-    original: Path, recompiled: Path, class_name: str, timeout: float = 5.0, modules: tuple = ()
+    original: Path,
+    recompiled: Path,
+    class_name: str,
+    timeout: float = 5.0,
+    modules: tuple = (),
+    *,
+    runtime: str | None = None,
 ) -> BehavioralComparison:
-    runtime = resolve_hl_runtime()
+    if runtime is None:
+        runtime = resolve_hl_runtime()
     if not runtime:
         error = "HashLink runtime unavailable; set HL_RUNTIME or install hl on PATH"
         return BehavioralComparison(False, Execution(), Execution(), error)
@@ -158,7 +176,7 @@ def compare_programs(
             target = Path(tmp) / "program.hl"
             shutil.copyfile(program, target)
             result = execute([runtime, str(target)], tmp, timeout)
-        result.stdout = normalize_positions(result.stdout, class_name, modules)
+        result.stdout = normalize_positions(strip_runtime_banner(result.stdout), class_name, modules)
         result.stderr = normalize_positions(result.stderr, class_name, modules)
         observations.append(result)
         # A program that reports a failure is still an observation: fixtures

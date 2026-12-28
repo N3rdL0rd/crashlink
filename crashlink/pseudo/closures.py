@@ -5,7 +5,7 @@ Closure and capture analysis: lambda detection, context hoisting and adapter hel
 from __future__ import annotations
 
 import re
-from typing import Optional, List, Dict, Tuple, cast, Iterator
+from typing import Optional, List, Dict, Set, Tuple, cast, Iterator
 from .doc import OPEN, CLOSE, strip
 from ..core import Bytecode, Function, Fun, Enum, Type
 from .. import disasm
@@ -26,6 +26,12 @@ from ..decomp import (
     IREnumConstruct,
     IREnumField,
     IRReturn,
+    IRStoreExpr,
+    IRWhileLoop,
+    IRPrimitiveLoop,
+    IRForEachLoop,
+    IRIntRangeLoop,
+    IRUnliftedOpcode,
 )
 
 
@@ -121,7 +127,7 @@ def _written_after(expr: "IRBoundClosure", ir_function: Optional[IRFunction]) ->
     for node in _walk_ir(ir_function.block):
         if node is expr:
             seen = True
-        elif seen and isinstance(node, IRAssign) and isinstance(node.target, IRLocal):
+        elif seen and isinstance(node, (IRAssign, IRStoreExpr)) and isinstance(node.target, IRLocal):
             if node.target.name == expr.obj.name:
                 return True
     return False
@@ -157,8 +163,46 @@ def _is_capture_variable(value: IRExpression, ir_func: IRFunction) -> bool:
     )
 
 
+def _capture_writes(
+    node: IRStatement,
+    locals_: List[IRLocal],
+    ctx_param: Optional[str],
+    field_names: Set[str],
+    loop_ancestors: Set[int],
+) -> bool:
+    """Whether `node` itself rebinds a captured variable.
+
+    Captures are plain locals or reads of an enclosing closure's context parameter; a write
+    is a local assignment (including one folded into an expression as `IRStoreExpr`), a write
+    to a captured context field, or a loop binding the captured variable as its element."""
+    if isinstance(node, (IRAssign, IRStoreExpr)):
+        target = node.target
+        if isinstance(target, IRLocal) and target in locals_:
+            return True
+        return (
+            isinstance(target, IREnumField)
+            and isinstance(target.value, IRLocal)
+            and target.value.name == ctx_param
+            and target.field_name in field_names
+        )
+    if isinstance(node, IRUnliftedOpcode):
+        # A raw opcode can write a register without naming the local it maps to.
+        return True
+    return (
+        isinstance(node, (IRForEachLoop, IRIntRangeLoop))
+        and node.elem in locals_
+        and id(node) not in loop_ancestors
+    )
+
+
 def _captures_stable(ir_func: IRFunction, block: IRBlock, idx: int, captured: List[IRExpression]) -> bool:
-    """Whether every write to a captured variable runs before `block.statements[idx]` on every path to it."""
+    """Whether every write to a captured variable runs before `block.statements[idx]` on every path to it.
+
+    A statement that precedes the context's own statement in an enclosing block runs to
+    completion first, so a write anywhere inside it — including inside the arms of a switch
+    or the branches of a conditional that sits before the context — is settled. Only writes
+    in the statement containing the context, in later siblings, or in a loop that also holds
+    the context can still run afterwards and keep it unstable."""
 
     def ancestry(node: IRBlock) -> Optional[List[Tuple[IRBlock, int]]]:
         if node is block:
@@ -174,13 +218,33 @@ def _captures_stable(ir_func: IRFunction, block: IRBlock, idx: int, captured: Li
     path = ancestry(ir_func.block)
     if path is None:
         return False
-    settled = {id(s) for owner, at in path for s in owner.statements[:at]}
-    variables = [c for c in captured if isinstance(c, IRLocal)]
-    for node in _walk_ir(ir_func.block):
-        if isinstance(node, IRAssign) and isinstance(node.target, IRLocal) and node.target in variables:
-            if id(node) not in settled:
-                return False
-    return True
+    settled: Set[int] = set()
+    loop_ancestors: Set[int] = set()
+    for owner, at in path:
+        # A preceding sibling *inside* a loop can still execute after the
+        # capture on the next iteration. Only a loop's element binding is
+        # intrinsically fresh on every pass.
+        if not loop_ancestors:
+            settled.update(id(s) for s in owner.statements[:at])
+        parent = owner.statements[at]
+        if owner is not block and isinstance(
+            parent, (IRWhileLoop, IRPrimitiveLoop, IRForEachLoop, IRIntRangeLoop)
+        ):
+            loop_ancestors.add(id(parent))
+    locals_ = [c for c in captured if isinstance(c, IRLocal)]
+    ctx_param = getattr(ir_func, "_ctx_param_name", None)
+    field_names = {
+        c.field_name for c in captured if isinstance(c, IREnumField) and isinstance(c.value, IRLocal)
+    }
+
+    def stable(node: IRStatement) -> bool:
+        if id(node) in settled:
+            return True
+        if _capture_writes(node, locals_, ctx_param, field_names, loop_ancestors):
+            return False
+        return all(stable(child) for child in node.get_children())
+
+    return stable(ir_func.block)
 
 
 def _parameters_shadow(params: List[str], captured: List[IRExpression]) -> bool:
@@ -189,6 +253,77 @@ def _parameters_shadow(params: List[str], captured: List[IRExpression]) -> bool:
     # A capture can be a read of a local (the enclosing closure's own context) as well as a local.
     names = {n.name for c in captured for n in _walk_ir(c) if isinstance(n, IRLocal)}
     return bool(names & {p.lstrip("?").split(" = ")[0].split(":")[0].strip() for p in params[1:]})
+
+
+def _struct_type_spans(text: str) -> List[Tuple[int, int]]:
+    """The `[start, end)` spans of structure type annotations, including generic arguments.
+
+    Recognize the member declarations in `: { var ... }` and `Array<{ var ... }>`
+    without treating the values of object literals as type annotations.
+    """
+    spans: List[Tuple[int, int]] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "\"'":
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == ch:
+                    j += 1
+                    break
+                j += 1
+            i = j
+            continue
+        if ch in ":<,":
+            j = i + 1
+            while j < n and text[j] in " \t":
+                j += 1
+            if j < n and text[j] == "{":
+                depth, k = 0, j
+                while k < n:
+                    c = text[k]
+                    if c in "\"'":
+                        k += 1
+                        while k < n:
+                            if text[k] == "\\":
+                                k += 2
+                                continue
+                            if text[k] == c:
+                                k += 1
+                                break
+                            k += 1
+                        continue
+                    depth += {"{": 1, "}": -1}.get(c, 0)
+                    k += 1
+                    if depth == 0:
+                        break
+                if depth == 0:
+                    head = text[j + 1 : k]
+                    stripped = re.sub(r"[ \t\n]+", " ", head.lstrip(" \t\n"))[:12]
+                    if stripped.startswith(("var ", "function ", "dynamic ", "@:", "}")):
+                        spans.append((i, k))
+                        i = k
+                        continue
+        i += 1
+    return spans
+
+
+def _sub_outside_struct_types(text: str, pattern: "re.Pattern[str]", repl: str) -> str:
+    """`pattern.sub(repl, text)` over the code of `text`, leaving structure type annotations intact."""
+    spans = _struct_type_spans(text)
+    if not spans:
+        return _plain_sub(pattern, repl, text)
+    out: List[str] = []
+    last = 0
+    for start, end in spans:
+        out.append(_plain_sub(pattern, repl, text[last:start]))
+        out.append(text[start:end])
+        last = end
+    out.append(_plain_sub(pattern, repl, text[last:]))
+    return "".join(out)
 
 
 def _unshadow_captures(body: str, captured: List[str]) -> str:
@@ -208,8 +343,15 @@ def _unshadow_captures(body: str, captured: List[str]) -> str:
             n += 1
             fresh = f"{name}_{n}"
         taken.add(fresh)
-        pattern = re.compile(rf"(?<![\w.]){re.escape(name)}(?!\w)")
-        body = disasm.outside_literals(body, lambda chunk: _plain_sub(pattern, fresh, chunk))
+        # A literal's field label is not a reference to the shadowing local.
+        # Rendered declarations use `var name: T`, literals `{ name: value }`.
+        token = re.escape(name)
+        pattern = re.compile(rf"(?<![\w.])(?!(?<=[{{,] ){token}\s*:){token}(?!\w)")
+
+        def fix(chunk: str) -> str:
+            return _sub_outside_struct_types(chunk, pattern, fresh)
+
+        body = disasm.outside_literals(body, fix)
     return body
 
 
@@ -562,10 +704,13 @@ def _plain_sub(pattern: "re.Pattern[str]", repl: str, text: str) -> str:
     out: List[str] = []
     last = 0
     for m in pattern.finditer(plain):
-        out.append(text[orig(last) : orig(m.start())])
+        start = orig(m.start())
+        out.append(text[last:start])
         out.append(m.expand(repl))
-        last = m.end()
-    out.append(text[orig(last) :])
+        # A marker immediately following the token closes its span. Do not
+        # consume it (or an adjacent token's opening marker) with the match.
+        last = index[m.end() - 1] + 1 if m.end() > m.start() else start
+    out.append(text[last:])
     return "".join(out)
 
 

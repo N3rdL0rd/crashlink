@@ -304,16 +304,23 @@ class IRStringAllocOptimizer(TraversingIROptimizer):
         self.alloc_func: Optional[Function] = self._find_string_alloc()
 
     def _find_string_alloc(self) -> Optional[Function]:
-        for f in self.func.code.functions:
+        code = self.func.code
+        # Cache misses too: stripped images have no String.hx debug paths.
+        if "_string_alloc" in code.__dict__:
+            return code.__dict__["_string_alloc"]
+        found: Optional[Function] = None
+        for f in code.functions:
             try:
-                path = f.resolve_file(self.func.code).replace("\\", "/")
+                path = f.resolve_file(code).replace("\\", "/")
             except Exception:
                 continue
             if "/std/hl/_std/String.hx" not in path:
                 continue
-            if self.func.code.partial_func_name(f) == "__alloc__":
-                return f
-        return None
+            if code.partial_func_name(f) == "__alloc__":
+                found = f
+                break
+        code.__dict__["_string_alloc"] = found
+        return found
 
     def _match_new_string(self, stmt: IRStatement) -> Optional[IRLocal]:
         if (

@@ -41,6 +41,7 @@ from ..decomp import (
     IRBoundClosure,
     IRStoreExpr,
     IRPostIncrement,
+    IRPreIncrement,
     IRFunction,
     IRBlock,
     IRNew,
@@ -324,10 +325,17 @@ def _expr_to_haxe_with_precedence(
         return f"({rendered})"  # `cast x` takes the rest of the operator chain with it
     # A conversion that renders as its operand (Int to Float) binds like the operand.
     outer = expr
-    while isinstance(expr, IRCast) and strip(rendered) == strip(
-        _expression_to_haxe(expr.expr, code, ir_function)
-    ):
-        expr = expr.expr
+    # ISTRUE renders as its operand too. Look through nested transparent
+    # wrappers so an OR tested inside an AND keeps its parentheses.
+    while True:
+        if isinstance(expr, IRBoolExpr) and expr.op == IRBoolExpr.CompareType.ISTRUE:
+            expr = expr.left
+        elif isinstance(expr, IRCast) and strip(rendered) == strip(
+            _expression_to_haxe(expr.expr, code, ir_function)
+        ):
+            expr = expr.expr
+        else:
+            break
     if isinstance(expr, IRArithmetic):
         child_prec = _HAXE_OP_PRECEDENCE.get(expr.op.symbol, 10)
         parent_prec = _HAXE_OP_PRECEDENCE.get(parent_op, 10)
@@ -659,6 +667,46 @@ def _writes_to(name: str, root: IRStatement) -> List[IRAssign]:
     return found
 
 
+def _literal_conforms_to(literal: IRObjectLiteral, target: Virtual, code: Bytecode) -> bool:
+    """Whether `literal` written under `target`'s expected type reproduces the structure the
+    compiler built it as (`literal.allocated`).
+
+    A literal typed by the structure it converts to takes each written field's type from that
+    structure and may leave out only fields the structure defaults (the nullable ones); a literal
+    built under `cast` inferred its fields from the values instead (`1` is Int, `null` is Dynamic),
+    which is exactly what the `cast` preserves."""
+    allocated = literal.allocated
+    if not isinstance(allocated, Virtual):
+        return False
+    target_fields = {f.name.resolve(code): f for f in target.fields}
+    for f in allocated.fields:
+        name = f.name.resolve(code)
+        expected = target_fields.get(name)
+        if expected is None or expected.type.value != f.type.value:
+            return False
+    written = {name for name, _ in literal.fields}
+    # The bare literal is typed by the structure the context expects, which
+    # Haxe only does when the literal writes every field that structure has:
+    # any omission compiles the literal as a dynamic object (`new DynObj` +
+    # `DynSet`) instead of the typed structure the original allocated, so the
+    # `cast` that bypasses the check must stay. (HL records no `?` on fields,
+    # so "optional in the source" can't be read off the structure at all.)
+    return written == set(target_fields)
+
+
+def _array_field_elem_type(expr: IRField, code: Bytecode) -> Optional[Type]:
+    """The element type an erased array field was recovered to hold, if any."""
+    try:
+        owner = expr.target.get_type().definition
+    except Exception:
+        return None
+    if isinstance(owner, Virtual):
+        return disasm.erased_array_slots(code).get(("field", id(owner), expr.field_name))
+    if isinstance(owner, Obj):
+        return code._global_field_elem_types.get((owner.name.resolve(code), expr.field_name))
+    return None
+
+
 def _cast_pushed(expr: IRCall, rendered: str, ir_function: Optional[IRFunction], code: Bytecode) -> str:
     """The value `array.push(value)` pushes, cast where it is a structure or object of another type than
     the array's elements: the structure's own signatures carry types the class's methods do not."""
@@ -669,8 +717,23 @@ def _cast_pushed(expr: IRCall, rendered: str, ir_function: Optional[IRFunction],
     declared_types = getattr(ir_function, "_local_types", {})
     if isinstance(into, IRField) and isinstance(pushed, IRObjectLiteral):
         # A literal pushed into an array field whose structure has more fields than the literal gives.
+        # One the field's element type accounts for needs no cast: it is built as that structure.
+        elem = _array_field_elem_type(into, code)
+        if (
+            elem is not None
+            and isinstance(elem.definition, Virtual)
+            and _literal_conforms_to(pushed, elem.definition, code)
+        ):
+            return rendered
         return f"cast {rendered}"
     if not isinstance(into, IRLocal) or not isinstance(pushed.get_type().definition, (Obj, Virtual)):
+        return rendered
+    if (
+        isinstance(pushed, IRObjectLiteral)
+        and into.array_elem_type is not None
+        and isinstance(into.array_elem_type.definition, Virtual)
+        and _literal_conforms_to(pushed, into.array_elem_type.definition, code)
+    ):
         return rendered
     declared_array = declared_types.get(into.name, "")
     element = declared_array[declared_array.index("<") + 1 : -1] if "<" in declared_array else ""
@@ -860,7 +923,18 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             # arguments than the erased `<Dynamic>` the cast would name.
             continue
         rendered[i] = _spell_dynamic_cast(arg, rendered[i], code)
+    typed_nulls = (
+        frozenset(k - skip for k in expr.typed_null_args)
+        if skip and expr.typed_null_args
+        else expr.typed_null_args
+    )
     for i, arg in enumerate(call_args):
+        if i in typed_nulls:
+            param = params[i]
+            if isinstance(param, Ref):
+                inner = param.type.resolve(code)
+                rendered[i] = f"(null : Null<{disasm._haxe_annotation(code, inner)}>)"
+            continue
         rendered[i] = _cast_erased_array(arg, rendered[i], ir_function, code)
         if not isinstance(arg.get_type().definition, Ref):
             continue
@@ -885,30 +959,34 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
             rendered[i] = _expression_to_haxe(made.target, code, ir_function)
         elif not isinstance(params[i], Ref):
             rendered[i] = f"{rendered[i]}.get()"
-    # A method read through Dynamic and called on the spot has no signature to fill an omitted argument.
-    through_dynamic = isinstance(expr.target, IRField) and expr.target.dynamic
-    while rendered and not through_dynamic:
-        last = call_args[len(rendered) - 1]
-        if not (
-            isinstance(last, IRConst)
-            and last.const_type == IRConst.ConstType.NULL
-            and isinstance(params[len(rendered) - 1], Ref)
-        ):
-            break
-        rendered.pop()
-
-    # An omitted optional basic argument that later arguments follow: the callee's own default stands in
-    # for it, since `null` is not accepted for a basic type.
+    # A Ref can be a required parameter. For a resolved function, require
+    # evidence from the callee before treating a null reference as omitted.
+    through_dynamic = expr.dynamic_callee or (isinstance(expr.target, IRField) and expr.target.dynamic)
+    callee_defaults = None
     if isinstance(expr.target, IRConst) and isinstance(expr.target.value, Function):
         callee_defaults = {
             reg: found[1] for reg, found in overriding_default_arg_regs(code, expr.target.value).items()
         }
         callee_defaults.update(default_arg_regs(code, expr.target.value))
+
+    def omitted_ref(i: int) -> bool:
+        return (
+            not through_dynamic
+            and i not in typed_nulls
+            and isinstance(params[i], Ref)
+            and _is_null_const(call_args[i])
+            and (callee_defaults is None or offset + i in callee_defaults)
+        )
+
+    while rendered and omitted_ref(len(rendered) - 1):
+        rendered.pop()
+
+    # An omitted optional basic argument that later arguments follow: the callee's own default stands in
+    # for it, since `null` is not accepted for a basic type.
+    if callee_defaults:
         for k in range(len(rendered)):
-            if not (_is_null_const(call_args[k]) and k < len(params) and isinstance(params[k], Ref)):
-                continue
-            entry = callee_defaults.get(skip + k)
-            if entry is not None and optional_basic_name(code, params[k]):
+            if omitted_ref(k) and optional_basic_name(code, params[k]):
+                entry = callee_defaults[offset + k]
                 rendered[k] = _expression_to_haxe(default_arg_value(code, entry), code, ir_function)
 
     # An omitted optional argument before required ones is left out too, which Haxe resolves
@@ -917,14 +995,42 @@ def _call_args(expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction], 
     def _basic(param: object) -> str:
         return optional_basic_name(code, param)
 
+    # A bare null would fill the optional Bool. Type the first following
+    # null so Haxe skips the Bool. Only handle a single omitted Ref with
+    # one or two trailing nullable numbers and a resolved direct target.
+    if (
+        callee_defaults
+        and expr.call_type == IRCall.CallType.FUNC
+        and not through_dynamic
+        and len(rendered) == len(params) == len(call_args)
+        and not getattr(expr, "omitted_trailing", 0)
+    ):
+        for k in range(max(0, len(params) - 3), len(params) - 1):
+            arg = call_args[k]
+            if (
+                isinstance(params[k], Ref)
+                and _basic(params[k]) == "Bool"
+                and isinstance(arg, IRConst)
+                and arg.const_type == IRConst.ConstType.BOOL
+                and getattr(arg, "from_omitted_ref", False)
+                and not any(index >= k for index in typed_nulls)
+                and not any(isinstance(p, Ref) for p in params[:k])
+                and all(
+                    isinstance(params[j], Null)
+                    and _basic(params[j]) in ("I32", "F64")
+                    and _is_null_const(call_args[j])
+                    for j in range(k + 1, len(params))
+                )
+                and offset + k in callee_defaults
+            ):
+                name = "Int" if _basic(params[k + 1]) == "I32" else "Float"
+                typed = f"(null : Null<{name}>)"
+                return _with_comment(rendered[:k] + [typed] + rendered[k + 2 :], pos_comment)
+
     kept = []
     for i, text in enumerate(rendered):
-        arg = call_args[i]
         if (
-            not through_dynamic
-            and isinstance(arg, IRConst)
-            and arg.const_type == IRConst.ConstType.NULL
-            and isinstance(params[i], Ref)
+            omitted_ref(i)
             # A later bare `null` could be taken for this parameter, leaving the one it was for unfilled.
             and not any(
                 isinstance(later := call_args[j], IRConst) and later.const_type == IRConst.ConstType.NULL
@@ -1079,6 +1185,65 @@ def _retype_capture_aliases(body: str, captured: List[str], ir_function: Optiona
         retype,
         body,
     )
+
+
+def _capture_receiver_type(expr: IRBoundClosure, code: Bytecode) -> Optional[str]:
+    """Recover the static receiver type from the actual environment slot."""
+    signature = expr.fun.type.resolve(code).definition
+    if not isinstance(signature, Fun) or not signature.args or not expr.captures:
+        return None
+    env = signature.args[0].resolve(code).definition
+    if not isinstance(env, Enum) or len(env.constructs) != 1 or len(env.constructs[0].params) != 2:
+        return None
+    slot = env.constructs[0].params[0].resolve(code).definition
+    current = expr.captures[0].get_type().definition
+    seen: Set[int] = set()
+    while isinstance(current, Obj) and id(current) not in seen:
+        if current is slot:
+            name = current.name.resolve(code)
+            return name if re.fullmatch(r"[a-zA-Z_]\w*(?:\.\w+)*", name) else None
+        seen.add(id(current))
+        if current.super.value < 0:
+            break
+        current = current.super.resolve(code).definition
+    return None
+
+
+def _reverse_numeric_reads(left: IRExpression, right: IRExpression) -> bool:
+    """HL tests b < a for a > b. Only swap when source positions prove order."""
+
+    def span(expr: IRExpression) -> Optional[Tuple[int, int]]:
+        if not (
+            isinstance(expr, IRArithmetic)
+            and expr.op == IRArithmetic.ArithmeticType.MUL
+            and expr.get_type().kind.value == Type.Kind.F64.value
+            and expr.src_op_idxs
+        ):
+            return None
+        sites = set(expr.src_op_idxs)
+        pending: List[IRStatement] = [expr]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (IRLocal, IRConst)):
+                continue
+            if not isinstance(node, (IRArithmetic, IRCast, IRField)) or not node.src_op_idxs:
+                return None
+            sites.update(node.src_op_idxs)
+            pending.extend(node.get_children())
+        return min(sites), max(sites)
+
+    if isinstance(left, IRField) and isinstance(right, IRField):
+        if all(
+            isinstance(e.target, IRLocal)
+            and not e.dynamic
+            and e.src_op_idxs
+            and e.get_type().kind.value == Type.Kind.I32.value
+            for e in (left, right)
+        ):
+            return max(right.src_op_idxs) < min(left.src_op_idxs)
+        return False
+    a, b = span(left), span(right)
+    return a is not None and b is not None and b[1] < a[0]
 
 
 def _render_expression(
@@ -1380,6 +1545,9 @@ def _render_expression(
             ):
                 left_expr, right_expr = right_expr, left_expr
                 actual_op = swap_map[actual_op]
+            if actual_op == IRBoolExpr.CompareType.LT and _reverse_numeric_reads(left_expr, right_expr):
+                left_expr, right_expr = right_expr, left_expr
+                actual_op = IRBoolExpr.CompareType.GT
             constant = _constant_null_compare(left_expr, right_expr, actual_op)
             if constant is not None:
                 return constant
@@ -1574,6 +1742,19 @@ def _render_expression(
                 getattr(ir_function, "_inlined_closures", set()).add(expr.fun.findex.value)
                 captured = [_expression_to_haxe(c, code, ir_function) for c in expr.captures]
                 params, body = ctx_entry
+                alias = getattr(ir_function, "_receiver_alias", None)
+                if (
+                    alias
+                    and len(captured) == 2
+                    and strip(captured[0]) == "this"
+                    and f"{_CTX_MARK}0{_CTX_MARK}" in body
+                    and alias not in body
+                    and not any(alias in p for p in params)
+                ):
+                    receiver = _capture_receiver_type(expr, code)
+                    if receiver and getattr(ir_function, "_receiver_used", None) in (None, receiver):
+                        captured[0] = alias
+                        setattr(ir_function, "_receiver_used", receiver)
                 body = _unshadow_captures(body, captured)
                 body = _retype_capture_aliases(body, captured, ir_function)
                 body = re.sub(
@@ -1599,6 +1780,12 @@ def _render_expression(
         # A lambda reads its captured local when it runs; the closure bound the value when it was
         # made, so a later write to the local needs the `bind` form (a lambda would box the variable).
         stale = _written_after(expr, ir_function)
+        if not stale and getattr(expr, "prefer_function_form", False):
+            # An arrow would infer its types from the adapted signature and lose the Dynamic
+            # typing the adapter bridge needs; the `function` form keeps the declared types.
+            forced = _inline_block_closure(expr, obj_str, len(extra_args), code, ir_function)
+            if forced is not None:
+                return forced
         inline = None if stale else _inline_closure(expr, obj_str, len(extra_args), code, ir_function)
         if inline is not None:
             return inline
@@ -1637,10 +1824,12 @@ def _render_expression(
     elif isinstance(expr, IRPostIncrement):
         target_text = _expression_to_haxe(expr.target, code, ir_function)
         step = "++" if expr.delta > 0 else "--"
+        prefix, suffix = (step, "") if isinstance(expr, IRPreIncrement) else ("", step)
         unwrapped = _unwrap_span(target_text)
-        if unwrapped.startswith("(@:privateAccess ") and unwrapped.endswith(")"):
-            return f"{unwrapped[:-1]}{step})"  # the access wraps the whole place, not just its value
-        return f"{target_text}{step}"
+        access = "(@:privateAccess "
+        if unwrapped.startswith(access) and unwrapped.endswith(")"):
+            return f"{access}{prefix}{unwrapped[len(access) : -1]}{suffix})"
+        return f"{prefix}{target_text}{suffix}"
 
     elif isinstance(expr, IRStoreExpr):
         return f"({_store_chain(expr, code, ir_function)})"
@@ -1991,6 +2180,15 @@ def _render_expression(
                 )
                 return f"(cast {receiver} : {blit_class}).blit({', '.join(blit_args)})"
 
+            # A CallMethod whose receiver local is typed as a subclass that does
+            # not override the method would recompile to a direct Call
+            # (devirtualised). Name the declaring class on the receiver instead:
+            # `(recv : Declaring).method(...)` keeps the CallMethod.
+            widened_method = _widen_virtual_method_receiver(expr, code, ir_function)
+            if widened_method is not None:
+                args_str = ", ".join(_call_args(expr, code, ir_function))
+                return f"{widened_method}({args_str})"
+
             callee_str = _expression_to_haxe(expr.target, code, ir_function)
             if strip(callee_str) == "null":
                 # A constant-propagated optional callback (an inlined `?onDone`): Haxe
@@ -2178,6 +2376,9 @@ def _render_expression(
                     IRConst(code, IRConst.ConstType.FUN, idx=index),
                     [IRConst(code, IRConst.ConstType.NULL), *expr.constructor_args],
                 )
+                typed = expr.typed_null_args
+                if typed:
+                    ctor_call.typed_null_args = frozenset(k + 1 for k in typed)
                 # Trailing optional arguments the program left out are not in the list: the parameters still line up.
                 setattr(ctor_call, "omitted_trailing", len(ctor_sig.args) - 1 - len(expr.constructor_args))
                 with_refs = _call_args(ctor_call, code, ir_function, skip=1)
@@ -2190,7 +2391,9 @@ def _render_expression(
                     omitted_ok = all(
                         (k + 1) in own_defaults
                         for k, a in enumerate(expr.constructor_args)
-                        if _is_null_const(a) and isinstance(sig_args[k + 1].resolve(code).definition, Ref)
+                        if k not in typed
+                        and _is_null_const(a)
+                        and isinstance(sig_args[k + 1].resolve(code).definition, Ref)
                     )
                     if omitted_ok:
                         ctor_args = with_refs
@@ -2255,6 +2458,15 @@ def _render_expression(
             # a bare Int would be boxed as one.
             return f"({_expression_to_haxe(widened.expr, code, ir_function)} : Float)"
         inner = _expression_to_haxe(expr.expr, code, ir_function)
+        if (
+            expr.is_unsigned
+            and target_name in ("F32", "F64")
+            and source_name == "I32"
+            and not strip(inner).startswith(("cast ", "(cast "))
+        ):
+            # `ToUFloat`: the source used `UInt` (HL keeps it in an I32 register), which
+            # converts to Float unsigned; a bare Int operand would recompile to `ToSFloat`.
+            return f"({inner} : UInt)"
         boxed = expr.expr
         if (
             (
@@ -2292,13 +2504,23 @@ def _render_expression(
             # then unboxed: the read is a conversion of its own, which a `T` context would skip.
             inner = _spell_dynamic_cast(boxed, inner, code)
         if target_name == "I32" and source_name in {"F32", "F64"}:
-            return f"Std.int({inner})"
+            if expr.coercion or expr.unsafe:
+                # ToInt (Std.int's conversion) or an unchecked cast: `Std.int` re-emits it.
+                return f"Std.int({inner})"
+            # SafeCast F32/F64->I32 is the run-time `cast(e, Int)`; `Std.int` would
+            # compile to ToInt (or fold a literal to an Int constant).
+            return f"cast({inner}, Int)"
         if target_name in ("F32", "F64") and source_name == "I32" and isinstance(expr.expr, IRConst):
-            # A bare integer literal stays an Int wherever it is boxed (a Dynamic parameter);
-            # the ascription makes it a Single. For a Float it is the run-time widening the
-            # compiler makes of a literal it was not told is a Float (a constant given as one
-            # is folded): `f(2)` loads the Float directly, `f(cast 2)` widens an Int (an ascription would also fix a type variable to Float).
-            return f"({inner} : Single)" if target_name == "F32" else f"cast {inner}"
+            if expr.coercion:
+                # ToSFloat/ToUFloat of an integer literal: the ascription re-emits the
+                # widening (`(3 : Float)` -> ToSFloat); `cast 3` would box the Int as-is.
+                return f"({inner} : Single)" if target_name == "F32" else f"({inner} : Float)"
+            if not expr.unsafe:
+                # SafeCast I32->F32/F64: only the typed `cast(e, T)` re-emits the SafeCast;
+                # `cast 3` compiles to a bare ToDyn of the Int and `(: Single)` to ToSFloat.
+                haxe_name = "Single" if target_name == "F32" else "Float"
+                return f"cast({inner}, {haxe_name})"
+            return f"cast {inner}"
         if target_name == "I32" and source_name == "I64":
             # `Int64.low` of an inlined std call: the cast truncates to the low 32 bits.
             return f"{inner}.toInt()" if re.fullmatch(r"\w+", strip(inner)) else f"({inner} : hl.I64).toInt()"
@@ -2334,7 +2556,12 @@ def _render_expression(
         ):
             # The compiler built the literal as a structure of exactly its own fields, then
             # converted it to the structure the context wants. A literal under an expected
-            # structure is built dynamically instead, so only `cast` leaves it typed by itself.
+            # structure is built dynamically instead, so only `cast` leaves it typed by itself —
+            # unless the structure it was built as is the one the expected type would give it
+            # anyway (every written field at the target's own type, only defaulted fields left
+            # out), where the bare literal recompiles to the same two steps.
+            if _literal_conforms_to(expr.expr, target_def, code):
+                return inner
             return f"cast {inner}"
         if isinstance(target_def, Null) != isinstance(source_def, Null) or (
             isinstance(target_def, Null) and isinstance(source_def, Null)
@@ -2537,6 +2764,65 @@ def _inverted_bool_expr_to_haxe(expr: IRBoolExpr, code: Bytecode, ir_function: O
     return f"!({_expression_to_haxe(expr, code, ir_function)})"
 
 
+def _value_type_class_arms(
+    code: Bytecode, switch: IRSwitch, key: IRConst, body: IRBlock
+) -> Optional[List[Tuple[str, IRBlock]]]:
+    """Recover literal TClass cases from their class-object comparison ladder.
+
+    Only split when the capture disappears completely and the final fallback
+    is exactly the switch default. Retain the original order of the tests.
+    """
+    from .locals import _find_assignment_recursive
+
+    pattern = switch.enum_patterns.get(key)
+    if pattern is None or len(switch.case_values(key)) != 1 or len(pattern.slots) != 1:
+        return None
+    binding = pattern.slots.get(0)
+    enum = pattern.enum_type.resolve(code)
+    if not isinstance(binding, IRLocal) or not isinstance(enum.definition, Enum):
+        return None
+    if (
+        disasm.type_name(code, enum) != "ValueType"
+        or disasm.enum_construct_name(code, enum.definition, pattern.constructor_index) != "TClass"
+    ):
+        return None
+    classes = {"hl.types.$ArrayBase": "Array", "$String": "String"}
+    arms: List[Tuple[str, IRBlock]] = []
+    for _ in range(2):
+        if len(body.statements) != 1 or not isinstance(body.statements[0], IRConditional):
+            return None
+        test = body.statements[0]
+        cond = test.condition
+        if not isinstance(cond, IRBoolExpr) or cond.op != IRBoolExpr.CompareType.NEQ:
+            return None
+        if not isinstance(cond.left, IRConst) or cond.left.const_type != IRConst.ConstType.GLOBAL_OBJ:
+            return None
+        if cond.right != binding or test.false_block is None or test.true_block is None:
+            return None
+        name = classes.pop(disasm.type_name(code, cond.left.get_type()), None)
+        if name is None or _contains_local_name(binding.name, test.false_block):
+            return None
+        if _find_assignment_recursive(binding.name, test.false_block) is not None:
+            return None
+        arms.append((name, test.false_block))
+        body = test.true_block
+
+    if not switch.default or len(switch.default.statements) != 1 or len(body.statements) != 1:
+        return None
+    a, b = body.statements[0], switch.default.statements[0]
+    if not isinstance(a, IRAssign) or not isinstance(b, IRAssign):
+        return None
+    if not isinstance(a.target, IRLocal) or a.target != b.target or a.target == binding:
+        return None
+    if not isinstance(a.expr, IRConst) or not isinstance(b.expr, IRConst):
+        return None
+    if a.expr.const_type not in (IRConst.ConstType.FLOAT, IRConst.ConstType.INT):
+        return None
+    if a.expr.const_type != b.expr.const_type or repr(a.expr.value) != repr(b.expr.value):
+        return None
+    return arms
+
+
 def _generate_statements(
     statements: List[IRStatement],
     code: Bytecode,
@@ -2550,6 +2836,7 @@ def _generate_statements(
     op_to_line: Optional[Dict[int, int]] = None,
     base_offset: int = 0,
     unused_static_aliases: Optional[Set[str]] = None,
+    sunk_declarations: Optional[Dict[IRStatement, List[Tuple[str, str, Optional[str]]]]] = None,
 ) -> List[str]:
     output_lines: List[str] = []
     indent = _indent_str(indent_level)
@@ -2581,6 +2868,7 @@ def _generate_statements(
             op_to_line=op_to_line,
             base_offset=base_offset + len(output_lines),
             unused_static_aliases=unused_static_aliases,
+            sunk_declarations=sunk_declarations,
         )
 
     prev_render_subs = getattr(ir_function, "_render_subs", None)
@@ -2592,14 +2880,17 @@ def _generate_statements(
         setattr(ir_function, "_dead_pure_temps", dead_temps)
 
     for stmt_index, stmt in enumerate(statements):
-        if (
-            isinstance(stmt, IRAssign)
-            and isinstance(stmt.target, IRLocal)
-            and stmt.target.name in unused_static_aliases
-        ):
-            continue
-        if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal) and stmt.target.name in dead_temps:
-            continue  # a dead pure temporary: declaring/assigning it only costs a register
+        # The first mention can be a discarded read in a dead assignment.
+        if sunk_declarations and stmt in sunk_declarations:
+            for decl_name, decl_type, decl_init in sunk_declarations[stmt]:
+                init_str = f" = {decl_init}" if decl_init else ""
+                output_lines.append(
+                    f"{indent}var {_local_def(decl_name, ir_function)}: {decl_type}{init_str};"
+                )
+                declared_vars_in_scope.add(decl_name)
+        if isinstance(stmt, IRAssign) and isinstance(stmt.target, IRLocal):
+            if stmt.target.name in unused_static_aliases or stmt.target.name in dead_temps:
+                continue
         stmt_start_line = len(output_lines)
         # Substitutions are valid for the statement's own expressions unless a
         # local they depend on is overwritten before that expression is evaluated.
@@ -2612,6 +2903,12 @@ def _generate_statements(
         for key in list(render_subs.keys()):
             if key in redefined_before or render_subs[key][1] & redefined_before:
                 del render_subs[key]
+
+        if isinstance(stmt, IRConditional) and stmt in inline_declarations:
+            local_name, type_str = inline_declarations[stmt]
+            output_lines.append(f"{indent}var {_local_def(local_name, ir_function)}: {type_str};")
+            declared_vars_in_scope.add(local_name)
+            stmt_start_line = len(output_lines)
 
         if isinstance(stmt, IRBlock):  # Nested block, usually from if/else/loop bodies
             # HaxeBlock's content is generated by recursively calling _generate_statements
@@ -3509,6 +3806,16 @@ def _generate_statements(
                 switch_value_expr = stmt.value
             case_subs: List[Dict[IRLocal, Tuple[str, Set[IRLocal]]]] = []
             for case_value, case_block in stmt.cases.items():
+                arms = _value_type_class_arms(code, stmt, case_value, case_block)
+                if arms is not None:
+                    for class_name, arm in arms:
+                        output_lines.append(f"{indent}    case TClass({class_name}):")
+                        branch_subs = render_subs.copy()
+                        output_lines.extend(
+                            _gen(arm.statements, indent_level + 2, declared_vars_in_scope.copy(), branch_subs)
+                        )
+                        case_subs.append(branch_subs)
+                    continue
                 pattern = stmt.enum_patterns.get(case_value)
                 unbound: Optional[Set[str]] = getattr(ir_function, "_unbound_reads", None)
                 if unbound is None and ir_function is not None:
@@ -3704,6 +4011,7 @@ def _generate_statements(
                 registerable = (
                     reads == 1
                     and writes == 1
+                    and not stmt._keep_guard_input
                     and not _source_redefined_before_use(
                         ir_function.block,
                         stmt,
@@ -3711,7 +4019,7 @@ def _generate_statements(
                         {loc.name for loc in _free_locals_in_expr(stmt.expr)},
                     )
                 )
-            if registerable:
+            if registerable and not stmt._loop_bound_copy:
                 free_locals = _free_locals_in_expr(stmt.expr)
                 if stmt.target not in free_locals:
                     rendered_expr = _expression_to_haxe(stmt.expr, code, ir_function)
@@ -4161,6 +4469,9 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     variables: Dict[int, int] = {}
     returned_variable: Optional[int] = None
     variable_offset = 0
+    class_param_generic = None
+    class_param_bound = ""
+    class_var_name = ""
 
     core_fun_type_def = func_core.type.resolve(code).definition
     if isinstance(core_fun_type_def, Fun):
@@ -4172,6 +4483,14 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         )
         variables, returned_variable = _own_type_variables(
             code, func_core, containing, func_name_str, is_instance
+        )
+        # A `Class<T>` parameter whose callers pass `Class<X>` and cast the result
+        # to `X` is a type variable the erased `hl.Class` signature can't show
+        # (`recovery.typeargs.class_param_generics`).
+        class_param_generic = (
+            typeargs.class_param_generics(code, func_core)
+            if isinstance(core_fun_type_def, Fun) and not is_constructor
+            else None
         )
         # Slots the method's first declaring class types with one of its type parameters.
         class_obj = (
@@ -4190,6 +4509,15 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         variable_offset = (
             len(class_generics(code).params(containing.dynamic)) if containing is not None else 0
         )
+        if class_param_generic is not None:
+            # A free Dynamic result cast to the class argument is this same
+            # variable, not a second, independent return-only type parameter.
+            if class_param_generic.returns_var and returned_variable not in variables.values():
+                returned_variable = None
+            used = set(variables.values())
+            if returned_variable is not None:
+                used.add(returned_variable)
+            class_var_name = _type_variable_name(variable_offset + max(used, default=-1) + 1)
         for i, arg_type_idx in enumerate(core_fun_type_def.args[start_arg:]):
             arg_core_type = arg_type_idx.resolve(code)
             interface_erased = False
@@ -4200,7 +4528,13 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                 if i in erased
                 else disasm._haxe_annotation(code, arg_core_type)
             )
-            if i in class_args:
+            if (
+                class_param_generic is not None
+                and start_arg + i == class_param_generic.param
+                and class_var_name
+            ):
+                arg_haxe_type_name = f"Class<{class_var_name}>"
+            elif i in class_args:
                 arg_haxe_type_name = class_args[i]
             elif start_arg + i in variables:
                 variable = _type_variable_name(variables[start_arg + i] + variable_offset)
@@ -4338,6 +4672,11 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             return_type_str = _type_variable_name(returned_variable + variable_offset)
             # No parameter has the variable's type: what is returned is converted to it.
             setattr(ir_func, "_free_return", returned_variable not in variables.values())
+        elif class_param_generic is not None and class_param_generic.returns_var and class_var_name:
+            # The erased return type is the variable's bound.
+            class_param_bound = "" if return_type_str == "Dynamic" else return_type_str
+            return_type_str = class_var_name
+            setattr(ir_func, "_free_return", True)
 
     # Constructors do not declare a return type in Haxe.
     if is_constructor or abstract_constructor:
@@ -4346,16 +4685,26 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
     params_joined_str = ", ".join(_param_def(p, ir_func) for p in params_str_list)
     ret_decl = f": {return_type_str}" if return_type_str else ""
     constraints = typeargs.constraints(code, func_core) if variables else {}
+    class_param_decl = ""
+    if class_param_generic is not None and class_var_name:
+        bound = f":{class_param_bound}" if class_param_bound else ""
+        class_param_decl = f"{class_var_name}{bound}"
     type_params = (
         "<"
         + ", ".join(
-            _type_variable_name(n + variable_offset) + _constraint_text(code, constraints.get(n))
-            for n in sorted(
-                {*variables.values(), *([] if returned_variable is None else [returned_variable])}
-            )
+            [
+                *(
+                    _type_variable_name(n + variable_offset) + _constraint_text(code, constraints.get(n))
+                    for n in sorted(
+                        {*variables.values(), *([] if returned_variable is None else [returned_variable])}
+                    )
+                ),
+                *([class_param_decl] if class_param_decl else []),
+            ]
         )
         + ">"
-        if isinstance(core_fun_type_def, Fun) and (variables or returned_variable is not None)
+        if isinstance(core_fun_type_def, Fun)
+        and (variables or returned_variable is not None or class_param_decl)
         else ""
     )
     access_kw = "public "
@@ -4476,7 +4825,24 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             local_types[name] = boxed.group(1)
     catch_locals = _collect_catch_local_names(ir_func.block)
     foreach_elem_names = _collect_foreach_elem_names(ir_func.block)
+    # Haxe numbers captures by declaration order. A receiver first
+    # mentioned inside a lambda may follow its other captured local.
+    # Reserve a name before local declarations, then emit it only if used.
+    alias = "_capturedThis"
+    if (
+        not is_instance
+        or is_constructor
+        or abstract_constructor
+        or alias in initial_declared_vars
+        or alias in local_types
+        or any(local.name == alias for local in ir_func.all_locals)
+    ):
+        alias = None
+    setattr(ir_func, "_receiver_alias", alias)
+    setattr(ir_func, "_receiver_used", None)
+    declaration_start = len(output_lines)
     inline_declarations: Dict[IRStatement, Tuple[str, str]] = {}  # stmt → (name, type_str)
+    sunk_declarations: Dict[IRStatement, List[Tuple[str, str, Optional[str]]]] = {}
     with _memoized_local_reads():
         _plan_declarations(
             ir_func,
@@ -4486,6 +4852,7 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
             foreach_elem_names,
             inline_declarations,
             output_lines,
+            sunk_declarations,
         )
     op_to_line: Dict[int, int] = {}
     setattr(ir_func, "_read_write_counts", None)
@@ -4499,12 +4866,21 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
         inline_declarations=inline_declarations,
         op_to_line=op_to_line,
         base_offset=len(output_lines),
+        sunk_declarations=sunk_declarations,
         unused_static_aliases=unused_static_aliases,
     )
     # Suppress trailing bare `return;` for Void functions and constructors — it's implicit.
     is_void_return = return_type_str in ("Void", "void") or is_constructor or abstract_constructor
     if is_void_return and body_lines and body_lines[-1].strip() == "return;":
         body_lines = body_lines[:-1]
+    receiver = getattr(ir_func, "_receiver_used", None)
+    setattr(ir_func, "_receiver_alias", None)
+    setattr(ir_func, "_receiver_used", None)
+    if receiver:
+        output_lines.insert(
+            declaration_start, "    " * (base_indent + 1) + f"var {alias}: {receiver} = this;"
+        )
+        op_to_line = {op: line + 1 for op, line in op_to_line.items()}
     output_lines.extend(body_lines)
 
     output_lines.append("}")
@@ -4842,6 +5218,54 @@ def _rewrite_constructor_call(
         return ""
 
     return None
+
+
+def _widen_virtual_method_receiver(
+    expr: IRCall, code: Bytecode, ir_function: Optional[IRFunction]
+) -> Optional[str]:
+    """`(recv : Declaring).method` when a CallMethod's receiver local is typed as a
+    proper subclass of the class whose method-table slot was called.
+
+    Haxe devirtualises `sub.method()` into a direct `Call` when `sub`'s static
+    type does not override `method`; the original bytecode's `CallMethod`
+    dispatched through the declaring class. Returns the callee text
+    (`(recv : Declaring).method`), or None when no widening is needed or the
+    shape is unrecognized.
+    """
+    if expr.call_type != IRCall.CallType.METHOD:
+        return None
+    target = expr.target
+    if not (isinstance(target, IRField) and target.call_method_fun is not None):
+        return None
+    receiver = target.target
+    if not (isinstance(receiver, IRLocal) and receiver.name != "this"):
+        return None
+    recv_def = receiver.get_type().definition
+    if not isinstance(recv_def, Obj):
+        return None
+    fun = target.call_method_fun
+    full = code.full_func_name(fun)
+    if not full or "." not in full:
+        return None
+    decl_name, _method = full.rsplit(".", 1)
+    decl_name = destaticify(decl_name)
+    # The declaring Obj: the class half of the qualified name, resolved back to
+    # a type so the ancestry check compares objects, not strings.
+    owner = code.get_proto_owner(fun.findex.value)
+    if owner is None:
+        return None
+    recv_obj = recv_def.dynamic if recv_def.is_static else recv_def
+    decl_obj = owner.dynamic if owner.is_static else owner
+    if recv_obj is None or decl_obj is None or recv_obj is decl_obj:
+        return None
+    if not _is_ancestor(code, decl_obj, recv_obj):
+        return None
+    recv_text = _expression_to_haxe(receiver, code, ir_function)
+    if _needs_receiver_parens(recv_text):
+        recv_text = f"({recv_text})"
+    # A private std member keeps its `@:privateAccess` wrapper.
+    access = f"({recv_text} : {decl_name}).{target.field_name}"
+    return _std_private_access(access, decl_obj, target.field_name, code, ir_function)
 
 
 def _try_instance_method_call(

@@ -4,7 +4,7 @@ import re
 import threading
 import weakref
 from dataclasses import dataclass, field
-from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Set, Tuple, Union
 
 from ..core import (
     Bytecode,
@@ -262,6 +262,99 @@ def constraints(code: Bytecode, func: Function | Native) -> Dict[int, Dict[str, 
 
 
 # ============================================================================
+# classparams
+#
+# Recovery of `function f<T:Base>(c:Class<T>):T`-style generics whose parameter
+# erases to `hl.Class` and whose return erases to the bound — no `Dyn` anywhere,
+# so `_compute_variables` cannot see them.
+#
+# The evidence is at the call sites: an argument register typed with a class's
+# static object (`$Sub`) is a `Class<Sub>` value, and a result the compiler
+# `UnsafeCast`s to `Sub` is evidence that `T = Sub`. Different classes passed
+# alone are weaker evidence: a `Class<Dynamic>` also accepts them.
+# ============================================================================
+
+
+class ClassParamGeneric(NamedTuple):
+    """A `Class<T>` parameter recovered as a type variable.
+
+    `param` is the index into the function's argument types (receiver included);
+    `returns_var` is True when callers show the result cast to the passed class,
+    i.e. the return type is `T` rather than the erased bound."""
+
+    param: int
+    returns_var: bool
+
+
+def _is_class_type(code: Bytecode, typ: "tIndex") -> bool:
+    definition = typ.resolve(code).definition
+    return isinstance(definition, Obj) and definition.name.resolve(code) == "hl.Class"
+
+
+def _class_arg_type(code: Bytecode, caller: Function, op: Opcode, position: int) -> Optional[Obj]:
+    """The instance type X of a `Class<X>` argument, if it has one."""
+    args = _call_args(op)
+    if args is None or position >= len(args):
+        return None
+    reg = caller.regs[args[position]].resolve(code).definition
+    if not (isinstance(reg, Obj) and reg.is_static):
+        return None
+    try:
+        return reg.dynamic
+    except ValueError:
+        # An enum's `$` object has no corresponding instance class.
+        return None
+
+
+def _result_cast_to(code: Bytecode, caller: Function, op_index: int, instance: Obj) -> bool:
+    """True if the call's result register is `UnsafeCast` to `instance` straight away."""
+    op = caller.ops[op_index]
+    dst = op.df.get("dst")
+    if dst is None or op_index + 1 >= len(caller.ops):
+        return False
+    following = caller.ops[op_index + 1]
+    if following.op != "UnsafeCast" or following.df["src"].value != dst.value:
+        return False
+    cast_type = caller.regs[following.df["dst"].value].resolve(code).definition
+    return cast_type is instance
+
+
+def class_param_generics(code: Bytecode, func: Function | Native) -> Optional[ClassParamGeneric]:
+    """The `Class<T>` type parameter of `func`, when its callers prove one."""
+    if not isinstance(func, Function):
+        return None
+    signature = func.type.resolve(code).definition
+    if not isinstance(signature, Fun):
+        return None
+    # The xref index already groups callers by function. Inspect only this
+    # signature's candidates, not every function in the image on first use.
+    fallback = None
+    for position, arg in enumerate(signature.args):
+        if not _is_class_type(code, arg):
+            continue
+        if code.partial_func_name(func) == "__constructor__":
+            return None
+        first = None
+        for ref in code.xref_index().callers_of(func.findex.value):
+            if ref.opcode_index is None:
+                continue
+            caller = code.fn(ref.source_index, native=False)
+            if not isinstance(caller, Function):
+                continue
+            op = caller.ops[ref.opcode_index]
+            instance = _class_arg_type(code, caller, op, position)
+            if instance is None:
+                continue
+            if _result_cast_to(code, caller, ref.opcode_index, instance):
+                return ClassParamGeneric(position, True)
+            if first is None:
+                first = instance
+            elif instance is not first and fallback is None:
+                fallback = ClassParamGeneric(position, False)
+    return fallback
+
+
+# ============================================================================
 # enumparams
 #
 # Recovery of the parameters that hold an `Enum<T>`.
@@ -420,6 +513,12 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
             return r
 
         evidence: Dict[int, Set[str]] = {}
+        # Keep the type paired with its own annotation. A register can hold
+        # several subtypes, and a boxed basic has no corresponding Type here.
+        evidence_types: Dict[Tuple[int, str], Type] = {}
+        allocations: List[Tuple[int, Type]] = []
+        type_regs: Dict[int, Type] = {}
+        pending_alloc: Dict[int, Type] = {}
         nested: List[Tuple[int, int]] = []
         backing: Dict[int, int] = {}
         poisoned: Set[int] = set()
@@ -456,7 +555,7 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                     return ops[earlier]
             return None
 
-        def stored_name(reg: int, at: int) -> Optional[str]:
+        def stored_name(reg: int, at: int) -> Optional[Tuple[str, Optional[Type]]]:
             typ = func.regs[reg].resolve(code)
             annotation = element_name(typ)
             if annotation is not None:
@@ -465,7 +564,7 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                     trusted = writer is not None and writer.op == "UnsafeCast"
                     if typ.definition.super.value >= 0 and not trusted:
                         return None
-                return annotation
+                return annotation, typ
             if typ.kind.value == Type.Kind.DYN.value:
                 writer = last_writer(reg, at)
                 if writer is not None and writer.op == "ToDyn" and writer.df.get("src") is not None:
@@ -476,8 +575,14 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                         Type.Kind.F64.value,
                         Type.Kind.BOOL.value,
                     ):
-                        return "Null\u003c" + disasm._haxe_annotation(code, source) + "\u003e"
+                        return "Null\u003c" + disasm._haxe_annotation(code, source) + "\u003e", None
             return None
+
+        def add_evidence(reg: int, found: Tuple[str, Optional[Type]]) -> None:
+            name, typ = found
+            evidence.setdefault(reg, set()).add(name)
+            if typ is not None:
+                evidence_types[reg, name] = typ
 
         def followed_conversion(at: int, reg: int) -> Optional[Opcode]:
             current = reg
@@ -504,18 +609,35 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
         for index, op in enumerate(ops):
             name, df = op.op, op.df
             written = df.get("dst")
+            if written is not None:
+                type_regs.pop(written.value, None)
+                pending_alloc.pop(written.value, None)
+                backing.pop(written.value, None)
             if written is not None and regs[written.value] in array_types and name not in _CAST_OR_COPY:
                 # A value read off a field, a global or a user function has the type that declares
                 # it, which names no element type: a declaration naming one would not accept it.
                 if not _from_std_array_code(code, op):
                     poisoned.add(written.value)
-            if name == "Mov":
+            if name == "Type":
+                type_regs[df["dst"].value] = df["ty"].resolve(code)
+            elif name == "Mov":
                 if (
                     regs[df["dst"].value] in array_types
                     and regs[df["src"].value] in array_types
                     and df["dst"].value not in reused
                 ):
                     parent[find(df["dst"].value)] = find(df["src"].value)
+            elif (
+                name == "Call2"
+                and df["arg0"].value in type_regs
+                and isinstance(native := code.fn(df["fun"].value), Native)
+                and native.name.resolve(code) == "alloc_array"
+            ):
+                pending_alloc[df["dst"].value] = type_regs[df["arg0"].value]
+            elif name == "Call1" and df.get("arg0") is not None and df["arg0"].value in pending_alloc:
+                elem = pending_alloc.pop(df["arg0"].value)
+                if regs[df["dst"].value] in array_types:
+                    allocations.append((df["dst"].value, elem))
             elif name == "Field" and regs[df["obj"].value] in array_types:
                 owner = code.types[regs[df["obj"].value]].definition
                 if isinstance(owner, Obj) and _field_name(code, owner, df["field"].value) == "array":
@@ -530,13 +652,14 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                     continue
                 if follow.op == "SafeCast":
                     continue
-                ann = element_name(func.regs[follow.df["dst"].value].resolve(code))
+                element = func.regs[follow.df["dst"].value].resolve(code)
+                ann = element_name(element)
                 if ann is not None:
-                    evidence.setdefault(backing[df["array"].value], set()).add(ann)
+                    add_evidence(backing[df["array"].value], (ann, element))
             elif name == "SetArray" and df["array"].value in backing:
                 stored = stored_name(df["src"].value, index)
                 if stored is not None:
-                    evidence.setdefault(backing[df["array"].value], set()).add(stored)
+                    add_evidence(backing[df["array"].value], stored)
             elif name is not None and name.startswith("Call") and "fun" in df:
                 args = _call_args(op)
                 if args and regs[args[0]] in array_types:
@@ -550,16 +673,17 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                     if value_at is not None:
                         stored = stored_name(value_at, index)
                         if stored is not None:
-                            evidence.setdefault(args[0], set()).add(stored)
+                            add_evidence(args[0], stored)
                     elif cname in ("hl.types.ArrayObj.pop", "hl.types.ArrayObj.shift") and "dst" in df:
                         follow = followed_conversion(index, df["dst"].value)
                         if follow is not None and follow.op != "SafeCast":
                             if regs[follow.df["dst"].value] in array_types:
                                 nested.append((args[0], follow.df["dst"].value))
                             else:
-                                popped = element_name(func.regs[follow.df["dst"].value].resolve(code))
+                                element = func.regs[follow.df["dst"].value].resolve(code)
+                                popped = element_name(element)
                                 if popped is not None:
-                                    evidence.setdefault(args[0], set()).add(popped)
+                                    add_evidence(args[0], (popped, element))
 
         def solve() -> Dict[int, Set[str]]:
             solved: Dict[int, Set[str]] = {}
@@ -575,14 +699,69 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                 if names is not None and len(names) == 1:
                     evidence.setdefault(outer, set()).add(f"Array<{next(iter(names))}>")
             solved = solve()
-        for reg in list(parent):
-            names_here: Optional[Set[str]] = solved.get(find(reg))
-            if (
-                names_here is not None
-                and len(names_here) == 1
-                and regs[reg] in array_types
-                and find(reg) not in unrefinable
+
+        def alloc_annotation(elem: Type) -> Optional[str]:
+            """The element type `alloc_array(T, n)` recorded, as an annotation, when it names one."""
+            if elem.kind.value in (Type.Kind.DYN.value, Type.Kind.VOID.value):
+                return None
+            if isinstance(elem.definition, Obj) and elem.definition.name.resolve(code) in (
+                "hl.types.ArrayObj",
+                "hl.types.ArrayDyn",
             ):
+                return None
+            annotation = disasm._haxe_annotation(code, elem)
+            return None if annotation == "Dynamic" else annotation
+
+        def is_subtype(sub: Type, sup: Type) -> bool:
+            """`sub`'s class chain contains `sup` (pushes only ever prove subtypes of the declared element)."""
+            sub_def, sup_def = sub.definition, sup.definition
+            if not (isinstance(sub_def, Obj) and isinstance(sup_def, Obj)):
+                return sub_def is sup_def
+            seen: Set[int] = set()
+            current: Optional[Obj] = sub_def
+            while current is not None and id(current) not in seen:
+                if current is sup_def:
+                    return True
+                seen.add(id(current))
+                sup_ref = current.super
+                nxt = sup_ref.resolve(code).definition if sup_ref.value >= 0 else None
+                current = nxt if isinstance(nxt, Obj) else None
+            return False
+
+        # Resolve allocations after all copies have been joined. An allocation
+        # alone is evidence (even an empty array may never be read or pushed).
+        # Conflicting allocations on a reused register invalidate the hint.
+        declared: Dict[int, Tuple[str, Type]] = {}
+        conflicted: Set[int] = set()
+        for reg, elem in allocations:
+            root = find(reg)
+            annotation = alloc_annotation(elem)
+            if annotation is None or (root in declared and declared[root][0] != annotation):
+                conflicted.add(root)
+            else:
+                declared[root] = (annotation, elem)
+        for root in conflicted:
+            declared.pop(root, None)
+        if declared:
+            for member, names in evidence.items():
+                root = find(member)
+                if root not in declared:
+                    continue
+                annotation, elem = declared[root]
+                for name in names:
+                    typ = evidence_types.get((member, name))
+                    if name != annotation and (typ is None or not is_subtype(typ, elem)):
+                        del declared[root]
+                        break
+
+        for reg in parent:
+            root = find(reg)
+            if regs[reg] not in array_types or root in unrefinable:
+                continue
+            names_here = solved.get(root)
+            if root in declared:
+                result[(func.findex.value, reg)] = declared[root][0]
+            elif names_here is not None and len(names_here) == 1:
                 result[(func.findex.value, reg)] = next(iter(names_here))
     return result
 
@@ -885,6 +1064,7 @@ def _register_webs(
         else:
             following = [i + 1]
         successors.append([k for k in following if 0 <= k < count])
+    writes = [_op_writes(op) for op in ops]
     entry: _State = {reg: frozenset({-1}) for reg in registers}
     states: List[Optional[_State]] = [None] * count
     if count:
@@ -896,7 +1076,7 @@ def _register_webs(
         queued.discard(i)
         state = states[i]
         assert state is not None
-        written = _op_writes(ops[i])
+        written = writes[i]
         out = state
         if written is not None and written in registers:
             out = dict(state)
@@ -906,8 +1086,17 @@ def _register_webs(
             if before is None:
                 states[k] = out
             else:
-                merged: _State = {reg: before[reg] | out.get(reg, frozenset()) for reg in registers}
-                if merged == before:
+                if before is out:
+                    continue
+                merged: Optional[_State] = None
+                for reg, incoming in out.items():
+                    have = before[reg]
+                    if incoming <= have:
+                        continue
+                    if merged is None:
+                        merged = dict(before)
+                    merged[reg] = have | incoming
+                if merged is None:
                     continue
                 states[k] = merged
             if k not in queued:
@@ -934,8 +1123,7 @@ def _register_webs(
             if defs:
                 reads[(i, reg)] = defs[0]
     def_web: Dict[Tuple[int, int], int] = {}
-    for i, op in enumerate(ops):
-        written = _op_writes(op)
+    for i, written in enumerate(writes):
         if written is not None and written in registers:
             def_web[(written, i)] = find(i)
     return def_web, {key: find(d) for key, d in reads.items()}

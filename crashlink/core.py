@@ -1643,6 +1643,7 @@ class Opcode(Serialisable):
                     raise InvalidOpCode(f"Negative reference in {op}.{param}")
             elif sign_check == _SIGN_REGS and any(reg.value < 0 for reg in operand.value):
                 raise InvalidOpCode(f"Negative register in {op}.{param}")
+            # Operand wrappers are mutable: each occurrence must be independently editable.
             df[param] = operand
         return self
 
@@ -2181,6 +2182,8 @@ class Bytecode(Serialisable):
         """
         self._findex_map = None
         self._callers_map = None
+        self.__dict__.pop("_string_alloc", None)
+        self.__dict__.pop("_signers", None)
         # The decompiler's global -> enum-constructor map is traced out of the
         # static initializers' opcodes, so mutating functions invalidates it too.
         self._enum_global_map = None
@@ -2206,6 +2209,27 @@ class Bytecode(Serialisable):
         self._recursive_private = {}
         self._recursive_used = {}
 
+    def close(self) -> None:
+        """Release everything derived from the image so a long-lived process can
+        drop it: the xref/search/source indices, the equivalence signers, and
+        every lazily-built analysis cache. The deserialised types, functions and
+        constants stay usable — the dropped indexes rebuild on next access.
+        `initialized_globals`, the virtual tables and user annotations are NOT
+        touched: they are not lazily rebuildable. Call this when done with an
+        image; usable as a context manager (`with Bytecode.from_path(...) as
+        code:`) to free the indexes eagerly."""
+        self.invalidate_code_caches()
+        self.invalidate_proto_field_cache()
+        self._type_index_by_def = None
+        self._plugin_optimizer_classes = None
+        self.cached_all = None
+
+    def __enter__(self) -> "Bytecode":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
     def invalidate_proto_field_cache(self) -> None:
         """
         Invalidates the lazily-built findex -> Proto/Field maps. Call this after mutating
@@ -2215,6 +2239,10 @@ class Bytecode(Serialisable):
         self._field_map = None
         self._proto_owner_map = None
         self._field_owner_map = None
+        self.__dict__.pop("_type_names", None)
+        self.__dict__.pop("_subclass_memo", None)
+        self.__dict__.pop("_string_alloc", None)
+        self.__dict__.pop("_signers", None)
 
     def _build_proto_field_maps(self) -> None:
         proto_map: Dict[int, "Proto"] = {}

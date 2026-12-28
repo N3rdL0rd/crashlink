@@ -286,17 +286,43 @@ def _record_array_source(
             arr_type = expr.get_type()
         except Exception:
             return
-        if _array_type_name(arr_type, code) in _ERASED_ARRAY_TYPES:
-            # A referenced class rendered later can pick up this field type.
+        # ArrayDyn represents an explicitly dynamic or generic array. A cast
+        # at one use cannot narrow the field, including on a structure.
+        if _array_type_name(arr_type, code) == "hl.types.ArrayObj":
             cls = _class_name_of(expr.target, code)
-            # A field holding an ArrayDyn is declared `Array<Dynamic>` (or `Array<T>` of a generic class): what
-            # one user does with it says nothing about the others.
-            if cls is not None and _array_type_name(arr_type, code) != "hl.types.ArrayDyn":
+            if cls is not None:
                 key = (cls, expr.field_name)
                 previous = global_cache.get(key)
                 global_cache[key] = (
                     elem_type if previous is None else _join_class_types(previous, elem_type, code)
                 )
+            else:
+                try:
+                    structure = expr.target.get_type().definition
+                except Exception:
+                    structure = None
+                if isinstance(structure, Virtual):
+                    _record_virtual_field_elem(code, structure, expr.field_name, elem_type)
+
+
+def _record_virtual_field_elem(
+    code: Bytecode, structure: Virtual, field_name: str, elem_type: Optional[Type]
+) -> None:
+    """Record the element type a structure's erased array field holds, from how the image uses it.
+
+    `erased_array_slots` only sees the `alloc_array(T, n)` of arrays stored into the field;
+    an array that only ever flows in through parameters or reads still has its element type
+    in the `ToVirtual`/`SafeCast` the compiler puts on each element read, which is what
+    `_record_array_source` was called with. Disagreeing uses leave the field erased."""
+    if elem_type is None or _is_uninformative(elem_type, code):
+        return
+    slots = disasm.erased_array_slots(code)
+    key = ("field", id(structure), field_name)
+    existing = slots.get(key)
+    if existing is None:
+        slots[key] = elem_type
+    elif code.type_index_of(existing.definition) != code.type_index_of(elem_type.definition):
+        slots[key] = _get_type_in_code(code, "Dyn")
 
 
 def _class_chain(typ: Type, code: Bytecode) -> List[Type]:

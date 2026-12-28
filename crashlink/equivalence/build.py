@@ -6,8 +6,8 @@ import struct
 import sys
 from typing import Dict, List, Optional, Set, Tuple, Union, cast
 
-from ..core import Bytecode, Enum, Fun, Function, Type
-from .lift import Block, Lifted, Unsupported, liveness
+from ..core import Bytecode, Enum, Fun, Function, Opcode, Ref, Type, tIndex
+from .lift import Block, Lifted, Unsupported, liveness, uses_defs
 from .names import FLOAT_KINDS, INT_KINDS, VOID_KIND, Namer, is_closure_ctx_name
 
 # ============================================================================
@@ -60,6 +60,18 @@ class Graph:
         self._consed: Dict[Tuple[object, ...], Node] = {}
         self._alias: Dict[int, Node] = {}
 
+    def strip_nullchecks_from_pure(self) -> None:
+        """A load is ordered against writes, not against null checks. Only strip its
+        memory input: a memory phi or catch history still records the checks, and
+        `safecast` can be either a pure conversion or a throwing effect."""
+        for node in self.nodes:
+            if node.kind not in ("load", "cellread", "global") or not node.args:
+                continue
+            mem = self.find(node.args[-1])
+            while mem.kind in ("nullcheck", "nullchecks"):
+                mem = self.find(mem.args[0])
+            node.args[-1] = mem
+
     def _new(self, kind: str, attrs: Tuple[object, ...], args: List[Node], nonnull: bool, ty: str) -> Node:
         node = Node(len(self.nodes), kind, attrs, args, nonnull, ty)
         self.nodes.append(node)
@@ -101,31 +113,66 @@ class Graph:
         """Replace phis whose operands all come down to one other value."""
         phis = [n for n in self.nodes if n.kind == "phi"]
         while True:
-            external: Dict[int, Optional[set]] = {}
-            # `external[p]` = the non-phi values reachable through chains of phi operands
-            sets: Dict[int, set] = {p.id: set() for p in phis}
-            changed = True
-            while changed:
-                changed = False
-                for p in phis:
-                    if p.id in self._alias:
+            # Resolve every phi's operands once per outer pass: `_alias` is constant while
+            # the source sets below are computed, so `find` cannot change its answer inside
+            # the fixpoint. `direct[p]` are the non-phi operand ids, `via[p]` the phi operand
+            # ids whose source sets p absorbs.
+            direct: Dict[int, Set[int]] = {}
+            via: Dict[int, List[int]] = {}
+            users: Dict[int, List[int]] = {}
+            single: Dict[int, Node] = {}
+            for p in phis:
+                if p.id in self._alias:
+                    continue
+                resolved = [self.find(operand) for operand in p.args]
+                # A phi whose operands are all the same node is that node, whatever
+                # the node's own provenance: the source-set rule below only sees
+                # through to non-phi leaves and misses this case.
+                if resolved and resolved[0] is not p and all(a is resolved[0] for a in resolved):
+                    single[p.id] = resolved[0]
+                d: Set[int] = set()
+                v: List[int] = []
+                for operand in resolved:
+                    if operand.kind == "phi":
+                        v.append(operand.id)
+                    else:
+                        d.add(operand.id)
+                direct[p.id] = d
+                via[p.id] = v
+                for src in v:
+                    users.setdefault(src, []).append(p.id)
+            # `sets[p]` = the non-phi values reachable through chains of phi operands. Sets
+            # only grow; a phi's set can only change when one of its phi operands' sets did,
+            # so a worklist over `users` reaches the same fixpoint as rescanning every phi
+            # until quiet.
+            sets: Dict[int, set] = {pid: set(d) for pid, d in direct.items()}
+            # Every phi with phi-users must push its (initially direct) set once: a phi
+            # whose own operands are all non-phi still has a set others absorb.
+            worklist = [pid for pid in sets if users.get(pid)]
+            in_work = {pid: bool(users.get(pid)) for pid in sets}
+            while worklist:
+                src = worklist.pop()
+                in_work[src] = False
+                add = sets[src]
+                if not add:
+                    continue
+                for pid in users.get(src, ()):
+                    if pid in self._alias or pid not in sets:
                         continue
-                    acc = sets[p.id]
+                    acc = sets[pid]
                     before = len(acc)
-                    for operand in p.args:
-                        operand = self.find(operand)
-                        if operand.kind == "phi":
-                            acc |= sets[operand.id]
-                        else:
-                            acc.add(operand.id)
-                    if len(acc) != before:
-                        changed = True
-            del external
+                    acc |= add
+                    if len(acc) != before and not in_work[pid]:
+                        in_work[pid] = True
+                        worklist.append(pid)
             done = True
             for p in phis:
                 if p.id in self._alias:
                     continue
-                if len(sets[p.id]) == 1:
+                if p.id in single:
+                    self.alias(p, single[p.id])
+                    done = False
+                elif len(sets[p.id]) == 1:
                     (only,) = sets[p.id]
                     self.alias(p, self.nodes[only])
                     done = False
@@ -159,6 +206,40 @@ WIDTH = {3: 32, 4: 64}
 """Integer kinds whose arithmetic is folded, by bit width."""
 OUT_ONLY = {("native", "std.itos"), ("native", "std.ftos")}
 """Natives whose second argument is an out-parameter."""
+
+_DEFAULT_CONST_OPS = ("Bool", "Int", "Float", "Null", "String")
+"""The constant opcodes a defaulted by-ref parameter's prologue can materialise."""
+
+
+def _float_literal(value: float, kind: int) -> str:
+    """Round on every register write, including loads from the double-precision pool."""
+    if kind == 5:
+        value = struct.unpack("f", struct.pack("f", value))[0]
+    return repr(float(value))
+
+
+def _default_value_key(
+    op, code: Bytecode, namer: Namer, regs: List[tIndex]
+) -> Optional[Tuple[str, Tuple[object, ...]]]:
+    """The value-graph node `(kind, attrs)` the constant op produces, or None for other ops."""
+    name = op.op
+    df = op.df
+    dst = df["dst"].value
+    desc = namer.type_index(regs[dst].value)
+    if name == "Bool":
+        return "int", (desc, int(df["value"].value))
+    if name == "Int":
+        value = df["ptr"].resolve(code).value
+        return "int", (desc, _normal_int(int(value), namer.kind_of(regs[dst].value)))
+    if name == "Float":
+        return "float", (desc, _float_literal(df["ptr"].resolve(code).value, namer.kind_of(regs[dst].value)))
+    if name == "Null":
+        return "null", ()
+    if name == "String":
+        return "str", (df["ptr"].resolve(code),)
+    return None
+
+
 COMMUTES = {"Add", "Mul", "And", "Or", "Xor"}
 ARITH = {"Add", "Sub", "Mul", "SDiv", "UDiv", "SMod", "UMod", "Shl", "SShr", "UShr", "And", "Or", "Xor"}
 ARRAY_LENGTH_FIELDS = ("obj:hl.types.ArrayObj",)
@@ -185,6 +266,25 @@ def _is_pos_infos(desc: str) -> bool:
 
 
 _POS_FIELDS = frozenset({"fileName", "lineNumber", "className", "methodName"})
+
+_DYNAMIC_KINDS = frozenset({9, 10, 11, 12, 15, 16, 17, 18, 19})
+"""Kinds `hl_is_dynamic` accepts (plus `HNULL`, kind 19): pointer/vdynamic values for
+which a null check short-circuits before any type test."""
+
+_NUM_DESCS = frozenset({"I32", "I64", "U8", "U16", "F32", "F64", "Bool"})
+
+
+def _is_dynamic_kind(kind: int) -> bool:
+    return kind in _DYNAMIC_KINDS
+
+
+def _null_num_to_num(sdesc: str, dst_kind: int) -> bool:
+    """`sdesc` is `Null(<num>)` and `dst_kind` is numeric: the `SafeCast` cannot throw."""
+    if dst_kind not in INT_KINDS and dst_kind not in FLOAT_KINDS:
+        return False
+    if not (sdesc.startswith("Null(") and sdesc.endswith(")")):
+        return False
+    return sdesc[5:-1] in _NUM_DESCS
 
 
 def _is_dynamic_pos_infos(fields: Dict[Tuple[str, object], Node]) -> bool:
@@ -259,7 +359,7 @@ class Builder:
         self.facts_out: Dict[int, Set[int]] = {}
         self.edge_facts: Dict[Tuple[int, int], Set[int]] = {}
         self.facts: Set[int] = set()
-        self.overrides: Dict[int, Dict[Var, Node]] = {}
+        self.reducible = False
         self.has_setglobal = any(op.op == "SetGlobal" for b in lifted.blocks for op in b.ops)
         self.cells: Dict[int, int] = {}
         self.pending: Dict[int, _Pending] = {}
@@ -282,6 +382,11 @@ class Builder:
             for trap_id, block in enumerate(lifted.blocks)
             if block.term.kind == "trap"
         }
+        self._opt_defaults: Dict[int, Dict[int, Optional[Tuple[str, Tuple[object, ...]]]]] = {}
+        """findex -> param index -> the default value a by-ref optional parameter stands for."""
+        self.deferred_calls: List[Tuple[Node, int, Node, object]] = []
+        """Call, argument index, pending cell value at the call, and expected default."""
+        self._normalise_optional_refs()
         self._find_cells()
         self._find_ref_reach()
         self._find_handlers()
@@ -306,14 +411,26 @@ class Builder:
                 if op.op == "Ref":
                     here[i].add(self.cells[op.df["src"].value])
         reach = [set(s) for s in here]
-        changed = True
-        while changed:
-            changed = False
-            for i, block in enumerate(self.lifted.blocks):
-                for s in block.term.succs:
-                    if not reach[i] <= reach[s]:
-                        reach[s] |= reach[i]
-                        changed = True
+        # Worklist fixpoint: `reach[i]` flows forward along edges i -> s (a block's set is
+        # the cells taken in it or in any block that reaches it), sets only grow, and a
+        # block's outgoing propagation is stale only when its own set grew — so a changed
+        # successor is re-enqueued to push its new cells onward. Reaches the same least
+        # fixed point as rescanning every block until quiet, without the quadratic rescan
+        # on long acyclic chains.
+        worklist = [i for i in range(self.nblocks) if here[i]]
+        in_work = [bool(here[i]) for i in range(self.nblocks)]
+        while worklist:
+            i = worklist.pop()
+            in_work[i] = False
+            ri = reach[i]
+            if not ri:
+                continue
+            for s in self.lifted.blocks[i].term.succs:
+                before = len(reach[s])
+                reach[s] |= ri
+                if len(reach[s]) != before and not in_work[s]:
+                    in_work[s] = True
+                    worklist.append(s)
         self.ref_reach = reach
         self.cell_reg = {cell: reg for reg, cell in self.cells.items()}
 
@@ -474,11 +591,14 @@ class Builder:
 
     def flush(self, b: int) -> None:
         """At the end of a block, emit the held-back objects and cell writes a later block can still see."""
-        leaves = self.lifted.blocks[b].term.kind in ("ret", "throw", "rethrow")
+        term = self.lifted.blocks[b].term.kind
+        leaves = term == "ret" or (term in ("throw", "rethrow") and b not in self.enclosing)
         for r in sorted(self.cell_pending):
             # A reference to a register cannot outlive the function (it points into the stack), so a
             # value left in one as the function returns is never seen.
-            if not leaves and (r in self.live_out[b] or self.cells[r] in self.ref_reach[b]):
+            if not leaves and (
+                b in self.enclosing or r in self.live_out[b] or self.cells[r] in self.ref_reach[b]
+            ):
                 self.flush_cell(r, b)
         self.cell_pending.clear()
         live = self.live_out[b] | set(self.lifted.blocks[b].term.regs)
@@ -495,26 +615,43 @@ class Builder:
             node = self.g.find(node)
             if node.id in self.pending:
                 node = self.materialise(node, b)
-            self.cell_pending[r] = node  # held back: only a reference to the cell can observe it
+            self.cell_pending[r] = node
+            if self.enclosing.get(b):
+                # A handler may read the cell through an alias, even when the
+                # register itself isn't live on entry to the handler.
+                self.flush_cell(r, b)
         else:
             enclosing = [t for t in self.enclosing.get(b, ()) if r in self.trap_writes[t]]
             if enclosing and self.g.find(node).id in self.pending:
                 node = self.materialise(self.g.find(node), b)
             self.write(r, b, node)
             for trap_id in enclosing:
-                self.trap_writes[trap_id][r].append((self.read(MEM, b), node))
+                # Pure writes on different branches (or successive writes on one
+                # branch) can have identical memory histories. Keep the site and
+                # order when the digest groups a handler's possible values.
+                writes = self.trap_writes[trap_id][r]
+                site = self.g.pure("catchwrite", (b, len(writes)), self.read(MEM, b))
+                writes.append((site, node))
 
     def effect(
         self, b: int, kind: str, attrs: Tuple[object, ...], *args: Node, nonnull: bool = False, ty: str = ""
     ) -> Node:
-        if self.cell_pending and kind != "cellwrite":
-            for arg in args:
-                found = self.g.find(arg)
-                if found.kind == "ref":
-                    self.flush_cell(self.cell_reg[cast(int, found.attrs[0])], b)
-        for trap_id in self.enclosing.get(b, ()):
-            self.trap_mems[trap_id].append(self.read(MEM, b))  # an exception here is raised with this history
+        if kind != "cellwrite":
+            if self.cell_pending:
+                # Calls and indirect stores may reach a cell through a phi or an escaped
+                # reference. A handler can also read it if this instruction throws.
+                if b in self.enclosing or kind in ("call", "callmethod", "callclosure", "Setref"):
+                    for r in sorted(self.cell_pending):
+                        self.flush_cell(r, b)
+                else:
+                    for arg in args:
+                        found = self.g.find(arg)
+                        if found.kind == "ref":
+                            self.flush_cell(self.cell_reg[cast(int, found.attrs[0])], b)
+            for trap_id in self.enclosing.get(b, ()):
+                self.trap_mems[trap_id].append(self.read(MEM, b))
         node = self.g.effect(kind, attrs, self.read(MEM, b), *args, nonnull=nonnull, ty=ty)
+        node.block = b
         self.write(MEM, b, node)
         return node
 
@@ -522,6 +659,400 @@ class Builder:
         pending = self.cell_pending.pop(r, None)
         if pending is not None:
             self.effect(b, "cellwrite", (self.cells[r],), pending)
+
+    # -- optional by-ref parameters -------------------------------------------------------------
+    #
+    # A parameter declared with a default (`x:Bool = false`) is passed as a `Ref` cell: a caller
+    # that omits it passes `Null`, one that passes the literal default passes a fresh cell holding
+    # the constant. The callee's prologue is `JNotNull rP,+2; <const> rX; JAlways +1; Unref rX,rP`.
+    # When the incoming reference is read nowhere else, both spellings leave the same value in the
+    # callee's value register, so passing `Null` is equivalent to passing a reference to a cell
+    # holding exactly the default.
+    #
+    # Two normalisations apply that fact, both conservative:
+    #
+    # - `_normalise_optional_refs` rewrites, before cells are traced, a `Ref` whose destination is
+    #   used only as the argument of one direct call into a `Null`, when the cell's last write is
+    #   the callee's default. The reference register then holds null and the source register is no
+    #   longer address-taken, so both spellings build the same graph.
+    # - `finish_optional_args` uses the cell's SSA value at the call, once phis are sealed.
+    #   Only the dead-cell pass can then remove writes, after it has seen all observers.
+
+    def _normalise_optional_refs(self) -> None:
+        """Rewrite `Ref dst=rR, src=rC` to `Null dst=rR` when `rR` is used only as arguments of one
+        direct call whose every position it fills is a defaulted optional parameter equal to the
+        constant last written to `rC`. Runs before `_find_cells`, so a source register left with no
+        references stays an ordinary SSA register."""
+        lifted = self.lifted
+        # Every definition and use of every register, for the single-def/single-use checks.
+        defs_of: Dict[int, List[Tuple[int, int]]] = {}
+        uses_of: Dict[int, List[Tuple[int, int, int]]] = {}
+        refs: Dict[int, int] = {}
+        for b, block in enumerate(lifted.blocks):
+            for j, op in enumerate(block.ops):
+                if op.op == "Ref":
+                    cell = op.df["src"].value
+                    refs[cell] = refs.get(cell, 0) + 1
+                u, d = uses_defs(op)
+                for r in d:
+                    defs_of.setdefault(r, []).append((b, j))
+                for r in u:
+                    uses_of.setdefault(r, []).append((b, j, -1))
+            for r in block.term.regs:
+                uses_of.setdefault(r, []).append((b, -1, -1))
+        for b, block in enumerate(lifted.blocks):
+            for j, op in enumerate(block.ops):
+                if op.op != "Ref" or "dst" not in op.df or "src" not in op.df:
+                    continue
+                rR, rC = op.df["dst"].value, op.df["src"].value
+                if rR == rC or refs[rC] != 1 or len(defs_of.get(rR, ())) != 1:
+                    continue
+                # The reference must be consumed by exactly one call in this block.
+                call_pos: List[Tuple[int, int]] = []  # (op index, arg position)
+                ok = True
+                for bu, ju, _ in uses_of.get(rR, ()):
+                    if bu != b or ju < 0:
+                        ok = False
+                        break
+                    cop = lifted.blocks[b].ops[ju]
+                    if cop.op not in ("Call0", "Call1", "Call2", "Call3", "Call4", "CallN"):
+                        ok = False
+                        break
+                    regs = self._call_arg_regs(cop.df)
+                    positions = [k for k, r in enumerate(regs) if r == rR]
+                    if not positions:
+                        ok = False
+                        break
+                    call_pos.extend((ju, k) for k in positions)
+                if not ok or len({ju for ju, _ in call_pos}) != 1:
+                    continue
+                ju, _ = call_pos[0]
+                call_op = lifted.blocks[b].ops[ju]
+                # Ref takes the address, not a snapshot. The unique reference cannot
+                # escape before this call, but a direct write still changes its input.
+                if ju <= j or any(bd == b and j < jd < ju for bd, jd in defs_of.get(rC, ())):
+                    continue
+                findex = call_op.df["fun"].value
+                defaults = self._optional_defaults(findex)
+                if not defaults:
+                    continue
+                positions = sorted(k for cj, k in call_pos if cj == ju)
+                if any(k not in defaults for k in positions):
+                    continue
+                # The cell's content is the last write to rC before the Ref, in this block.
+                const_op = None
+                for jj in range(j - 1, -1, -1):
+                    _u, d = uses_defs(lifted.blocks[b].ops[jj])
+                    if rC in d:
+                        const_op = lifted.blocks[b].ops[jj]
+                        break
+                if const_op is None or const_op.op not in _DEFAULT_CONST_OPS or "dst" not in const_op.df:
+                    continue
+                if const_op.df["dst"].value != rC:
+                    continue
+                key = _default_value_key(const_op, self.code, self.namer, self.func.regs)
+                if key is None or any(defaults[k] != key for k in positions):
+                    continue
+                # Every use of the reference register is an argument of this call; rewrite the
+                # reference into a null so the call spells the omitted argument.
+                new_op = Opcode()
+                new_op.op = "Null"
+                new_op.df = {"dst": op.df["dst"]}
+                block.ops[j] = new_op
+
+    def _optional_defaults(self, findex: int) -> Dict[int, Optional[Tuple[str, Tuple[object, ...]]]]:
+        """Per parameter index, the `(kind, attrs)` of the default constant, when the callee's
+        prologue for it is exactly the optional-argument shape and the ref register is used nowhere
+        else. Memoized per callee."""
+        cached = self._opt_defaults.get(findex)
+        if cached is not None:
+            return cached
+        result: Dict[int, Optional[Tuple[str, Tuple[object, ...]]]] = {}
+        target = self.code.get_findex_map().get(findex)
+        if isinstance(target, Function):
+            ops = target.ops
+            signature = target.type.resolve(self.code).definition
+            nparams = len(signature.args) if isinstance(signature, Fun) else 0
+            regs = target.regs
+            # Only a leading sequence of default diamonds is independent of earlier
+            # effects. A branch into an Unref could bypass its null guard.
+            for i in range(0, len(ops) - 3, 4):
+                jn, const, ja, un = ops[i : i + 4]
+                if not (
+                    jn.op == "JNotNull"
+                    and jn.df["offset"].value == 2
+                    and const.op in _DEFAULT_CONST_OPS
+                    and ja.op == "JAlways"
+                    and ja.df["offset"].value == 1
+                    and un.op == "Unref"
+                    and un.df["src"].value == jn.df["reg"].value
+                    and un.df["dst"].value == const.df["dst"].value
+                ):
+                    break
+                k = jn.df["reg"].value
+                if k >= nparams or not isinstance(regs[k].resolve(self.code).definition, Ref):
+                    break
+                for j, op in enumerate(ops):
+                    uses, defs = uses_defs(op)
+                    # A later definition need not dominate later uses. Do not mistake
+                    # a conditional register reuse for a kill on every path.
+                    if (k in uses and j not in (i, i + 3)) or (k in defs and j <= i + 3):
+                        break
+                    if j > i + 3:
+                        if "offset" in op.df and j + 1 + op.df["offset"].value <= i + 3:
+                            break
+                        if op.op == "Switch" and any(
+                            j + 1 + o.value <= i + 3 for o in op.df["offsets"].value
+                        ):
+                            break
+                else:
+                    result[k] = _default_value_key(const, self.code, self.namer, regs)
+        self._opt_defaults[findex] = result
+        return result
+
+    def _call_arg_regs(self, df) -> List[int]:
+        if "args" in df:
+            return [r.value for r in df["args"].value]
+        return [df[f"arg{i}"].value for i in range(5) if f"arg{i}" in df]
+
+    def _call(
+        self, b: int, kind: str, attrs: Tuple[object, ...], args: List[Node], ty: str, impls: List[int]
+    ) -> Node:
+        """Capture the SSA value actually passed, before the call flushes pending cells."""
+        if not self.cell_pending or not impls:
+            return self.effect(b, kind, attrs, *args, ty=ty)
+        candidates = []
+        for k, arg in enumerate(args):
+            ref = self.g.find(arg)
+            if ref.kind != "ref":
+                continue
+            pending = self.cell_pending.get(self.cell_reg[cast(int, ref.attrs[0])])
+            if pending is None:
+                continue
+            expected = self._optional_defaults(impls[0]).get(k)
+            if expected is not None and all(self._optional_defaults(fi).get(k) == expected for fi in impls):
+                candidates.append((k, pending, expected))
+        call = self.effect(b, kind, attrs, *args, ty=ty)
+        for k, pending, expected in candidates:
+            self.deferred_calls.append((call, k, pending, expected))
+        return call
+
+    def finish_optional_args(self) -> None:
+        """A sealed, single-valued phi aliases its constant. Never fall back to scanning
+        raw constant writes: a later nonconstant definition or alias may supersede them."""
+        for call, k, pending, expected in self.deferred_calls:
+            value = self.g.find(pending)
+            if not value.args and (value.kind, value.attrs) == expected:
+                call.args[1 + k] = self.g.pure("null", ())
+
+    # -- dead cell writes -----------------------------------------------------------------
+    #
+    # A `cellwrite` is observable only through a later read of the same cell: a `cellread`,
+    # an `Unref` load, or a `ref` handed to a call (the callee may read the cell). For every
+    # observer, the first write of its cell on each memory path is what it sees; a write no
+    # observer can see is spliced out of the memory chain, and a `cellread`/`Unref` load
+    # whose every path sees one single write reads that write's value directly — the same
+    # value a function that kept the cell in a register produces.
+    #
+    # Any use of a `ref` except an `Unref` load can expose or mutate the cell. In
+    # particular, a callee can write through it, invalidating the pre-call value.
+    # Writes are only dropped, never reordered, and reads are only aliased when the written
+    # value is a real (materialised) node.
+
+    def _first_cell_writes(self, mem: Node, writes: Set[int]) -> Tuple[Set[int], bool]:
+        """The cell writes a read at `mem` can observe: walk the memory chain backwards,
+        stopping at the first member of `writes` on each path. Returns the found write node
+        ids plus whether a history root can be reached before any write (the read may see
+        the cell's initial content). Each node is visited once: the first-write set of a
+        node is a pure function of the node, and a cycle contributes nothing new."""
+        found: Set[int] = set()
+        initial = False
+        seen: Set[int] = set()
+        stack = [mem]
+        while stack:
+            f = self.g.find(stack.pop())
+            if f.id in seen:
+                continue
+            seen.add(f.id)
+            if f.id in writes:
+                found.add(f.id)
+                continue
+            if f.kind == "catchmem":
+                # A handler may see any protected history, including a partial
+                # effect. Retain the writes but do not forward through this join.
+                initial = True
+                stack.extend(f.args)
+            elif f.kind in ("entrymem", "excmem", "undef"):
+                initial = True
+            elif f.kind == "phi":
+                if f.var == MEM:
+                    stack.extend(f.args)
+                else:
+                    initial = True
+            elif not f.args:
+                initial = True
+            else:
+                stack.append(f.args[0])
+        return found, initial
+
+    def _splice_mem_nodes(self, drops: Dict[int, Node]) -> None:
+        """Splice memory-chain nodes out: everywhere `drops` maps a node to the memory
+        before it, that memory takes its place. A dropped node's own input may be another
+        dropped node, so inputs are chased first."""
+        if not drops:
+            return
+        final_mem: Dict[int, Node] = {}
+        for w, mem_in in drops.items():
+            write = self.g.nodes[w]
+            m = self.g.find(write.args[0]) if write.args else mem_in
+            guard = 0
+            while m.id in drops and guard <= len(drops):
+                prev = self.g.nodes[m.id]
+                m = self.g.find(prev.args[0]) if prev.args else m
+                guard += 1
+            final_mem[w] = m
+        for n in self.g.nodes:
+            for i, a in enumerate(n.args):
+                fa = self.g.find(a)
+                if fa.id in final_mem:
+                    n.args[i] = final_mem[fa.id]
+        self.exit_mem = [
+            final_mem[self.g.find(m).id] if m is not None and self.g.find(m).id in final_mem else m
+            for m in self.exit_mem
+        ]
+        self.term_nodes = [
+            [final_mem[self.g.find(nd).id] if self.g.find(nd).id in final_mem else nd for nd in nodes]
+            for nodes in self.term_nodes
+        ]
+        for trap_id, mems in self.trap_mems.items():
+            self.trap_mems[trap_id] = [
+                final_mem[self.g.find(m).id] if self.g.find(m).id in final_mem else m for m in mems
+            ]
+
+    def normalise_dead_cells(self) -> None:
+        g = self.g
+        # Pass 1: index writes, reads, refs and unref loads per cell.
+        writes: Dict[int, List[int]] = {}
+        cell_reads: Dict[int, List[Tuple[int, Node]]] = {}
+        unref_loads: List[Tuple[int, int, Node]] = []  # (node id, cell, mem)
+        ref_cells: Dict[int, int] = {}  # ref node id -> cell
+        for n in g.nodes:
+            if n.kind in ("cellwrite", "cellread", "ref") and n.attrs:
+                cell = n.attrs[0]
+                if not isinstance(cell, int):
+                    continue
+                if n.kind == "cellwrite":
+                    writes.setdefault(cell, []).append(n.id)
+                elif n.kind == "cellread":
+                    cell_reads.setdefault(cell, []).append((n.id, n.args[0]))
+                else:
+                    ref_cells[n.id] = cell
+            elif n.kind == "load" and len(n.args) >= 2 and n.attrs and n.attrs[0] == "Unref":
+                rv = g.find(n.args[0])
+                if rv.kind == "ref" and rv.attrs and isinstance(rv.attrs[0], int):
+                    unref_loads.append((n.id, rv.attrs[0], n.args[1]))
+        if not writes:
+            return
+        # Pass 2: only direct Unref loads are known not to mutate or retain a ref.
+        unref_set = {nid for nid, _, _ in unref_loads}
+        escape: Set[int] = set()
+        for n in g.nodes:
+            if n.id not in unref_set:
+                for arg in n.args:
+                    cell = ref_cells.get(g.find(arg).id)
+                    if cell is not None:
+                        escape.add(cell)
+        for nodes in self.term_nodes:
+            for nd in nodes:
+                cell = ref_cells.get(g.find(nd).id)
+                if cell is not None:
+                    escape.add(cell)
+        # Pass 3: per cell, find dead writes and collapsible reads.
+        aliases: List[Tuple[int, Node]] = []
+        drops: Dict[int, Node] = {}
+        pending = self.pending
+        for cell, wlist in writes.items():
+            if cell in escape:
+                continue
+            wc = set(wlist)
+            alive: Set[int] = set()
+
+            def usable(w: int) -> Optional[Node]:
+                v = g.find(g.nodes[w].args[1])
+                return None if v.id in pending else v
+
+            for rnode, mem in cell_reads.get(cell, ()):
+                found, initial = self._first_cell_writes(mem, wc)
+                if not initial and len(found) == 1:
+                    w = next(iter(found))
+                    v = usable(w)
+                    if v is not None:
+                        aliases.append((rnode, v))
+                        continue
+                alive |= found
+            for unode, c, mem in unref_loads:
+                if c != cell:
+                    continue
+                found, initial = self._first_cell_writes(mem, wc)
+                if not initial and len(found) == 1:
+                    w = next(iter(found))
+                    v = usable(w)
+                    if v is not None:
+                        aliases.append((unode, v))
+                        continue
+                alive |= found
+            for w in wlist:
+                if w not in alive:
+                    write = g.nodes[w]
+                    drops[w] = write.args[0] if write.args else g.pure("entrymem", ())
+        for rnode, v in aliases:
+            g.alias(g.nodes[rnode], v)
+        self._splice_mem_nodes(drops)
+
+    def merge_nullcheck_runs(self) -> None:
+        """Merge each maximal run of consecutive `nullcheck` effects on a block's
+        memory chain into one `nullchecks` effect.
+
+        Every check only throws the same null-access error and has no other
+        effect, so a run throws iff any checked value is null, regardless of
+        order; the digest ignores the operand order of `nullchecks`. Runs must
+        be truly adjacent on the chain — an effect between two checks keeps
+        them apart, because that effect may observe or throw first.
+
+        Stay inside the block and outside protected regions: a handler can see
+        different register values at successive checks, even with no store.
+        """
+        g = self.g
+        for b in range(self.nblocks):
+            tail = self.exit_mem[b]
+            if tail is None or b in self.enclosing:
+                continue
+            chain: List[Node] = []
+            cur = tail
+            while True:
+                node = g.find(cur)
+                if node.block != b or node.kind == "phi":
+                    break
+                chain.append(node)
+                cur = node.args[0]
+            chain.reverse()
+            i = 0
+            while i < len(chain):
+                if chain[i].kind != "nullcheck":
+                    i += 1
+                    continue
+                j = i
+                while j < len(chain) and chain[j].kind == "nullcheck":
+                    j += 1
+                if j - i > 1:
+                    run = chain[i:j]
+                    pre = run[0].args[0]
+                    margs: List[Node] = [pre]
+                    for n in run:
+                        margs.extend(n.args[1:])
+                    # A block's tail can also feed successor effects and memory phis.
+                    g.alias(run[-1], g.effect("nullchecks", (), *margs))
+                i = j
 
     def known_nonnull(self, node: Node) -> bool:
         node = self.g.find(node)
@@ -609,10 +1140,7 @@ class Builder:
                 return None
             if name == "ToUFloat":
                 value &= (1 << WIDTH.get(src_kind, 32)) - 1
-            number = float(value)
-            if dst_kind == 5:
-                number = struct.unpack("f", struct.pack("f", number))[0]
-            return self.g.pure("float", (dst_desc, repr(number)), ty=dst_desc)
+            return self.g.pure("float", (dst_desc, _float_literal(float(value), dst_kind)), ty=dst_desc)
         if name == "ToInt" and src_kind in FLOAT_KINDS and dst_kind in WIDTH:
             number = self.const_float(src)
             if number is not None and abs(number) < 2**31 and number == number:
@@ -648,9 +1176,7 @@ class Builder:
                 return None
         except (ZeroDivisionError, OverflowError):
             return None
-        if kind == 5:  # single precision rounds after every operation
-            value = struct.unpack("f", struct.pack("f", value))[0]
-        return self.g.pure("float", (desc, repr(float(value))), ty=desc)
+        return self.g.pure("float", (desc, _float_literal(value, kind)), ty=desc)
 
     def _lin(self, node: Node, width: int) -> Tuple[int, Dict[int, int], Dict[int, Node]]:
         """`node` as constant + sum of coefficient * atom, in wrapping integer arithmetic."""
@@ -825,8 +1351,8 @@ class Builder:
         elif name == "Bool":
             set_dst(g.pure("int", (dst_desc(), int(df["value"].value)), ty=dst_desc()))
         elif name == "Float":
-            value = df["ptr"].resolve(code).value
-            set_dst(g.pure("float", (dst_desc(), repr(float(value))), ty=dst_desc()))
+            value = _float_literal(df["ptr"].resolve(code).value, self.reg_kind[df["dst"].value])
+            set_dst(g.pure("float", (dst_desc(), value), ty=dst_desc()))
         elif name == "String":
             set_dst(g.pure("str", (df["ptr"].resolve(code),), nonnull=True, ty=dst_desc()))
         elif name == "Bytes":
@@ -888,11 +1414,32 @@ class Builder:
             src_reg = df["src"].value
             src, sdesc, ddesc = R("src"), self.reg_desc[src_reg], dst_desc()
             inner = g.find(src)
-            if sdesc == ddesc:
+            if name == "UnsafeCast":
+                # `UnsafeCast` compiles to a bare register move in the JIT
+                # (`case OUnsafeCast: op_mov`): it never checks and never
+                # converts, so the destination register holds the source
+                # value unchanged.
+                set_dst(src)
+            elif sdesc == ddesc:
                 set_dst(src)
             elif inner.kind == "ToDyn" and inner.attrs[0] == ddesc:
                 set_dst(inner.args[0])  # boxed and unboxed again
-            elif name == "UnsafeCast" or not self.strict:
+            elif (
+                inner.kind == "null"
+                and _is_dynamic_kind(self.reg_kind[src_reg])
+                and _is_dynamic_kind(self.reg_kind[df["dst"].value])
+            ):
+                # `SafeCast` of the null constant yields null for every
+                # (dynamic) source and target type: `hl_dyn_cast*` returns
+                # the null result before any type check.
+                set_dst(src)
+            elif name == "SafeCast" and _null_num_to_num(sdesc, self.reg_kind[df["dst"].value]):
+                # `SafeCast` from `Null(<num>)` to a numeric type cannot
+                # throw: `hl_dyn_cast*` recurse on the static nullable
+                # payload type and never reach `invalid_cast`. Pure and
+                # consed, so two spellings of the same check merge.
+                set_dst(g.pure("safecast", (sdesc, ddesc), src, ty=ddesc))
+            elif not self.strict:
                 set_dst(g.pure("cast", (name, sdesc, ddesc), src, ty=ddesc))
             else:
                 set_dst(self.effect(b, "safecast", (sdesc, ddesc), src, ty=ddesc))
@@ -1024,6 +1571,9 @@ class Builder:
             self.guard(b, ref)
             if g.find(ref).kind == "ref":
                 self.flush_cell(self.cell_reg[cast(int, g.find(ref).attrs[0])], b)
+            elif self.cell_pending:
+                for r in sorted(self.cell_pending):
+                    self.flush_cell(r, b)
             set_dst(g.pure("load", ("Unref", dst_desc()), ref, self.read(MEM, b), ty=dst_desc()))
         elif name == "Setref":
             ref = R("dst")
@@ -1078,11 +1628,7 @@ class Builder:
                 # The erased array's length getter reads the backing array's size,
                 # exactly what ArraySize and the wrappers' length fields read. Only
                 # this std callee, on its ArrayDyn receiver, is folded.
-                arg_regs = (
-                    [r.value for r in df["args"].value]
-                    if "args" in df
-                    else [df[f"arg{i}"].value for i in range(5) if f"arg{i}" in df]
-                )
+                arg_regs = self._call_arg_regs(df)
                 if arg_regs and self.reg_desc[arg_regs[0]] in (
                     "obj:hl.types.ArrayDyn",
                     "Null(obj:hl.types.ArrayDyn)",
@@ -1100,20 +1646,27 @@ class Builder:
                 else:
                     set_dst(self.effect(b, "call", (callee,), *args, ty=dst_desc()))
             else:
-                set_dst(self.effect(b, "call", (callee,), *args, ty=dst_desc()))
+                set_dst(self._call(b, "call", (callee,), args, dst_desc(), [df["fun"].value]))
         elif name in ("CallMethod", "CallThis"):
             args = self._call_args(df, b)
             if name == "CallThis":
                 args = [self.reg(0, b)] + args
-            obj_reg = df["args"].value[0].value if name == "CallMethod" else 0
-            if name == "CallMethod":
-                self.guard(b, args[0])
-            direct = self.namer.devirtualise(type_of(obj_reg), df["field"].value)
-            if direct is not None:
-                set_dst(self.effect(b, "call", (direct,), *args, ty=dst_desc()))
+                obj_reg = 0
             else:
-                method = self.namer.method(type_of(obj_reg), df["field"].value)
-                set_dst(self.effect(b, "callmethod", (method, self.reg_desc[obj_reg]), *args, ty=dst_desc()))
+                self.guard(b, args[0])
+                obj_reg = df["args"].value[0].value
+            oty = type_of(obj_reg)
+            field = df["field"].value
+            # Dispatch is by slot. A subclass can replace that slot with a
+            # differently named proto; name-based devirtualisation alone misses it.
+            impls = self.namer.method_impls(oty, field)
+            direct = self.namer.devirtualise(oty, field) if len(impls) == 1 else None
+            if direct is not None:
+                set_dst(self._call(b, "call", (direct,), args, dst_desc(), impls))
+            else:
+                method = self.namer.method(oty, field)
+                attrs = (method, self.reg_desc[obj_reg])
+                set_dst(self._call(b, "callmethod", attrs, args, dst_desc(), impls))
         elif name == "CallClosure":
             fun = R("fun")
             args = [self.reg(r.value, b) for r in df["args"].value]
@@ -1123,8 +1676,13 @@ class Builder:
             elif known.kind == "iclosure":
                 set_dst(self.effect(b, "call", (known.attrs[0],), known.args[0], *args, ty=dst_desc()))
             else:
-                self.guard(b, fun)
-                set_dst(self.effect(b, "callclosure", (), fun, *args, ty=dst_desc()))
+                target = self._closure_call_target(known)
+                if target is not None:
+                    callee, leading = target
+                    set_dst(self.effect(b, "call", (callee,), *leading, *args, ty=dst_desc()))
+                else:
+                    self.guard(b, fun)
+                    set_dst(self.effect(b, "callclosure", (), fun, *args, ty=dst_desc()))
         elif name == "StaticClosure":
             set_dst(g.pure("sclosure", (self.namer.function(df["fun"].value),), nonnull=True, ty=dst_desc()))
         elif name == "InstanceClosure":
@@ -1175,19 +1733,48 @@ class Builder:
         self.namer.unstable = True
         return ("?", str(construct))
 
+    def _closure_call_target(self, node: Node, depth: int = 0) -> Optional[Tuple[object, Tuple[Node, ...]]]:
+        """The call a `callclosure` on `node` performs, when every value `node` can be
+        denotes a closure with the same callee and the same bound arguments: a phi whose
+        arms are all closures over one function is a direct call, not an indirect one.
+        Returns (callee attrs, leading argument nodes) or None."""
+        if depth > 8:
+            return None
+        node = self.g.find(node)
+        if node.kind == "sclosure":
+            return (node.attrs[0], ())
+        if node.kind == "iclosure":
+            return (node.attrs[0], (node.args[0],))
+        if node.kind != "phi" or not node.args:
+            return None
+        seen: Set[Tuple[object, Tuple[int, ...]]] = set()
+        spec: Optional[Tuple[object, Tuple[Node, ...]]] = None
+        for arg in node.args:
+            sub = self._closure_call_target(arg, depth + 1)
+            if sub is None:
+                return None
+            callee, leading = sub
+            key = (callee, tuple(self.g.find(a).id for a in leading))
+            seen.add(key)
+            if spec is None:
+                spec = sub
+        if len(seen) != 1 or spec is None:
+            return None
+        return spec
+
     def _handler_state(self, trap_id: int) -> Dict[Var, Node]:
-        """What the handler of a trap sees on entry: the exception, a history that is one of those
-        the protected region can have when something is raised, and for each register the region
-        writes that the handler reads, the value last written before that point."""
+        """The histories and register values visible before assigning the caught exception."""
         info = self.lifted.traps[trap_id]
         if not info.region <= self.processed:
             raise Unsupported("a catch handler that runs before its protected block")
         g = self.g
-        exc_reg = self.lifted.blocks[trap_id].term.regs[0]
-        state: Dict[Var, Node] = {exc_reg: g.pure("exc", (trap_id,), nonnull=True, ty=self.reg_desc[exc_reg])}
         mems = list({g.find(m).id: g.find(m) for m in self.trap_mems[trap_id]}.values())
-        state[MEM] = g.pure("catchmem", (trap_id,), *mems) if mems else g.pure("excmem", (trap_id,))
+        state: Dict[Var, Node] = {
+            MEM: g.pure("catchmem", (trap_id,), *mems) if mems else g.pure("excmem", (trap_id,))
+        }
         for r in sorted(info.needed):
+            if r in self.cells:
+                continue  # recovered from the memory history
             pairs: List[Node] = []
             for mem, value in [(self.read(MEM, trap_id), self.read(r, trap_id))] + self.trap_writes[trap_id][
                 r
@@ -1200,9 +1787,8 @@ class Builder:
 
     def process(self, b: int) -> None:
         block: Block = self.lifted.blocks[b]
-        if b in self.handler_of:
-            self.overrides[b] = self._handler_state(self.handler_of[b])
-        self.cur[b] = dict(self.overrides.get(b, {}))
+        trap_id = self.handler_of.get(b)
+        self.cur[b] = self._handler_state(trap_id) if trap_id is not None else {}
         # A value that was non-null at the end of every predecessor already processed is non-null
         # here; the ones not processed yet are back edges, which only add to what the loop entry knew.
         # A predecessor that branches on a value refines what its edge to this block knows: the
@@ -1210,8 +1796,17 @@ class Builder:
         # Redefinition needs no explicit kill: facts name SSA nodes, so a rewritten register's
         # new node is simply absent until something proves it again.
         known = [self.edge_facts.get((p, b), self.facts_out[p]) for p in self.preds[b] if p in self.facts_out]
-        self.facts = set.intersection(*known) if known else set()
+        # A cycle with multiple entries can arrive via an unprocessed edge
+        # without ever taking a known incoming path. Keep the check in that
+        # case. SSA values still use all predecessors when the block seals.
+        complete = self.reducible or len(known) == len(self.preds[b])
+        self.facts = set.intersection(*known) if known and complete else set()
         self.cell_pending = {}
+        if trap_id is not None:
+            # An enclosing handler or a reference to the register can observe
+            # this assignment just like an explicit write in the handler.
+            exc = self.lifted.blocks[trap_id].term.regs[0]
+            self.put(exc, b, self.g.pure("exc", (trap_id,), nonnull=True, ty=self.reg_desc[exc]))
         if b == 0:
             start = self.cur[START]
             for r in sorted(self.cells, key=lambda reg: self.cells[reg]):
@@ -1307,7 +1902,7 @@ def processing_order(lifted: Lifted, order: List[int]) -> List[int]:
     return result
 
 
-def check_reducible(lifted: Lifted, order: List[int]) -> None:
+def is_reducible(lifted: Lifted, order: List[int]) -> bool:
     """Every edge that goes back in reverse post-order must lead to a block that dominates its
     source. The facts carried into a loop header (what is known non-null) are only valid then."""
     position = {b: i for i, b in enumerate(order)}
@@ -1341,7 +1936,8 @@ def check_reducible(lifted: Lifted, order: List[int]) -> None:
                 while walk != s and walk != idom[walk]:
                     walk = idom[walk]
                 if walk != s:
-                    raise Unsupported("irreducible control flow")
+                    return False
+    return True
 
 
 def build(
@@ -1364,10 +1960,25 @@ def build(
         if builder.unprocessed_preds[0] == 0:
             builder.seal(0)
         order = rpo(lifted)
-        check_reducible(lifted, order)
+        builder.reducible = is_reducible(lifted, order)
         for b in processing_order(lifted, order):
             builder.process(b)
         g.simplify_phis()
+        builder.finish_optional_args()
+        builder.normalise_dead_cells()
+        g.strip_nullchecks_from_pure()
+        builder.merge_nullcheck_runs()
+        # `normalise_dead_cells` aliases cell reads and dead writes after the first
+        # `simplify_phis` pass; a phi whose operands only became equal through those
+        # aliases is still single-valued, so simplify once more.
+        g.simplify_phis()
+        # Sparse conditional constant propagation over the finished SSA graph: fold branches
+        # whose condition is a constant value, drop the edges and blocks that leaves dead,
+        # re-thread phi operands and renumber blocks canonically. Runs last so every
+        # per-block table the earlier passes consult is still indexed by the original ids.
+        from .sccp import canonicalise
+
+        canonicalise(builder)
         built = Built(g, lifted)
         built.exit_mem = [m for m in builder.exit_mem if m is not None]
         built.term_nodes = builder.term_nodes

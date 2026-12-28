@@ -149,8 +149,10 @@ For development purposes, you can clone the repo, install development dependenci
 git clone https://github.com/N3rdL0rd/crashlink
 cd crashlink
 uv sync --extra dev
-just test # or pytest
+just test # or: uv run --extra dev pytest
 ```
+
+`uv run pytest` without `--extra dev` syncs the environment without the test dependencies and then falls back to whatever `pytest` is on your `PATH`.
 
 Before committing, please run `just dev` to format the code, run tests, and generate documentation in `docs/`. If you're adding new features to the core serialisation/deserialisation code (`core.py`), please also add a test case in `tests/haxe/` for the new language feature you're adding. If you're adding a feature to the decompiler or disassembler, please add a normal test case (in Python) in `tests/` that tests the new feature.
 

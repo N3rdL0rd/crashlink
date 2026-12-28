@@ -73,26 +73,50 @@ class Lifted:
     """By the id of the block that ends in the `Trap`."""
 
 
+# Compiled per-opcode-name plans for `uses_defs`: (field_name, kind, role) where role is
+# "use", "def", or "use_def". The opcode schema is static, so the field walk is done once.
+_USES_DEFS_PLANS: Dict[str, List[Tuple[str, str, str]]] = {}
+
+
+def _uses_defs_plan(name: str) -> List[Tuple[str, str, str]]:
+    plan = _USES_DEFS_PLANS.get(name)
+    if plan is None:
+        plan = []
+        for field_name, kind in OPCODE_SCHEMA[name].items():
+            if kind == "Reg":
+                if field_name == "dst":
+                    if name in ("Incr", "Decr"):
+                        plan.append((field_name, kind, "use_def"))
+                    elif name == "Setref":
+                        plan.append((field_name, kind, "use"))  # `dst` is the reference written through
+                    else:
+                        plan.append((field_name, kind, "def"))
+                else:
+                    plan.append((field_name, kind, "use"))
+            elif kind == "Regs":
+                plan.append((field_name, kind, "use"))
+        _USES_DEFS_PLANS[name] = plan
+    return plan
+
+
 def uses_defs(op: Opcode) -> Tuple[List[int], List[int]]:
     """Registers an opcode reads and writes."""
     name = op.op
     assert name is not None
-    uses: List[int] = []
+    # These opcodes use r0 as their receiver without encoding it in the schema.
+    uses: List[int] = [0] if name in ("GetThis", "SetThis", "CallThis") else []
     defs: List[int] = []
-    for field_name, kind in OPCODE_SCHEMA[name].items():
+    for field_name, kind, role in _uses_defs_plan(name):
         value = op.df[field_name]
         if kind == "Reg":
-            if field_name == "dst":
-                if name in ("Incr", "Decr"):
-                    uses.append(value.value)
-                    defs.append(value.value)
-                elif name == "Setref":
-                    uses.append(value.value)  # `dst` is the reference written through
-                else:
-                    defs.append(value.value)
+            if role == "use":
+                uses.append(value.value)
+            elif role == "def":
+                defs.append(value.value)
             else:
                 uses.append(value.value)
-        elif kind == "Regs":
+                defs.append(value.value)
+        else:  # "Regs"
             uses.extend(r.value for r in value.value)
     return uses, defs
 
@@ -366,9 +390,8 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             raw_succs[start] = [target, fall]
         else:
             raw_succs[start] = list(block.term.succs)
-    if not any(
-        op.op == "Trap" for op in ops
-    ):  # a handler reads registers the body wrote, which liveness over normal edges misses
+    has_traps = any(op.op == "Trap" for op in ops)
+    if not has_traps:  # a handler reads registers the body wrote, which liveness over normal edges misses
         _drop_dead_values(raw, raw_succs, address_taken, {s: c[1] for s, c in pending_cond.items()})
 
     # -- thread empty jump-only blocks ----------------------------------------------------------
@@ -425,15 +448,35 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                 stack.append(s)
         return order, preds
 
+    # Opcode objects are immutable for the whole lift (only block op lists change), so their
+    # serialised bytes can be cached by identity for the twin-detection keys below.
+    _op_bytes: Dict[int, bytes] = {}
+
+    def op_bytes(op: Opcode) -> bytes:
+        key = id(op)
+        data = _op_bytes.get(key)
+        if data is None:
+            data = bytes(op.serialise())
+            _op_bytes[key] = data
+        return data
+
     def merge_blocks() -> None:
-        """Merge straight-line chains, then blocks that are copies of each other."""
+        """Merge straight-line chains, then blocks that are copies of each other.
+
+        Each round scans the reachable blocks once and merges every mergeable
+        pair it finds, instead of restarting the reachability DFS after every
+        merge — that made long images quadratic in block count. Merges within a
+        round never change a surviving block's predecessor-edge count (the
+        absorbed block's edges move to its absorber), so the round's `preds`
+        stays valid; blocks absorbed earlier in the scan are skipped, and
+        anything a merge makes newly mergeable is caught by the next round."""
         changed = True
         while changed:
             changed = False
             order, preds = reach()
             for a in order:
-                block = raw[a]
-                if block.term.kind != "jump" or block.ends_trap:
+                block = raw.get(a)
+                if block is None or block.term.kind != "jump" or block.ends_trap:
                     continue
                 b = block.term.succs[0]
                 if b == a or b == entry or preds.get(b, 0) != 1 or b not in raw:
@@ -444,19 +487,20 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                 block.ends_trap = nxt.ends_trap
                 del raw[b]
                 changed = True
-                break
         changed = True
         while changed:
             changed = False
             seen_blocks: Dict[Tuple[object, ...], int] = {}
             for start in reach()[0]:
+                block = raw.get(start)
+                if block is None:
+                    continue
                 if start == entry:
                     seen_blocks[("entry",)] = start
                     continue
-                block = raw[start]
                 term = block.term
                 key = (
-                    tuple(bytes(op.serialise()) for op in block.ops),
+                    tuple(op_bytes(op) for op in block.ops),
                     term.kind,
                     term.regs,
                     term.pred,
@@ -472,7 +516,6 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                     other.term.succs = tuple(twin if s == start else s for s in other.term.succs)
                 del raw[start]
                 changed = True
-                break
 
     merge_blocks()
     # A condition on a value built in the blocks just merged in can now be decided.
@@ -504,12 +547,30 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
     # to opposite constants, the arms have the comparison as their only predecessor,
     # the join has only the arms as predecessors, and the join branches on that
     # register with nothing before the branch. Anything else keeps its shape.
+    def live_after_join(reg: int, successors: Tuple[int, ...]) -> bool:
+        """A removed Bool store must not feed a later read on any path."""
+        pending = list(successors)
+        seen: Set[int] = set()
+        while pending:
+            start = pending.pop()
+            if start in seen:
+                continue
+            seen.add(start)
+            block = raw[start]
+            for op in block.ops:
+                uses, defs = uses_defs(op)
+                if reg in uses:
+                    return True
+                if reg in defs:
+                    break
+            else:
+                if reg in block.term.regs:
+                    return True
+                pending.extend(block.term.succs)
+        return False
+
     def fold_materialized() -> bool:
-        reachable, _counts = reach()
-        preds_of: Dict[int, Set[int]] = {s: set() for s in reachable}
-        for s in reachable:
-            for t in dict.fromkeys(raw[s].term.succs):
-                preds_of[t].add(s)
+        reachable, counts = reach()
         for c in reachable:
             cb = raw[c]
             cterm = cb.term
@@ -543,9 +604,9 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             reg, join = arms[0][0], arms[0][2]
             if reg in address_taken or join in (c, cterm.succs[0], cterm.succs[1]):
                 continue
-            if preds_of.get(cterm.succs[0]) != {c} or preds_of.get(cterm.succs[1]) != {c}:
-                continue
-            if preds_of.get(join) != {cterm.succs[0], cterm.succs[1]}:
+            # The two edges to the arms and both edges to the join are known.
+            # Count the implicit entry edge too: none of these blocks may be entry.
+            if counts[cterm.succs[0]] != 1 or counts[cterm.succs[1]] != 1 or counts[join] != 2:
                 continue
             jb = raw.get(join)
             if (
@@ -569,6 +630,8 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                 ):
                     continue
                 negate = True
+            if live_after_join(reg, jb.term.succs):
+                continue
             s_true, s_false = jb.term.succs
             via = []
             for _reg, value, _j in arms:
@@ -583,7 +646,8 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             return True
         return False
 
-    while fold_materialized():
+    # Normal successors omit exceptional reads in an enclosing handler.
+    while not has_traps and fold_materialized():
         pass
 
     order: List[int] = []
@@ -609,8 +673,26 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
     for i, b in enumerate(blocks):
         for s in b.term.succs:
             preds_list[s].add(i)
+    # A catch target can be shared with normal flow (e.g. an empty catch) or
+    # another trap. The exception register and catch history belong to the
+    # exceptional edge alone. Give each such edge a private landing pad and
+    # let ordinary SSA phis merge its state at the original destination.
+    for i, block in enumerate(blocks):
+        if block.term.kind != "trap":
+            continue
+        body, handler = block.term.succs
+        if handler != 0 and handler != body and preds_list[handler] == {i}:
+            continue
+        pad = len(blocks)
+        blocks.append(Block(-1, term=Term("jump", succs=(handler,))))
+        block.term.succs = (body, pad)
+        preds_list.append({i})
+        if body != handler:
+            preds_list[handler].remove(i)
+        preds_list[handler].add(pad)
     lifted = Lifted(blocks, [sorted(p) for p in preds_list])
-    lifted.traps = trap_regions(lifted)
+    if has_traps:
+        lifted.traps = trap_regions(lifted)
     return lifted
 
 
@@ -628,18 +710,26 @@ def liveness(lifted: Lifted) -> Tuple[List[Set[int]], List[Set[int]], List[Set[i
         use[i].update(r for r in block.term.regs if r not in defs[i])
     live_in: List[Set[int]] = [set() for _ in range(n)]
     live_out: List[Set[int]] = [set() for _ in range(n)]
-    changed = True
-    while changed:
-        changed = False
-        for i in reversed(range(n)):
-            out: Set[int] = set()
-            for s in blocks[i].term.succs:
-                out |= live_in[s]
-            new = use[i] | (out - defs[i])
-            live_out[i] = out
-            if new != live_in[i]:
-                live_in[i] = new
-                changed = True
+    # Backward may-analysis worklist: live_in[i] only grows, and a block's inputs only
+    # change when a successor's do, so re-examining predecessors of changed blocks reaches
+    # the same least fixed point as rescanning every block until quiet, without the
+    # quadratic rescan on long chains.
+    worklist = list(range(n))
+    in_work = [True] * n
+    while worklist:
+        i = worklist.pop()
+        in_work[i] = False
+        out: Set[int] = set()
+        for s in blocks[i].term.succs:
+            out |= live_in[s]
+        new = use[i] | (out - defs[i])
+        live_out[i] = out
+        if new != live_in[i]:
+            live_in[i] = new
+            for p in lifted.preds[i]:
+                if not in_work[p]:
+                    in_work[p] = True
+                    worklist.append(p)
     return live_in, live_out, defs
 
 
@@ -648,6 +738,7 @@ def trap_regions(lifted: Lifted) -> Dict[int, TrapInfo]:
     blocks = lifted.blocks
     live_in, _live_out, defs = liveness(lifted)
     infos: Dict[int, TrapInfo] = {}
+    trap_count = sum(block.term.kind == "trap" for block in blocks)
     for trap_id, block in enumerate(blocks):
         if block.term.kind != "trap":
             continue
@@ -658,6 +749,8 @@ def trap_regions(lifted: Lifted) -> Dict[int, TrapInfo]:
         stack = [(body, 0)]
         while stack:
             cur, depth = stack.pop()
+            if depth >= trap_count:
+                raise Unsupported("a loop re-enters a trap without leaving it")
             if (cur, depth) in seen:
                 continue
             seen.add((cur, depth))
@@ -669,6 +762,8 @@ def trap_regions(lifted: Lifted) -> Dict[int, TrapInfo]:
                     continue
                 depth -= 1
             if cb.term.kind == "trap":
+                # Entering the inner handler writes the caught exception.
+                written.add(cb.term.regs[0])
                 stack.append((cb.term.succs[0], depth + 1))
                 stack.append((cb.term.succs[1], depth))
             else:

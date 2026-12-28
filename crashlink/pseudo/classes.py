@@ -76,6 +76,20 @@ from .render import (
 )
 
 
+def _method_pseudo(ir_func: IRFunction, is_instance: bool, dynamic: Optional[Obj]) -> str:
+    """`_generate_function_pseudo` that never takes the whole class down with it:
+    on a render failure emit the method's stub signature plus the error, so one
+    bad method doesn't cost every other method in the class."""
+    try:
+        return _generate_function_pseudo(ir_func)
+    except Exception as exc:
+        from .api import _failure_stub
+
+        return _failure_stub(
+            ir_func.code, ir_func.func, exc, is_instance, dynamic, getattr(ir_func, "_anon_name", None)
+        )
+
+
 def _closure_context_body(helper_ir: IRFunction) -> Optional[Tuple[List[str], str]]:
     """Like `_closure_inline_body`, for a closure whose first parameter is an anonymous capture
     context (several captured variables travel in one enum value). The body reads each capture
@@ -787,15 +801,23 @@ def _class_body(
 
     for ir_func in static_methods:
         setattr(ir_func, "_containing_class", ir_class)
-        func_str = _generate_function_pseudo(ir_func)
+        func_str = _method_pseudo(ir_func, False, ir_class.dynamic)
         for line in func_str.split("\n"):
             output_lines.append(f"{indent_str}{line}")
         output_lines.append("")
 
     for ir_func in methods:
         setattr(ir_func, "_containing_class", ir_class)
-        func_str = _generate_function_pseudo(ir_func)
+        func_str = _method_pseudo(ir_func, True, primary_obj)
         for line in func_str.split("\n"):
+            output_lines.append(f"{indent_str}{line}")
+        output_lines.append("")
+
+    # Methods whose IR could not be built at all still get a signature stub.
+    for func, exc, is_static_side in getattr(ir_class, "failed_methods", []):
+        from .api import _failure_stub
+
+        for line in _failure_stub(code, func, exc, not is_static_side, primary_obj).split("\n"):
             output_lines.append(f"{indent_str}{line}")
         output_lines.append("")
 
@@ -829,7 +851,7 @@ def _class_body(
             setattr(helper_ir, "_containing_class", ir_class)
             setattr(helper_ir, "_force_static", True)
             setattr(helper_ir, "_anon_name", f"__anon_{findex}")
-            rendered_helpers[findex] = _generate_function_pseudo(helper_ir)
+            rendered_helpers[findex] = _method_pseudo(helper_ir, False, ir_class.dynamic)
             helpers_text = "\n".join(rendered_helpers.values())
             rendering = True
     for findex, func_str in sorted(rendered_helpers.items()):

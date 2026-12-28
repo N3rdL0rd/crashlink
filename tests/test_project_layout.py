@@ -113,16 +113,20 @@ def test_private_module_types_stay_private_in_their_module(original: Path) -> No
     code = Bytecode.from_path(str(original))
     layout = project.layout(code)
     by_name = {d.name: d for d in layout.modules["pk.Mod"].declarations}
-    # The `_Mod` types bytecode names keep their privacy, the abstract included.
-    for name in ("Hidden", "Kind", "Meter2", "Shape2"):
+    # The `_Mod` types bytecode names keep their privacy; an abstract's `_Impl_`
+    # name carries the module prefix whether it was declared private or not, so it
+    # is always emitted public (same bytecode name, and other modules may name it).
+    for name in ("Hidden", "Kind", "Shape2"):
         assert by_name[name].private, name
+    assert not by_name["Meter2"].private
     # A public secondary type of the module stays in it, reached through the module.
     assert not by_name["Keeper"].private
     assert layout.paths["pk.Keeper"] == "pk.Mod.Keeper"
     text = project.export(code, stubs=True)["src/pk/Mod.hx"]
     assert "private class Hidden {" in text
     assert "private enum Kind {" in text
-    assert "private abstract Meter2(Int)" in text
+    assert "abstract Meter2(Int)" in text
+    assert "private abstract Meter2" not in text
     assert "private interface Shape2 {" in text
 
 

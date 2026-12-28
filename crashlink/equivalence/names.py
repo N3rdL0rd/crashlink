@@ -50,6 +50,14 @@ def _destatic(name: str) -> str:
     return f"{head}{dot}{last.lstrip(chr(36))}" if dot else last.lstrip(chr(36))
 
 
+def _public_spelling(name: str) -> str:
+    parts = name.split(".")
+    if len(parts) >= 2 and parts[-2].startswith("_") and len(parts[-2]) > 1:
+        del parts[-2]
+        return ".".join(parts)
+    return name
+
+
 class Namer:
     """Stable names for the references of one bytecode image."""
 
@@ -57,20 +65,38 @@ class Namer:
         self.code = code
         self._function_digest = function_digest
         self._types: Dict[int, str] = {}
-        self._active: Set[int] = set()
+        self._active: Dict[int, int] = {}
+        self._recursive_roots: Dict[int, str] = {}
+        self._labels: Dict[int, int] = {}
+        self._backrefs = 0
         self._children: Optional[Dict[int, List[Obj]]] = None
         self.unstable = False
         """Set when a name had to fall back to a raw index."""
-        self._type_names: Set[str] = set()
-        for typ in code.types:
-            defn = typ.definition
-            if isinstance(defn, (Obj, Enum, Abstract)):
-                try:
-                    raw = defn.name.resolve(code)
-                except Exception:
-                    continue
-                self._type_names.add(raw)
-                self._type_names.add(_destatic(raw))
+        # The set of type names is a property of the image, not of the function being
+        # named, and a `signature()` call builds a fresh Namer per function: cache it on
+        # the image (as `_signers` does) so scoring an image does not re-resolve every
+        # type name once per function.
+        cached = code.__dict__.get("_type_names")
+        if cached is None:
+            names: Set[str] = set()
+            private: Dict[str, str] = {}
+            for typ in code.types:
+                defn = typ.definition
+                if isinstance(defn, (Obj, Enum, Abstract)):
+                    try:
+                        raw = defn.name.resolve(code)
+                    except Exception:
+                        continue
+                    name = _destatic(raw)
+                    names.add(name)
+                    # Two modules may each define a private type of this name.
+                    # Neither may claim the public spelling in that case.
+                    public = _public_spelling(name)
+                    if public != name and private.setdefault(public, name) != name:
+                        names.add(public)
+            code.__dict__["_type_names"] = names
+            cached = names
+        self._type_names: Set[str] = cached
 
     def canonical_type(self, name: str) -> str:
         """A type name with a private module segment dropped, when that is provably
@@ -79,28 +105,53 @@ class Namer:
         The segment is dropped only when the stripped name denotes no other type
         in this image, so a private and a public type of one short name in one
         image are never merged."""
-        parts = name.split(".")
-        if len(parts) >= 2 and parts[-2].startswith("_") and len(parts[-2]) > 1:
-            stripped = ".".join([*parts[:-2], parts[-1]])
-            if stripped not in self._type_names and _destatic(stripped) not in self._type_names:
-                return stripped
+        stripped = _public_spelling(name)
+        if stripped != name and _destatic(stripped) not in self._type_names:
+            return stripped
         return name
 
     # -- types --------------------------------------------------------------------------------
 
     def type_index(self, index: int) -> str:
+        """Name a type structurally, using distances to its enclosing types.
+
+        A cycle can be entered at different points. A name computed inside a
+        cycle can refer to its caller, and even a complete recursive name may
+        unfold differently under an active ancestor. Only acyclic names may
+        be reused at arbitrary depths. Within a root, label completed recursive
+        subgraphs so repeated edges do not expand the same cycle exponentially.
+        """
         cached = self._types.get(index)
         if cached is not None:
             return cached
+        depth = len(self._active)
+        if not depth and index in self._recursive_roots:
+            return self._recursive_roots[index]
         if index in self._active:
-            return f"rec@{index}"
-        self._active.add(index)
+            self._backrefs += 1
+            # Zero means self, one means the parent, etc. Image-local type
+            # table positions have no meaning across compilations.
+            return f"rec^{depth - 1 - self._active[index]}"
+        if index in self._labels:
+            self._backrefs += 1
+            return f"#{self._labels[index]}"
+        before = self._backrefs
+        self._active[index] = depth
         try:
             text = self.type(self.code.types[index])
+            if before == self._backrefs:
+                self._types[index] = text
+            elif not depth:
+                self._recursive_roots[index] = text
+            else:
+                label = len(self._labels)
+                self._labels[index] = label
+                text = f"#{label}={text}"
+            return text
         finally:
-            self._active.discard(index)
-        self._types[index] = text
-        return text
+            del self._active[index]
+            if not depth:
+                self._labels.clear()
 
     def type(self, typ: Type) -> str:
         code = self.code
@@ -127,8 +178,9 @@ class Namer:
         if isinstance(defn, Packed):
             return f"Packed({self.type_index(defn.inner.value)})"
         if isinstance(defn, Virtual):
-            fields = sorted(f"{f.name.resolve(code)}:{self.type_index(f.type.value)}" for f in defn.fields)
-            return "virt{" + ",".join(fields) + "}"
+            # Traverse in name order, not table order, before assigning labels.
+            fields = sorted((f.name.resolve(code), f.type.value) for f in defn.fields)
+            return "virt{" + ",".join(f"{name}:{self.type_index(i)}" for name, i in fields) + "}"
         return Type.TYPEDEFS[kind].__name__
 
     def kind_of(self, index: int) -> int:
@@ -165,12 +217,20 @@ class Namer:
                 if isinstance(t.definition, Obj) and t.definition.super.value >= 0:
                     self._children.setdefault(t.definition.super.value, []).append(t.definition)
             self._index_of = index_of
-        out: List[Obj] = []
-        stack = list(self._children.get(self._index_of.get(id(defn), -1), []))
-        while stack:
-            sub = stack.pop()
-            out.append(sub)
-            stack.extend(self._children.get(self._index_of.get(id(sub), -1), []))
+        # The subclass sets are a property of the image: `devirtualise` asks for the same
+        # receiver types over and over (once per call site, in every function signed), so
+        # memoise each walk on the image itself.
+        memo = code.__dict__.setdefault("_subclass_memo", {})
+        key = id(defn)
+        out = memo.get(key)
+        if out is None:
+            out = []
+            stack = list(self._children.get(self._index_of.get(key, -1), []))
+            while stack:
+                sub = stack.pop()
+                out.append(sub)
+                stack.extend(self._children.get(self._index_of.get(id(sub), -1), []))
+            memo[key] = out
         return out
 
     def devirtualise(self, obj_type: Type, field: int) -> Optional[Tuple[str, ...]]:
@@ -182,12 +242,28 @@ class Namer:
         proto = self.code.proto_by_pindex(defn, field)
         if proto is None:
             return None
-        name = proto.name.resolve(self.code)
         for sub in self._subclasses(defn):
             for other in sub.protos:
-                if other.name.resolve(self.code) == name and other.findex.value != proto.findex.value:
+                if other.pindex.value == field and other.findex.value != proto.findex.value:
                     return None
         return self.function(proto.findex.value)
+
+    def method_impls(self, obj_type: Type, field: int) -> List[int]:
+        """Every findex a method call on `obj_type` could run: the proto resolved on
+        `obj_type` itself and on every class below it. Empty for non-object receivers."""
+        defn = obj_type.definition
+        if not isinstance(defn, Obj):
+            return []
+        out: List[int] = []
+        seen = set()
+        stack = [defn] + self._subclasses(defn)
+        while stack:
+            sub = stack.pop()
+            proto = self.code.proto_by_pindex(sub, field)
+            if proto is not None and proto.findex.value not in seen:
+                seen.add(proto.findex.value)
+                out.append(proto.findex.value)
+        return out
 
     def method(self, obj_type: Type, field: int) -> str:
         """The name a CallMethod/CallThis `field` operand addresses on a receiver of `obj_type`."""

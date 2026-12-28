@@ -37,7 +37,8 @@ from .names import Namer
 
 __all__ = ["Signature", "Signer", "signature", "equivalent", "Unsupported"]
 
-_VERSION = 1
+# Do not compare stored pre-liveness or pre-SCCP digests with this canonical form.
+_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -83,7 +84,9 @@ class Signer:
     def _anon_digest(self, func: Function) -> str:
         key = func.findex.value
         if key in self._active:
-            return "recursive"
+            # A single marker would conflate a self-call and a back edge to
+            # any ancestor, and make the cached result depend on visit order.
+            raise Unsupported("recursive lifted closure")
         sig = self.signature(func)
         if sig.digest is None:
             raise Unsupported(f"a lifted closure has no signature ({sig.reason})")

@@ -34,6 +34,13 @@ A handler starts from "one of the histories the protected block can have when so
 
 ## Limits
 
-A function is given no signature (and never compares equal) when it uses inline assembly, has irreducible control flow, when a block can run both inside and outside one `try`, when a catch handler has several entries, or when something it refers to has no stable name. A function's own type is part of its signature. Calls are compared by callee name, so the callees' own signatures have to be compared as well. Integer division by zero is treated as defined. Unrelated mutations that alias (two names for one object) are ordered conservatively, which only costs completeness.
+A function is given no signature (and never compares equal) when it uses inline assembly, when a block can run both inside and outside one `try`, or when something it refers to has no stable name. A function's own type is part of its signature. Calls are compared by callee name, so the callees' own signatures have to be compared as well. Integer division by zero is treated as defined. Unrelated mutations that alias (two names for one object) are ordered conservatively, which only costs completeness.
 
 `python -m pytest tests/test_equivalence.py` checks both directions on compiled Haxe: pairs that differ only in names, temporaries, folding, operand order or branch layout must match; pairs that differ in a constant, operator, call order, a dropped store or a changed loop bound must not.
+
+
+## Shared handlers and loops
+
+Shared catch destinations use one private block per exceptional edge. The exception value and exceptional memory history are introduced there. Ordinary predecessors keep their own values. In a loop with several entries, the builder withholds inherited non-null facts while a predecessor remains unprocessed. The verifier also checks for live reads before folding Boolean stores and uses relative back-references for recursive types. Recompute cached signatures on both images when updating the verifier.
+
+[Source-assisted recovery](./paired-recovery.md) describes how to inspect differing anonymous calls inside otherwise matching instruction listings.

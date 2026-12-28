@@ -17,10 +17,11 @@ from ..ir import (
     IRField,
     IRLocal,
     IRPostIncrement,
+    IRPreIncrement,
     IRReturn,
     IRStatement,
 )
-from .inliner import _ReferenceAwareOptimizer
+from .inliner import _ReferenceAwareOptimizer, _ScopedLocalLifetime
 
 
 def _is_one(const: IRConst) -> bool:
@@ -36,10 +37,26 @@ def _same_place(a: IRExpression, b: IRExpression) -> bool:
         return (
             isinstance(a.array, IRLocal)
             and a.array == b.array
-            and isinstance(a.index, (IRConst, IRLocal))
+            and a.bytes_access_kind is None
+            and b.bytes_access_kind is None
+            and _stable_index(a.index)
             and a.index == b.index
         )
     return False
+
+
+def _stable_index(index: IRExpression) -> bool:
+    return isinstance(index, IRLocal) or (
+        isinstance(index, IRConst) and index.const_type == IRConst.ConstType.INT
+    )
+
+
+def _uses_place_operand(place: IRExpression, local: IRLocal) -> bool:
+    # In `i = a[i]; a[i] = i + 1` the write addresses a different element.
+    return any(
+        isinstance(child, IRLocal) and _ScopedLocalLifetime.aliases(child, local)
+        for child in place.get_children()
+    )
 
 
 def _walk(node: IRStatement) -> Iterator[IRStatement]:
@@ -69,11 +86,12 @@ class IRPostIncrementRecovery(_ReferenceAwareOptimizer):
         statements = block.statements
         i = 0
         while i + 2 < len(statements):
-            if self._fold(statements, i):
+            if self._fold(block, i):
                 continue
             i += 1
 
-    def _fold(self, statements: List[IRStatement], start: int) -> bool:
+    def _fold(self, block: IRBlock, start: int) -> bool:
+        statements = block.statements
         read = statements[start]
         if not (
             isinstance(read, IRAssign)
@@ -83,7 +101,7 @@ class IRPostIncrementRecovery(_ReferenceAwareOptimizer):
         ):
             return False
         temp, field = read.target, read.expr
-        if temp.name in self._address_names:
+        if self._is_address_taken(temp) or _uses_place_operand(field, temp):
             return False
         # The compiler keeps a copy of the old value for the use: `t2 = t; field = t + 1; ... t2 ...`.
         position = start + 1
@@ -94,7 +112,8 @@ class IRPostIncrementRecovery(_ReferenceAwareOptimizer):
             and isinstance(copy.target, IRLocal)
             and re.fullmatch(r"var\d+", copy.target.name)
             and copy.expr == temp
-            and copy.target.name not in self._address_names
+            and not self._is_address_taken(copy.target)
+            and not _uses_place_operand(field, copy.target)
         ):
             old = copy.target
             position += 1
@@ -121,6 +140,12 @@ class IRPostIncrementRecovery(_ReferenceAwareOptimizer):
             isinstance(n, IRLocal) and n == temp for stmt in rest for n in _walk(stmt)
         ):
             return False
+        if block is not self.func.block:
+            lifetime = _ScopedLocalLifetime(self.func.block)
+            if not lifetime.dead_after(block, position + 1, old) or (
+                old is not temp and not lifetime.dead_after(block, position + 1, temp)
+            ):
+                return False
         if not self._order_free(user, old, field):
             return False
         delta = 1 if store.expr.op == IRArithmetic.ArithmeticType.ADD else -1
@@ -210,4 +235,107 @@ class IRPostIncrementRecovery(_ReferenceAwareOptimizer):
                 expr.expr = replacement
                 return True
             return self._replace_in(expr.expr, temp, replacement)
+        return False
+
+
+def _same_place_extended(a: IRExpression, b: IRExpression) -> bool:
+    """`_same_place`, plus static fields whose receiver is a GLOBAL_OBJ const."""
+    if _same_place(a, b):
+        return True
+    if isinstance(a, IRField) and isinstance(b, IRField) and a.field_name == b.field_name:
+        return _same_receiver(a.target, b.target)
+    if isinstance(a, IRArrayAccess) and isinstance(b, IRArrayAccess):
+        return (
+            a.bytes_access_kind is None
+            and b.bytes_access_kind is None
+            and _same_receiver(a.array, b.array)
+            and _stable_index(a.index)
+            and a.index == b.index
+        )
+    return False
+
+
+def _same_receiver(a: IRExpression, b: IRExpression) -> bool:
+    if isinstance(a, IRLocal) and isinstance(b, IRLocal):
+        return a == b
+    if (
+        isinstance(a, IRConst)
+        and isinstance(b, IRConst)
+        and a.const_type == b.const_type == IRConst.ConstType.GLOBAL_OBJ
+    ):
+        return (
+            a.value is b.value
+            and type(a.original_index) is type(b.original_index)
+            and a.original_index is not None
+            and b.original_index is not None
+            and a.original_index.value == b.original_index.value
+        )
+    return False
+
+
+def _step_delta(expr: IRArithmetic) -> Optional[int]:
+    """`+1`/`-1` provenance from an Incr/Decr lowering, else None."""
+    if not expr.step or not isinstance(expr.right, IRConst) or not _is_one(expr.right):
+        return None
+    if expr.op == IRArithmetic.ArithmeticType.ADD:
+        return 1
+    if expr.op == IRArithmetic.ArithmeticType.SUB:
+        return -1
+    return None
+
+
+class IRIncrementAssignRecovery(_ReferenceAwareOptimizer):
+    """Folds the two-statement Incr/Decr spellings into one increment expression.
+
+    HashLink lowers `place++`/`++place` on a field or array element to a read, an
+    `Incr`/`Decr` on the register holding the place's value, and a store of that
+    register back. Written out that is two assignments:
+
+    - post:  `old = place;  place = old + 1;`   -> `old = place++;`
+    - pre:   `t = place + 1; place = t;`        -> `t = ++place;`
+
+    The `step` flag on the arithmetic is what separates an `Incr`/`Decr` from a
+    source `place = old + 1` (an `Add`), which must keep its own opcodes, so only
+    flagged arithmetic folds. Both statements must be adjacent: anything between
+    them that read or wrote the place would already be visible in the IR order.
+    """
+
+    def visit_block(self, block: IRBlock) -> None:
+        statements = block.statements
+        i = 0
+        while i + 1 < len(statements):
+            if self._fold_pair(statements, i):
+                del statements[i + 1]
+            i += 1
+
+    def _fold_pair(self, statements: List[IRStatement], i: int) -> bool:
+        first, second = statements[i], statements[i + 1]
+        if not (isinstance(first, IRAssign) and isinstance(second, IRAssign)):
+            return False
+        if not isinstance(first.target, IRLocal) or self._is_address_taken(first.target):
+            return False
+        if _uses_place_operand(second.target, first.target):
+            return False
+        # Post: `old = place` then `place = old +- 1`.
+        if (
+            isinstance(first.expr, (IRField, IRArrayAccess))
+            and _same_place_extended(second.target, first.expr)
+            and isinstance(second.expr, IRArithmetic)
+            and second.expr.left == first.target
+            and (delta := _step_delta(second.expr)) is not None
+        ):
+            first.expr = IRPostIncrement(self.func.code, first.expr, delta)
+            first.adopt(second)
+            return True
+        # Pre: `t = place +- 1` then `place = t`.
+        if (
+            isinstance(first.expr, IRArithmetic)
+            and isinstance(first.expr.left, (IRField, IRArrayAccess))
+            and (delta := _step_delta(first.expr)) is not None
+            and _same_place_extended(second.target, first.expr.left)
+            and second.expr == first.target
+        ):
+            first.expr = IRPreIncrement(self.func.code, first.expr.left, delta)
+            first.adopt(second)
+            return True
         return False

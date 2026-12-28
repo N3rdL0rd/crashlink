@@ -70,6 +70,9 @@ _SUBCOMMAND_HELP: Dict[str, str] = {
     "inlines": "Find inlined function bodies and their parameter types from debug positions",
     "funcs": "List functions in a bytecode file",
     "decompile": "Decompile a function or class to pseudo-Haxe (INCOMPLETE, usually functional)",
+    "diff": "Diff same-named functions between two bytecode images",
+    "explain": "Show the canonical value-graph form a signature is computed from",
+    "toylab": "Compile a toy .hx file and print its HashLink opcodes",
     "db": "Work with .cldb analysis databases",
 }
 
@@ -125,7 +128,21 @@ def _make_progress_cb() -> "Optional[ProgressCallback]":
 # another. Only `main()` enables freezing, and only when dispatching one of these as the whole
 # process, so importing and calling a `*_main` in-process (e.g. from tests) never freezes.
 _ONE_SHOT_SUBCOMMANDS = frozenset(
-    {"hlc", "info", "disasm", "search", "inlines", "funcs", "decompile", "db", "hlasm", "project"}
+    {
+        "hlc",
+        "info",
+        "disasm",
+        "search",
+        "inlines",
+        "funcs",
+        "decompile",
+        "db",
+        "hlasm",
+        "project",
+        "diff",
+        "explain",
+        "toylab",
+    }
 )
 _freeze_gc_after_load = False
 
@@ -792,6 +809,20 @@ def project_main(argv: List[str]) -> None:
         metavar="MAJOR.MINOR",
         help="The Haxe version the project has to compile with; older ones lack `??` (4.3) and Std.isOfType (4.2)",
     )
+    parser.add_argument(
+        "--lib",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Link a Haxe library the build needs (`-lib NAME` in build.hxml); repeatable",
+    )
+    parser.add_argument(
+        "--exclude-package",
+        action="append",
+        default=[],
+        metavar="PKG",
+        help="Don't export types of this package (and below); for packages a --lib provides. Repeatable",
+    )
     args = parser.parse_args(argv)
     try:
         major, minor = (int(part) for part in args.haxe_version.split(".")[:2])
@@ -820,7 +851,13 @@ def project_main(argv: List[str]) -> None:
         except ImportError:
             pass
     files = project.export(
-        code, stubs=args.stubs, progress=progress, haxe_version=(major, minor), jobs=max(1, args.jobs)
+        code,
+        stubs=args.stubs,
+        progress=progress,
+        haxe_version=(major, minor),
+        jobs=max(1, args.jobs),
+        exclude_packages=args.exclude_package,
+        libs=args.lib,
     )
     if bar is not None:
         bar.close()
@@ -1134,9 +1171,6 @@ def decompile_main(argv: List[str]) -> None:
         ir_class = IRClass(code, typ.definition)
         print(ir_class.pseudo(max_classes=None if args.with_deps else 1))
     else:
-        from .decomp import IRFunction
-        from .pseudo import pseudo as _pseudo
-
         target = _lookup_function(code, args.index)
         if target is None:
             sys.exit(1)
@@ -1146,7 +1180,207 @@ def decompile_main(argv: List[str]) -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
-        print(_pseudo(IRFunction(code, target)))
+        # function_pseudo never raises on a single function: IR or render
+        # failures come back as a diagnostic stub.
+        from .pseudo import function_pseudo
+
+        print(function_pseudo(code, target))
+
+
+def diff_main(argv: List[str]) -> None:
+    from . import diffing
+
+    parser = argparse.ArgumentParser(
+        description="Diff same-named functions between two bytecode images. "
+        "Opcode operands are resolved (strings, types, callees) and registers "
+        "canonicalised by first appearance, so pure allocation/layout noise "
+        "does not show up.",
+        prog="crashlink diff",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n".join(
+            [
+                "examples:",
+                "  crashlink diff old.hl new.hl Boot.main",
+                "      Opcode diff of one function (unified diff, canonical registers).",
+                "",
+                "  crashlink diff old.hl new.hl --semantic",
+                "      Use behavioural signatures: report EQUIVALENT when the",
+                "      canonical value graphs match even though opcodes differ.",
+                "",
+                "  crashlink diff old.hl new.hl --census",
+                "      No names: bucket every non-matching function by its first",
+                "      differing op pair (or explain hunk with --semantic).",
+            ]
+        ),
+    )
+    parser.add_argument("file_a", help="First .hl / .dat file")
+    parser.add_argument("file_b", help="Second .hl / .dat file")
+    parser.add_argument("names", nargs="*", help="Function names to diff (default: all common)")
+    parser.add_argument(
+        "--semantic",
+        action="store_true",
+        help="Compare behavioural signatures/explain forms instead of opcode text",
+    )
+    parser.add_argument(
+        "--census",
+        action="store_true",
+        help="Bucket all non-matching functions by difference shape",
+    )
+    parser.add_argument("-N", "--no-constants", action="store_true", help="Skip constant resolution")
+    parser.add_argument("--min-score", type=float, default=0.0, help="Census: skip below this opcode score")
+    args = parser.parse_args(argv)
+
+    code_a = _read_code_from_cli_path(args.file_a, args.no_constants)
+    code_b = _read_code_from_cli_path(args.file_b, args.no_constants)
+    idx_a = code_a.search_index()
+    idx_b = code_b.search_index()
+
+    if args.census:
+        names = args.names or diffing.iter_common_names(idx_a, idx_b)
+        result = diffing.census(code_a, code_b, names, semantic=args.semantic, min_score=args.min_score)
+        buckets = result["buckets"]
+        examples = result["examples"]
+        statuses = result["statuses"]
+        counts: Dict[str, int] = {}
+        for status in statuses.values():
+            counts[status] = counts.get(status, 0) + 1
+        print("statuses:", ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+        for (a_shape, b_shape), count in sorted(buckets.items(), key=lambda kv: -kv[1]):
+            print(f"{count:6d}  A {a_shape!r}")
+            print(f"        B {b_shape!r}   e.g. {examples[(a_shape, b_shape)]}")
+        return
+
+    names = args.names
+    if not names:
+        names = diffing.iter_common_names(idx_a, idx_b)
+    n_diff = 0
+    for name in names:
+        fa = diffing.find_function(idx_a, code_a, name)
+        fb = diffing.find_function(idx_b, code_b, name)
+        if fa is None or fb is None:
+            print(f"== {name}: missing ({'a' if fa is None else 'b'})")
+            n_diff += 1
+            continue
+        status, text = diffing.diff_function(code_a, fa, code_b, fb, semantic=args.semantic)
+        if status == "exact":
+            continue
+        n_diff += 1
+        print(f"== {code_a.full_func_name(fa)}  [{status}]")
+        if text:
+            print(text)
+    print(
+        f"{len(names) - n_diff}/{len(names)} functions identical" + (" (semantic)" if args.semantic else "")
+    )
+
+
+def explain_main(argv: List[str]) -> None:
+    from .equivalence.digest import explain
+
+    parser = argparse.ArgumentParser(
+        description="Render the canonical value-graph form crashlink's behavioural "
+        "signature is computed from, for one function of one or two images. "
+        "With two images, prints a unified diff of the two renders.",
+        prog="crashlink explain",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n".join(
+            [
+                "examples:",
+                "  crashlink explain game.hl Boot.update",
+                "      Canonical form of one function.",
+                "",
+                "  crashlink explain old.hl new.hl Boot.update",
+                "      Diff the canonical forms of the same-named function.",
+            ]
+        ),
+    )
+    parser.add_argument("files", nargs="+", help="One or two .hl / .dat files")
+    parser.add_argument("name", help="Function name to explain")
+    parser.add_argument("-N", "--no-constants", action="store_true", help="Skip constant resolution")
+    parser.add_argument("--depth", type=int, default=6, help="Render depth for nested expressions")
+    args = parser.parse_args(argv)
+    if len(args.files) > 2:
+        parser.error("explain takes one or two files")
+
+    import difflib
+
+    renders = []
+    for path in args.files:
+        code = _read_code_from_cli_path(path, args.no_constants)
+        func = _lookup_function_body(code, [args.name], "function")
+        if func is None:
+            sys.exit(1)
+        try:
+            renders.append(explain(code, func, depth=args.depth))
+        except Exception as exc:
+            print(
+                f"explain failed for {code.full_func_name(func)}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    if len(renders) == 1:
+        print(renders[0])
+    else:
+        print(
+            "\n".join(
+                difflib.unified_diff(
+                    renders[0].split("\n"),
+                    renders[1].split("\n"),
+                    fromfile=args.files[0],
+                    tofile=args.files[1],
+                    lineterm="",
+                )
+            )
+        )
+
+
+def toylab_main(argv: List[str]) -> None:
+    from . import toylab
+
+    parser = argparse.ArgumentParser(
+        description="Compile a toy Haxe file and print the HashLink opcodes of its functions. "
+        "Uses `haxe` on PATH by default; set CRASHLINK_HAXE (binary) and "
+        "CRASHLINK_HAXE_STD (std dir) for another Haxe version.",
+        prog="crashlink toylab",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n".join(
+            [
+                "examples:",
+                "  crashlink toylab /tmp/lab/T.hx T.f T.g",
+                "      Compile T.hx and print the opcodes of T.f and T.g.",
+                "",
+                "  crashlink toylab /tmp/lab/T.hx --all",
+                "      Print every function in the file's classes.",
+            ]
+        ),
+    )
+    parser.add_argument("file", help="Input .hx file (class name = file stem)")
+    parser.add_argument("names", nargs="*", help="Function names to print")
+    parser.add_argument(
+        "--all", dest="all_", action="store_true", help="Print every function of the file's classes"
+    )
+    parser.add_argument("--haxe", help="Haxe binary (default: $CRASHLINK_HAXE or 'haxe')")
+    parser.add_argument("--std", help="Haxe std directory (default: $CRASHLINK_HAXE_STD)")
+    parser.add_argument("--keep", action="store_true", help="Keep the compiled .hl (default: delete after)")
+    args = parser.parse_args(argv)
+
+    path = Path(args.file)
+    if not path.is_file() or path.suffix != ".hx":
+        parser.error(f"expected a Haxe source file: {path}")
+    if not args.names and not args.all_:
+        parser.error("specify function names or --all")
+    with tempfile.TemporaryDirectory(prefix="crashlink-toylab-") as work:
+        try:
+            hl_path = toylab.compile_hx(path, output_dir=Path(work), haxe=args.haxe, std=args.std)
+            if args.keep:
+                with path.with_suffix(".hl").open("xb") as dst, hl_path.open("rb") as src:
+                    shutil.copyfileobj(src, dst)
+        except (OSError, RuntimeError) as exc:
+            parser.error(str(exc))
+        code = Bytecode.from_path(str(hl_path))
+        idx = code.search_index()
+        names = toylab.selected_names(idx, path.stem, args.names, args.all_)
+        if not names or toylab.print_ops(code, idx, names):
+            sys.exit(1)
 
 
 def hlc_main(argv: List[str]) -> None:
@@ -3410,6 +3644,9 @@ def main() -> None:
         "inlines": inlines_main,
         "funcs": funcs_main,
         "decompile": decompile_main,
+        "diff": diff_main,
+        "explain": explain_main,
+        "toylab": toylab_main,
         "db": db_main,
     }
     if len(sys.argv) > 1 and sys.argv[1] in _subcommands:

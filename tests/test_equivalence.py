@@ -403,8 +403,8 @@ def test_array_length_spellings_are_one_load(tmp_path: Path) -> None:
         return explain(code, func)
 
     for name in ("$Main.dyn", "$Main.objs", "$Main.ints"):
-        assert "load(ArraySize, I32)" in text(name), name
-    assert "load(Field, length, obj:Foo, I32)" in text("$Main.usr")
+        assert "load('ArraySize', 'I32')" in text(name), name
+    assert "load('Field', 'length', 'obj:Foo', 'I32')" in text("$Main.usr")
 
 
 def test_a_filled_enum_allocation_is_the_constructor(tmp_path: Path) -> None:
@@ -451,7 +451,7 @@ def test_a_private_module_type_is_its_public_spelling(tmp_path: Path) -> None:
     pub = build_full(tmp_path, "b", source(False))
     assert sig_named(priv, "$Main.f") == sig_named(pub, "$Main.f")
     cap = next(f for f in priv.functions if priv.full_func_name(f) == "$Main.cap")
-    assert "enum:__ClosureCtx, Ctx" in explain(priv, cap)
+    assert "'enum:__ClosureCtx', 'Ctx'" in explain(priv, cap)
 
 
 def test_a_private_type_is_not_merged_with_a_public_one_of_the_same_name(tmp_path: Path) -> None:
@@ -489,6 +489,20 @@ def test_a_private_type_is_not_merged_with_a_public_one_of_the_same_name(tmp_pat
     priv = build_pkg("a", "Hidden")
     pub = build_pkg("b", "pkg.Hidden")
     assert sig_named(priv, "pkg.$Mod.f") != sig_named(pub, "pkg.$Mod.f")
+
+
+def test_recursive_lifted_closure_cannot_hide_its_target(tmp_path: Path) -> None:
+    code = build_full(
+        tmp_path,
+        "recursive",
+        """class Main {
+            @:keep static function __anon_1(i:Int):Int return i <= 0 ? 0 : __anon_1(i - 1);
+            static function main() Sys.println(__anon_1(3));
+        }""",
+    )
+    fn = next(f for f in code.functions if code.full_func_name(f) == "$Main.__anon_1")
+    result = signature(code, fn)
+    assert not result and result.reason and "recursive lifted closure" in result.reason
 
 
 def test_a_function_without_a_signature_never_matches() -> None:
@@ -529,3 +543,150 @@ def test_a_dead_read_of_this_is_not_an_observable_null_check(tmp_path: Path) -> 
 
     assert method("a", "var dead = w; return p;") == method("b", "return p;")
     assert method("c", "var dead = o.v; return p;") != method("d", "return p;")
+
+
+def _optional_arg_program(call: str) -> str:
+    return f"""
+class Main {{
+    @:keep static function g(x:Bool = false, y:Int = 7):Bool {{ return x && y == 7; }}
+    static function main() {{ Sys.println(f(1)); }}
+    @:keep static function f(p:Int):Bool {{ return {call}; }}
+}}
+"""
+
+
+def test_an_optional_by_ref_argument_spelled_as_its_default_is_the_omitted_one(tmp_path: Path) -> None:
+    # A parameter with a default is passed as a Ref cell: omitting it passes Null, writing the
+    # literal default passes a fresh cell holding the constant. Both leave the same value.
+    omitted = build_full(tmp_path, "omit", _optional_arg_program("g()"))
+    spelled = build_full(tmp_path, "spell", _optional_arg_program("g(false, 7)"))
+    assert sig(omitted) == sig(spelled)
+
+
+def test_an_optional_argument_spelled_as_another_constant_is_not_the_omitted_one(tmp_path: Path) -> None:
+    omitted = build_full(tmp_path, "omit", _optional_arg_program("g()"))
+    spelled = build_full(tmp_path, "spell", _optional_arg_program("g(true)"))
+    assert sig(omitted) != sig(spelled)
+
+
+def test_an_optional_argument_that_is_not_a_constant_is_not_the_omitted_one(tmp_path: Path) -> None:
+    # The cell's content is computed, not the default constant: nothing proves it equals it.
+    omitted = build_full(tmp_path, "omit", _optional_arg_program("g()"))
+    dynamic = build_full(tmp_path, "dyn", _optional_arg_program("g(p > 0)"))
+    assert sig(omitted) != sig(dynamic)
+
+
+def _optional_arg_phi_program(arms: str, call: str) -> str:
+    # Both arms write `q` and have an observable side effect, so the join is a real phi that
+    # the compiler cannot fold away. `arms` holds the two assignments, `call` the g() spelling.
+    return f"""
+class Main {{
+    @:keep static var sink:Int = 0;
+    @:keep static function g(x:Bool = false, y:Int = 7):Bool {{ return x && y == 7; }}
+    static function main() {{ Sys.println(f(1)); }}
+    @:keep static function f(p:Int):Bool {{
+        var q:Int;
+        if (p > 0) {{ {arms.split("|")[0]}; sink = 1; }} else {{ {arms.split("|")[1]}; sink = 2; }}
+        var t:Bool = {call};
+        return t && q == 7;
+    }}
+}}
+"""
+
+
+def test_an_optional_argument_resolved_through_a_phi_is_the_omitted_one(tmp_path: Path) -> None:
+    # `q` is 7 on every path, so the cell holds the default however the phi resolves.
+    spelled = build_full(tmp_path, "spell", _optional_arg_phi_program("q = 7|q = 7", "g(false, q)"))
+    omitted = build_full(tmp_path, "omit", _optional_arg_phi_program("q = 7|q = 7", "g()"))
+    assert sig(spelled) == sig(omitted)
+
+
+def test_an_optional_argument_whose_phi_disagrees_is_not_the_omitted_one(tmp_path: Path) -> None:
+    # One arm writes 3: the phi is not provably the default, so nothing may be normalised.
+    spelled = build_full(tmp_path, "spell", _optional_arg_phi_program("q = 7|q = 3", "g(false, q)"))
+    omitted = build_full(tmp_path, "omit", _optional_arg_phi_program("q = 7|q = 3", "g()"))
+    assert sig(spelled) != sig(omitted)
+
+
+def _virtual_optional_arg_program(call: str) -> str:
+    # `Sub` overrides `g`, so the call stays a CallMethod: the optional-argument
+    # default must be proven against *every* implementation's prologue.
+    return f"""
+class Base {{
+    public function new() {{}}
+    @:keep public function g(x:Bool = false):Int {{ return x ? 1 : 0; }}
+}}
+class Sub extends Base {{
+    override public function g(x:Bool = false):Int {{ return x ? 2 : 3; }}
+}}
+class Main {{
+    static function main() {{ var b = new Base(); Sys.println(f(b)); }}
+    @:keep static function f(b:Base):Int {{ return {call}; }}
+}}
+"""
+
+
+_CASTS_PROGRAM = """
+class Box {{ public var v:Int; public function new(v:Int) {{ this.v = v; }} }}
+class Main {{
+    static var log:Array<Int> = [];
+    @:keep static function a(x:Int):Int {{ log.push(x); return x; }}
+    @:keep static function {name}({params}):Int {{ {body} }}
+    static function main() {{ Sys.println(1); }}
+}}
+"""
+
+
+def test_a_virtual_optional_argument_spelled_as_its_default_is_the_omitted_one(tmp_path: Path) -> None:
+    spelled = build_full(tmp_path, "spell", _virtual_optional_arg_program("b.g(false)"))
+    omitted = build_full(tmp_path, "omit", _virtual_optional_arg_program("b.g()"))
+    other = build_full(tmp_path, "other", _virtual_optional_arg_program("b.g(true)"))
+    assert sig(spelled) == sig(omitted)
+    assert sig(other) != sig(omitted)
+
+
+def _casts_sig(tmp_path: Path, name: str, params: str, body: str) -> str:
+    code = build_full(tmp_path, name, _CASTS_PROGRAM.format(name=name, params=params, body=body))
+    return sig_named(code, f"$Main.{name}")
+
+
+def test_a_safecast_of_null_ignores_the_static_source_type(tmp_path: Path) -> None:
+    # `SafeCast` of the null constant is null for every (dynamic) source and
+    # target type: `hl_dyn_cast*` returns the null result before any type
+    # check, so spellings whose only difference is the cast's static source
+    # type must agree.
+    a = _casts_sig(
+        tmp_path,
+        "f",
+        "p:Int",
+        "var e:Array<Dynamic> = cast (p > 100 ? null : null); return e == null ? a(1) : a(2);",
+    )
+    b = _casts_sig(
+        tmp_path,
+        "g",
+        "p:Int",
+        "var s:Array<Box> = p > 100 ? null : null; var e:Array<Dynamic> = cast s;"
+        " return e == null ? a(1) : a(2);",
+    )
+    assert a == b
+
+
+def test_a_safecast_of_a_live_value_still_checks(tmp_path: Path) -> None:
+    # The same normalisation must not fire for a non-null value: an
+    # `Array<Box>` and a `Dynamic` source are different runtime checks.
+    a = _casts_sig(
+        tmp_path,
+        "f",
+        "b:Box",
+        "var s:Array<Box> = [b]; var e:Array<Dynamic> = cast s; return e.length + a(1);",
+    )
+    b = _casts_sig(tmp_path, "g", "d:Dynamic", "var e:Array<Dynamic> = cast d; return e.length + a(1);")
+    assert a != b
+
+
+def test_consecutive_null_checks_commute(tmp_path: Path) -> None:
+    # Each null check only throws the same null-access error and has no other
+    # effect, so two field reads checked in the opposite order must agree.
+    a = _casts_sig(tmp_path, "f", "x:Box,y:Box", "return x.v + y.v + a(0);")
+    b = _casts_sig(tmp_path, "g", "x:Box,y:Box", "return y.v + x.v + a(0);")
+    assert a == b
