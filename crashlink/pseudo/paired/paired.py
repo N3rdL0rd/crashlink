@@ -8,16 +8,20 @@ import re
 
 from . import (
     arguments,
+    array_storage,
     array_types,
     branches,
     callback_types,
     channel_inputs,
+    checked_reads,
     collision_reads,
     construction,
     controller,
     folded,
     indexed,
+    layout_values,
     range_inputs,
+    reference_inputs,
     serialization,
     shared,
     skills,
@@ -117,7 +121,9 @@ def propose(s, orig, rebuilt, pseudo, index, module=""):
         serialization,
         construction,
         array_types,
+        array_storage,
         callback_types,
+        reference_inputs,
         range_inputs,
         sprite_inputs,
         channel_inputs,
@@ -127,9 +133,16 @@ def propose(s, orig, rebuilt, pseudo, index, module=""):
         void_callbacks,
         shared,
         collision_reads,
+        checked_reads,
+        layout_values,
         controller,
     ):
-        new = fn.recover(s, orig, rebuilt, pseudo, *([index] if fn is construction else []))
+        if fn is construction:
+            new = construction.recover(s, orig, rebuilt, pseudo, index)
+        elif fn is reference_inputs:
+            new = reference_inputs.recover(s, orig, rebuilt, pseudo, index)
+        else:
+            new = fn.recover(s, orig, rebuilt, pseudo)
         if new != s:
             rules.append(fn.__name__.split(".")[-1])
             s = new
