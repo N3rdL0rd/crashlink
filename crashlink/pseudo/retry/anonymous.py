@@ -14,6 +14,7 @@ from ...core import Function
 from ..paired import callback_types
 from . import (
     capture_scopes,
+    child_values,
     cineclosures,
     effects,
     gfxclosures,
@@ -154,10 +155,19 @@ def propose(source, original, trial, signatures, module=""):
             if candidate != source:
                 source = candidate
                 rules.append("callback_types")
-        for rule in (cineclosures, gfxclosures, skillclosures, nested, hammer, effects, loopclosures):
+        for rule in (
+            child_values,
+            cineclosures,
+            gfxclosures,
+            skillclosures,
+            nested,
+            hammer,
+            effects,
+            loopclosures,
+        ):
             candidate = (
                 rule.recover(source, original, trial)
-                if rule in (gfxclosures, hammer, effects, loopclosures)
+                if rule in (child_values, gfxclosures, hammer, effects, loopclosures)
                 else rule.recover(source, original, trial, signatures)
             )
             if candidate != source:
