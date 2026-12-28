@@ -26,6 +26,23 @@ def test_inline_tween():
     assert recover(live, A, B) == live
 
 
+def test_ternary_getter_drops_only_the_redundant_adapter():
+    source = (
+        SOURCE[: SOURCE.index("    if")]
+        + "    var rd: (Void -> Float) = (getter == null ? null : () -> cast(getter(), Float));\n"
+        + SOURCE[SOURCE.index("    var setter") :]
+    )
+    assert recover(source, A, B) == recover(SOURCE, A, B)
+    wrong = source.replace("cast(getter()", "cast(other()")
+    assert recover(wrong, A, B) == wrong
+    live = source + "    consume(rd);\n"
+    assert recover(live, A, B) == live
+    captured = source.replace("this.x = cast", "this.x = getter() + cast")
+    assert recover(captured, A, B) == captured
+    argument = source.replace("cast 1,", "getter(),")
+    assert recover(argument, A, B) == argument
+
+
 def test_tween_multi_statement_setter():
     source = SOURCE.replace(
         "(v) -> this.x = cast(v, Float);",

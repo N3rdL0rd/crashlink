@@ -4,12 +4,13 @@ import re
 
 _PAIR = re.compile(
     r"^( +)(?:var )?(\w+)(?:: \(Void -> Dynamic\))? = \(\) -> ([^{};\n]+);\n"
-    r"\1if \(\2 == null\) \{\n\1    (\w+) = null;\n\1} else \{\n"
-    r"\1    \4 = \(\) -> cast\(\2\(\), Float\);\n\1}\n"
-    r"\1(?:var )?(\w+)(?:: \(\(Dynamic\) -> Void\))? = (?:\((\w+)\) -> ([^{};\n]+)|"
+    r"\1(?:(?P<inline>var )|if \(\2 == null\) \{\n\1    )(?P<read>\w+)"
+    r"(?(inline): \(Void -> Float\) = \(\2 == null \? null : \(\) -> cast\(\2\(\), Float\)\);"
+    r"| = null;\n\1} else \{\n\1    (?P=read) = \(\) -> cast\(\2\(\), Float\);\n\1})\n"
+    r"\1(?:var )?(?P<setter>\w+)(?:: \(\(Dynamic\) -> Void\))? = (?:\((\w+)\) -> ([^{};\n]+)|"
     r"(function\(\w+: Dynamic\) \{\n(?:[^{}\n]*\n){1,12} *}));\n"
-    r"\1(\w+) = \5;\n\1((?:(?:var )?[\w.]+(?:: [\w.]+)? = |return )?)"
-    r"([\w.]+)\((\w+, )?\4, \9, (.*)\);$",
+    r"\1(?P<write>\w+) = (?P=setter);\n\1((?:(?:var )?[\w.]+(?:: [\w.]+)? = |return )?)"
+    r"([\w.]+)\((\w+, )?(?P=read), (?P=write), (.*)\);$",
     re.MULTILINE,
 )
 
@@ -21,7 +22,7 @@ def recover(s, a, b):
         return s
 
     def lift(m):
-        pad, g, val, r, setter, arg, rhs, block, dest, prefix, call, owner, tail = m.groups()
+        pad, g, val, _, r, setter, arg, rhs, block, dest, prefix, call, owner, tail = m.groups()
         # Receiver is a plain, already-evaluated local. All adapter
         # temporaries must be private to the adjacent statements.
         if len({g, r, setter, dest}) != 4:
@@ -34,16 +35,18 @@ def recover(s, a, b):
             tail = ", ".join(items[:2] + ["null", items[2]])
         elif owner or not call.endswith((".create_", ".terminate_")):
             return m[0]
-        end = s.find("\n" + pad[:-4] + "}", m.end()) if len(pad) > 4 else len(s)
-        rest = s[m.end() : end]
+        if block is None:
+            block = f"function({arg}:Dynamic) {{ {rhs}; }}"
+        rest = s[m.end() :]
         for name in (g, r, setter, dest):
-            next_use = re.search(r"\b" + name + r"\b", rest)
+            token = re.compile(r"\b" + name + r"\b")
+            if any(token.search(expr) for expr in (val, block, prefix, call, tail)):
+                return m[0]
+            next_use = token.search(rest)
             if next_use and not (
                 rest[: next_use.start()].endswith("var ") or rest[next_use.end() :].startswith(" = ")
             ):
                 return m[0]
-        if block is None:
-            block = f"function({arg}:Dynamic) {{ {rhs}; }}"
         return f"{pad}{prefix}{call}(function():Dynamic {{ return {val}; }}, {block}, {tail});"
 
     return _PAIR.sub(lift, s)
