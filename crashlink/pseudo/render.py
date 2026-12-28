@@ -4585,21 +4585,18 @@ def _generate_function_pseudo_mapped(ir_func: IRFunction) -> Tuple[str, Dict[int
                             loc.name = param_name
                 # If the param's IRLocal has a recovered array element type,
                 # render Array<T> instead of the erased Array<Dynamic>.
-                chained = (
-                    is_instance
-                    and containing is not None
-                    and (
-                        _in_override_chain(code, containing.dynamic, func_name_str)
-                        or (
-                            containing.dynamic is not None
-                            and _declared_by_interface(code, containing.dynamic, func_name_str)
-                        )
-                    )
-                )
                 if (
                     arg_haxe_type_name == "Array<Dynamic>"
                     and ir_func.locals[local_idx].array_elem_type is not None
-                    and not chained
+                    and not (
+                        is_instance
+                        and containing is not None
+                        and containing.dynamic is not None
+                        and (
+                            _in_override_chain(code, containing.dynamic, func_name_str)
+                            or _declared_by_interface(code, containing.dynamic, func_name_str)
+                        )
+                    )
                 ):
                     elem_type = ir_func.locals[local_idx].array_elem_type
                     assert elem_type is not None  # narrowed by the guard above

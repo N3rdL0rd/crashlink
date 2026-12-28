@@ -274,18 +274,23 @@ def _in_override_chain(code: Bytecode, dynamic: Optional[Obj], method_name: str)
             definition = typ.definition
             if not isinstance(definition, Obj) or definition.is_static:
                 continue
-            for name in _declared_methods(code, definition):
+            own = _declared_methods(code, definition)
+            if own:
                 for parent in _ancestors(code, definition):
-                    if name in _declared_methods(code, parent):
+                    for name in own.intersection(_declared_methods(code, parent)):
                         cached.add((id(parent), name))
         setattr(code, "_overridden_methods", cached)
     return (id(dynamic), method_name) in cached
 
 
 def _declared_methods(code: Bytecode, obj: Obj) -> Set[str]:
-    names = {proto.name.resolve(code) for proto in obj.protos}
-    if not obj.is_static:
-        names.update(binding.field.resolve_obj(code, obj).name.resolve(code) for binding in obj.bindings)
+    key = id(obj)
+    names = code._declared_methods.get(key)
+    if names is None:
+        names = {proto.name.resolve(code) for proto in obj.protos}
+        if not obj.is_static:
+            names.update(binding.field.resolve_obj(code, obj).name.resolve(code) for binding in obj.bindings)
+        code._declared_methods[key] = names
     return names
 
 

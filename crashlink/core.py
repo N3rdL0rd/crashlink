@@ -2126,6 +2126,7 @@ class Bytecode(Serialisable):
         self._proto_map: Dict[int, "Proto"] | None = None
         self._field_map: Dict[int, "Field"] | None = None
         self._proto_owner_map: Dict[int, "Obj"] | None = None
+        self._declared_methods: Dict[int, Set[str]] = {}
         self._field_owner_map: Dict[int, "Obj"] | None = None
         self._xref_index: Optional[XrefIndex] = None
         self._search_index: Optional[SearchIndex] = None
@@ -2245,6 +2246,8 @@ class Bytecode(Serialisable):
         self._field_owner_map = None
         self.__dict__.pop("_type_names", None)
         self.__dict__.pop("_subclass_memo", None)
+        self._declared_methods.clear()
+        self.__dict__.pop("_overridden_methods", None)
         self.__dict__.pop("_string_alloc", None)
         self.__dict__.pop("_signers", None)
 
