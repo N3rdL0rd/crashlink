@@ -47,6 +47,8 @@ def prepare(
     exclude=(),
     primary=(),
     tweens=(),
+    *,
+    pseudo=None,
 ):
     """Generate a fresh candidate tree and a method/rule manifest. No scoring here."""
     root = base / "src/game"
@@ -72,7 +74,8 @@ def prepare(
         if [len(left), len(right)] != targets[name][:2]:
             raise ValueError("Counts changed for " + name)
         source = tween.recover(src, left, right) if name in tweens else src
-        text, applied = rules.propose(source, left, right, "", signatures, module)
+        rendered = pseudo.get(name, "") if pseudo else ""
+        text, applied = rules.propose(source, left, right, rendered, signatures, module)
         if source != src:
             applied = ["tween", *applied]
         stages = (callbacks, motion, particle, order)
@@ -108,6 +111,7 @@ def prepare(
     shared = layout.apply(game, original_fields, rebuilt_fields)
     shared += layout.interfaces(game, original_shapes, rebuilt_shapes)
     shared += list(records.apply(game, records.schemas(original_shapes, rebuilt_shapes)))
+    shared += records.callbacks(game, original_shapes, rebuilt_shapes)
     shared += parent_type.apply(game)
     shared += castshape.apply(game, destination / "src/vendor")
     return {"rules": proposed, "shared": shared, "lookup": lookup(game, edits)}

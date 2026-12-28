@@ -8,12 +8,20 @@ import re
 
 from . import (
     arguments,
+    array_types,
     branches,
+    callback_types,
+    channel_inputs,
+    collision_reads,
     construction,
+    controller,
     folded,
     indexed,
+    range_inputs,
     serialization,
+    shared,
     skills,
+    sprite_inputs,
     switches,
     visuals,
     void_callbacks,
@@ -105,10 +113,30 @@ def propose(s, orig, rebuilt, pseudo, index, module=""):
         return s, []
     a, b = "\n".join(orig), "\n".join(rebuilt)
     rules = []
-    for fn in (serialization, construction, visuals, folded, switches, void_callbacks):
+    for fn in (
+        serialization,
+        construction,
+        array_types,
+        callback_types,
+        range_inputs,
+        sprite_inputs,
+        channel_inputs,
+        visuals,
+        folded,
+        switches,
+        void_callbacks,
+        shared,
+        collision_reads,
+        controller,
+    ):
         new = fn.recover(s, orig, rebuilt, pseudo, *([index] if fn is construction else []))
         if new != s:
             rules.append(fn.__name__.split(".")[-1])
+            s = new
+    if module:
+        new = array_types.recover_nested_literals(s, orig, rebuilt, module)
+        if new != s:
+            rules.append("nested_literals")
             s = new
     for fn in (indexed, skills, arguments, branches):
         new = fn.recover(s, orig, rebuilt, pseudo, *([module] if fn in (indexed, skills) else []))

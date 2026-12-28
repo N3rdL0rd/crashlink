@@ -24,6 +24,9 @@ def main():
     p.add_argument("--include", type=Path)
     p.add_argument("--exclude", type=Path)
     p.add_argument(
+        "--pseudo", type=Path, help="JSON mapping qualified method names to original pseudo source"
+    )
+    p.add_argument(
         "--primary",
         type=Path,
         help="Use only first-stage method rules for this subset of included names",
@@ -57,6 +60,7 @@ def main():
                 names(a.exclude) if a.exclude else set(),
                 names(a.primary) if a.primary else set(),
                 names(a.tweens) if a.tweens else set(),
+                pseudo=load(a.pseudo) if a.pseudo else None,
             ),
             sort_keys=True,
         )

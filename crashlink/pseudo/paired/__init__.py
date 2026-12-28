@@ -57,6 +57,8 @@ def prepare(
     passed,
     include=None,
     exclude=(),
+    *,
+    pseudo=None,
 ):
     """Generate a fresh candidate tree and a method/rule manifest. No scoring here."""
     root = base / "src/game"
@@ -86,7 +88,8 @@ def prepare(
         right = _lookup(rebuilt, name)
         if [len(left), len(right)] != targets[name][:2]:
             raise ValueError("Counts changed for " + name)
-        text, applied = rules.propose(src, left, right, "", signatures, module)
+        rendered = pseudo.get(name, "") if pseudo else ""
+        text, applied = rules.propose(src, left, right, rendered, signatures, module)
         if src != text:
             edits[rel].append((a, b, name, textwrap.indent(text, "    ")))
             proposed[name] = applied
