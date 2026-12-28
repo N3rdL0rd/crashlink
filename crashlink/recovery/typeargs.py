@@ -451,7 +451,6 @@ def is_enum_parameter(code: Bytecode, findex: int, position: int) -> bool:
 # with a superclass stay silent. `pop`/`shift` reads are the read above through a call.
 # ============================================================================
 
-_element_cache: Dict[int, Tuple["weakref.ReferenceType[Bytecode]", Dict[Tuple[int, int], str]]] = {}
 _element_lock = threading.Lock()
 
 
@@ -492,17 +491,13 @@ def _from_std_array_code(code: Bytecode, op: Opcode) -> bool:
     return name.startswith("hl.types.") or name == "<none>"
 
 
-def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
+def _compute_elements(code: Bytecode, func: Function) -> Dict[int, str]:
     from .. import disasm
 
-    result: Dict[Tuple[int, int], str] = {}
-    array_types = {i for i in range(len(code.types)) if _is_array_obj(code, i)}
-    if not array_types:
-        return result
-    for func in code.functions:
-        regs = [r.value for r in func.regs]
-        if not any(r in array_types for r in regs):
-            continue
+    result: Dict[int, str] = {}
+    regs = [r.value for r in func.regs]
+    array_types = {r for r in regs if _is_array_obj(code, r)}
+    if array_types:
         parent: Dict[int, int] = {}
 
         def find(r: int) -> int:
@@ -760,21 +755,24 @@ def _compute_elements(code: Bytecode) -> Dict[Tuple[int, int], str]:
                 continue
             names_here = solved.get(root)
             if root in declared:
-                result[(func.findex.value, reg)] = declared[root][0]
+                result[reg] = declared[root][0]
             elif names_here is not None and len(names_here) == 1:
-                result[(func.findex.value, reg)] = next(iter(names_here))
+                result[reg] = next(iter(names_here))
     return result
 
 
 def element_type(code: Bytecode, func: Function, reg: int) -> Optional[str]:
     """The annotation of the element type of the `ArrayObj` in register `reg` of `func`, if its reads agree on one."""
-    key = id(code)
+    # All evidence is local to the function. Synthetic locals may have no bytecode register.
+    if not 0 <= reg < len(func.regs) or not _is_array_obj(code, func.regs[reg].value):
+        return None
+    key = func.findex.value
     with _element_lock:
-        cached = _element_cache.get(key)
-        if cached is None or cached[0]() is not code:
-            cached = (weakref.ref(code), _compute_elements(code))
-            _element_cache[key] = cached
-    return cached[1].get((func.findex.value, reg))
+        cached = code._local_array_elements.get(key)
+        if cached is None:
+            cached = _compute_elements(code, func)
+            code._local_array_elements[key] = cached
+    return cached.get(reg)
 
 
 _ERASED = re.compile(r"(Array<)+Dynamic>+")

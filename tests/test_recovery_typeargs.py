@@ -112,6 +112,18 @@ def test_array_elements_recovered_from_reads(code: Bytecode) -> None:
     assert typeargs.element_type(code, func(code, "readDyn"), 0) is None
 
 
+def test_array_evidence_follows_body_edits(code: Bytecode, monkeypatch) -> None:
+    reader = func(code, "readE")
+    assert typeargs.element_type(code, reader, 0) == "E"
+    with monkeypatch.context() as patch:
+        # With the read removed the erased parameter no longer proves an element type.
+        patch.setattr(reader, "ops", reader.ops[-1:])
+        code.invalidate_code_caches()
+        assert typeargs.element_type(code, reader, 0) is None
+    code.invalidate_code_caches()
+    assert typeargs.element_type(code, reader, 0) == "E"
+
+
 def test_array_elements_recovered_from_stores_and_pop(code: Bytecode) -> None:
     assert typeargs.element_type(code, func(code, "pushOnlyE"), 0) == "E"
     assert typeargs.element_type(code, func(code, "popE"), 0) == "E"

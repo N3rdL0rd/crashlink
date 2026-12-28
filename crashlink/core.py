@@ -2137,6 +2137,8 @@ class Bytecode(Serialisable):
         self._plugin_optimizer_classes: Optional[Tuple[int, List[Any], List[Any]]] = None
         self._enum_global_map: Optional[Dict[int, Tuple[str, "tIndex"]]] = None
         self._global_field_elem_types: Dict[Tuple[str, str], "Type"] = {}
+        # findex -> register -> recovered array element annotation, computed within one function.
+        self._local_array_elements: Dict[int, Dict[int, str]] = {}
         # findex -> element type of the erased array a function returns, if recovered; see decomp.opt.arraytypes.
         self._global_return_elem_types: Dict[int, Optional["Type"]] = {}
         # findex -> element type of each erased array parameter (by argument index), recovered from callers.
@@ -2201,6 +2203,7 @@ class Bytecode(Serialisable):
         self._static_field_init_refs_cache = None
         self._hxsl_shaders_cache = None
         self._global_field_elem_types = {}
+        self._local_array_elements = {}
         self._global_return_elem_types = {}
         self._global_param_elem_types = {}
         self._erased_array_slots = None
