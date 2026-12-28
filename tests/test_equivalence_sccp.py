@@ -262,3 +262,19 @@ def test_render_distinguishes_global_reads_before_and_after_stores():
     before, after = read_global(False), read_global(True)
     assert digest(before, ()) != digest(after, ())
     assert render(before) != render(after)
+
+
+def test_converting_null_to_a_virtual_has_no_effect():
+    def sign(convert, null):
+        code = hl.Bytecode.create_empty()
+        dynamic = _type(code, 9, hl.Dyn())
+        virtual = _type(code, 15, hl.Virtual())
+        ops = [hl.Opcode("Null", {"dst": hl.Reg(1)})] if null else []
+        if convert:
+            ops.append(hl.Opcode("ToVirtual", {"dst": hl.Reg(2), "src": hl.Reg(1 if null else 0)}))
+        ops += [_int(code, 3, 0), hl.Opcode("Ret", {"ret": hl.Reg(3)})]
+        return _sign(code, [dynamic, dynamic, virtual, 1], ops, params=1)
+
+    assert sign(True, null=True) == sign(False, null=True)
+    # An unknown value can fail to convert.
+    assert sign(True, null=False) != sign(False, null=False)

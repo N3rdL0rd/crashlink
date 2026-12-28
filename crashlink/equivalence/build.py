@@ -1444,6 +1444,10 @@ class Builder:
             # Boxing gives the same dynamic value whether it is then typed Dyn or Null<T>.
             attrs = (self.reg_desc[src_reg],) if name == "ToDyn" else (self.reg_desc[src_reg], dst_desc())
             src_node = R("src")
+            if name == "ToVirtual" and g.find(src_node).kind == "null":
+                # `hl_to_virtual` returns null for null before it looks at any type.
+                set_dst(src_node)
+                return
             if self.strict and name == "ToVirtual":
                 set_dst(self.effect(b, name, attrs, src_node, ty=dst_desc()))
                 return
