@@ -13,7 +13,7 @@ from pathlib import Path
 
 from crashlink import disasm
 from crashlink.equivalence import signature
-from .paired import locations
+from .paired import direct, locations
 
 
 def block(lines, i):
@@ -5285,9 +5285,10 @@ def _patch(path, rel, after):
             yield "\n\\ No newline at end of file\n"
 
 
-def generate(root, names, items):
+def generate(root, names, items, *, direct_paths=None):
     """Resolve all method ranges against the same unmodified source tree."""
     paths = locations.index(root, names)
+    types = direct.index(root, *direct_paths) if direct_paths is not None else None
     missing = set(names) - paths.keys()
     if missing:
         raise ValueError("Missing Haxe methods: " + ", ".join(sorted(missing)))
@@ -5311,6 +5312,14 @@ def generate(root, names, items):
             modules[file] = file.read_text(encoding="utf-8")
         module = modules[file]
         source = textwrap.dedent(module[a:b])
+        if types is not None:
+            try:
+                s = direct.body(source, p, types)
+            except ValueError as exc:
+                raise ValueError(f"{n}: {exc}") from exc
+            if s != source:
+                edits.setdefault(file, []).append((a, b, textwrap.indent(s, "    ")))
+            continue
         if re.search(r"\broundtrip(?:Receiver|Scale|Index)\b", source):
             raise ValueError("Reserved name collision in " + n)
         s = candidate(root, source, p, metadata)
@@ -5343,6 +5352,10 @@ def generate(root, names, items):
             pos = b
         parts.append(module[pos:])
         provider_edit(file, "".join(parts))
+    if types is not None:
+        for file in edits:
+            yield from _patch(file, "src/" + file.relative_to(root.parent).as_posix(), changes[file])
+        return
     typed_lists = root / "tool/skill/mobSkill/TeleJump.hx" in changes
     if typed_lists:
         for path in list_owner_sources(root):
@@ -5400,9 +5413,10 @@ def validate(expected, built):
         raise ValueError("Strict mismatch: " + ", ".join(failed))
 
 
-def propose(root, image, names):
+def propose(root, image, names, direct_paths=None):
     expected = {}
-    diff = "".join(generate(root / "src/game", names, recover(image, names, expected)))
+    items = recover(image, names, expected)
+    diff = "".join(generate(root / "src/game", names, items, direct_paths=direct_paths))
     return diff, expected
 
 
@@ -5414,18 +5428,36 @@ def main():
     parser.add_argument("image")
     parser.add_argument("manifest", type=Path, help="One fully qualified method per line")
     parser.add_argument(
+        "--direct",
+        action="store_true",
+        help="Replace method bodies from bytecode, retaining project signatures",
+    )
+    parser.add_argument(
+        "--class-path",
+        action="append",
+        type=Path,
+        default=[],
+        help="Additional Haxe source root for --direct",
+    )
+    parser.add_argument(
         "--build",
         metavar="HXML",
         help="Build a temporary copy and withhold the diff unless all targets match bin/hlboot.dat",
     )
     args = parser.parse_args()
+    if args.class_path and not args.direct:
+        parser.error("--class-path requires --direct")
+    for path in args.class_path:
+        if not path.is_dir():
+            parser.error(f"Not a directory: {path}")
     root = args.project.resolve()
     names = args.manifest.read_text(encoding="utf-8").splitlines()
     if not names or len(set(names)) != len(names) or not all(names):
         raise ValueError("Empty or duplicate method")
     # Release bytecode and analysis caches before invoking the compiler.
     with ProcessPoolExecutor(max_workers=1) as worker:
-        diff, expected = worker.submit(propose, root, args.image, names).result()
+        paths = args.class_path if args.direct else None
+        diff, expected = worker.submit(propose, root, args.image, names, paths).result()
     if args.build:
         from crashlink import Bytecode
 

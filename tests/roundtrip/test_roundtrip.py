@@ -99,6 +99,41 @@ def test_verification():
         validate(expected, {"test": ("def", 1)})
 
 
+def test_direct_project_types(tmp_path):
+    game = tmp_path / "src/game"
+    vendor = tmp_path / "src/vendor"
+    (vendor / "lib").mkdir(parents=True)
+    (game / "foo").mkdir(parents=True)
+    (game / "foo/API.hx").write_text("package foo;\nclass API {}\nclass Result {}\n")
+    (vendor / "lib/Db.hx").write_text("package lib;\nclass Table<K, V> {}\n")
+    (game / "Sample.hx").write_text("""class Sample {
+    public function read(arg: Int = 0): foo.API.Result {
+        return null;
+    }
+}""")
+    rendered = """public function read(arg: Int): foo.Result {
+    var db: lib.Table = new lib.Table();
+    var typed: lib.Table<Int, String> = db;
+    trace("foo.Result"); // lib.Table
+    return new foo.Result();
+}"""
+
+    def patch(text):
+        items = [("Sample.read", text, ([], []))]
+        return "".join(generate(game, ["Sample.read"], items, direct_paths=[vendor]))
+
+    diff = patch(rendered)
+    assert "arg: Int = 0" in diff
+    assert "var db: lib.Db.Table<Dynamic, Dynamic> = new lib.Db.Table<Dynamic, Dynamic>();" in diff
+    assert "var typed: lib.Db.Table<Int, String> = db;" in diff
+    assert 'trace("foo.Result"); // lib.Table' in diff
+    assert "return new foo.API.Result();" in diff
+    (vendor / "lib/Other.hx").write_text("package lib;\nclass Table<T> {}\n")
+    assert "var db: lib.Table = new lib.Table();" in patch(rendered)
+    with pytest.raises(ValueError, match="parameter names"):
+        patch(rendered.replace("arg:", "other:"))
+
+
 def test_invalid_path(tmp_path):
     with pytest.raises(ValueError):
         list(generate(tmp_path, [], [("../Other.x", "", ([], []))]))
