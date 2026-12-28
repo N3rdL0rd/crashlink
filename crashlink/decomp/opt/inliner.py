@@ -3415,6 +3415,7 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                         and i + 1 < len(statements)
                         and self._pure_move_ok(statements[i + 1], temp_local, expr_to_inline)
                     )
+                    loop_fresh = False
                     if not pure_move and not self.is_safe_to_inline_conservatively(expr_to_inline):
                         # Anything `is_safe_to_inline_conservatively` didn't already
                         # clear (a call/allocation, or a read `_has_observable_effects`
@@ -3430,10 +3431,6 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                         # would run twice).
                         if not (
                             isinstance(expr_to_inline, IRExpression)
-                            and (
-                                not inside_loop_body
-                                or self._provably_loop_fresh(block, i, temp_local, continuation)
-                            )
                             and i + 1 < len(statements)
                             and (
                                 self._call_move_ok(statements[i + 1], temp_local)
@@ -3444,10 +3441,15 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                                     )
                                 )
                             )
+                            and (
+                                not inside_loop_body
+                                or self._provably_loop_fresh(block, i, temp_local, continuation)
+                            )
                         ):
                             new_statements.append(current_stmt)
                             i += 1
                             continue
+                        loop_fresh = inside_loop_body
                     if self._is_preheader_copy(current_stmt) or (
                         isinstance(expr_to_inline, IRExpression)
                         and i + 1 < len(statements)
@@ -3525,27 +3527,15 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                         ):
                             free_locals.discard(next_stmt.target.name)
                             free_locals.discard(f"reg:{next_stmt.target.reg_idx}")
+                        nontrivial = self._has_nontrivial_computation(expr_to_inline)
                         if (
                             self._stmt_contains_local(next_stmt, temp_local)
                             and not self._repeated_guard(expr_to_inline, temp_local, (next_stmt,))
                             # A loop condition re-runs every iteration; real work (a call, arithmetic)
                             # hoisted into it would run once per iteration instead of once.
+                            and not (nontrivial and isinstance(next_stmt, (IRWhileLoop, IRPrimitiveLoop)))
                             and not (
-                                isinstance(next_stmt, (IRWhileLoop, IRPrimitiveLoop))
-                                and self._has_nontrivial_computation(expr_to_inline)
-                            )
-                            and not (
-                                self._has_nontrivial_computation(expr_to_inline)
-                                and (
-                                    (
-                                        inside_loop_body
-                                        and not self._provably_loop_fresh(block, i, temp_local, continuation)
-                                    )
-                                    or self._count_local_reads(next_stmt, temp_local) > 1
-                                )
-                            )
-                            and not (
-                                isinstance(expr_to_inline, IRField)
+                                (nontrivial or isinstance(expr_to_inline, IRField))
                                 and self._count_local_reads(next_stmt, temp_local) > 1
                             )
                             and (
@@ -3555,30 +3545,21 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                             )
                             and not self._stmt_reassigns_any(next_stmt, free_locals)
                         ):
-                            # `_provably_loop_fresh` overrides the hazard/continuation
-                            # check below when it has already independently proven the
-                            # value can't survive to a later iteration. The check itself
-                            # uses `continuation`/`hazardous`, which this traversal
-                            # already tracks, instead of `dead_after`'s expensive
-                            # root-to-block search for the same information.
-                            later_uses = (
-                                False
-                                if rebinds
-                                or (
-                                    inside_loop_body
-                                    and self._provably_loop_fresh(block, i, temp_local, continuation)
-                                )
-                                else (
-                                    (hazardous and not self._read_only_by(next_stmt, temp_local))
-                                    or not (
-                                        self._read_only_in(next_stmt, temp_local)
-                                        or _ScopedLocalLifetime(self.func.block).dead_in(
-                                            _Continuation.after(block.statements, i + 2, continuation),
-                                            temp_local,
-                                        )
+                            # Reuse a successful proof only until substitution changes the tree.
+                            # A rebind kills the value, but can't justify repeating real work.
+                            if inside_loop_body and not loop_fresh and (nontrivial or not rebinds):
+                                loop_fresh = self._provably_loop_fresh(block, i, temp_local, continuation)
+                            later_uses = inside_loop_body and nontrivial and not loop_fresh
+                            if not later_uses and not loop_fresh and not rebinds:
+                                later_uses = (
+                                    hazardous and not self._read_only_by(next_stmt, temp_local)
+                                ) or not (
+                                    self._read_only_in(next_stmt, temp_local)
+                                    or _ScopedLocalLifetime(self.func.block).dead_in(
+                                        _Continuation.after(block.statements, i + 2, continuation),
+                                        temp_local,
                                     )
                                 )
-                            )
                             if not later_uses:
                                 if pure_copy_kill:
                                     # Replace the whole `temp = temp` with `temp = expr`.
