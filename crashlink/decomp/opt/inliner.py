@@ -3517,11 +3517,15 @@ class IRTempAssignmentInliner(_ReferenceAwareOptimizer):
                         next_stmt = statements[i + 1]
                         # A preceding argument or store destination can mutate the
                         # array just as an arithmetic operand can. Move the read
-                        # only to a single, unconditional use before such effects.
+                        # only to a single, unconditional use before such effects, or
+                        # after a receiver the original had already checked.
                         if (
                             isinstance(expr_to_inline, IRArrayAccess)
                             and not pure_move
                             and not self._pure_move_ok(next_stmt, temp_local, expr_to_inline)
+                            and not self._movable_read_position_ok(
+                                next_stmt, temp_local, frozenset(current_stmt.src_op_idxs)
+                            )
                         ):
                             new_statements.append(current_stmt)
                             i += 1
