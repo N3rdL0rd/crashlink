@@ -144,6 +144,31 @@ def test_string_switch_lifts_linearly(tmp_path):
     assert rendered.count('"after"') == 1, rendered
 
 
+def test_throwing_first_case_does_not_absorb_the_next_return(tmp_path):
+    haxe = shutil.which("haxe")
+    if not haxe:
+        pytest.skip("switch regression requires Haxe")
+    (tmp_path / "ThrowArm.hx").write_text(
+        """class ThrowArm {
+    static function pick(i:Int):String {
+        if (i < 0) throw "negative";
+        switch (i) {
+            case 0: throw "zero";
+            case 1: return "one";
+            case 2: return "two";
+            case 3: return "three";
+            default: return "other";
+        }
+    }
+    static function main() Sys.println(pick(1));
+}"""
+    )
+    subprocess.run([haxe, "-hl", "ThrowArm.hl", "-main", "ThrowArm"], cwd=tmp_path, check=True)
+    _, text = _lifted_node_count(tmp_path / "ThrowArm.hl", "ThrowArm.pick")
+    assert 'throw "negative";' in text
+    assert 'return "one";' in text.split("case 1:")[1].split("case 2:")[0], text
+
+
 def test_switch():
     code = Bytecode.from_path("tests/haxe/Switch.hl")
     func = code.get_test_main()

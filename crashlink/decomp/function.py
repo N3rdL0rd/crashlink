@@ -3573,6 +3573,18 @@ class IRFunction:
                 stop_nodes=stop_nodes,
             )
 
+            # A guard ending in a throw has no normal successor. Keep its live
+            # continuation outside the guard without inventing a CFG edge to
+            # the next block (which could instead be a different switch arm).
+            if (
+                convergence_node is None
+                and fall_through is not None
+                and fall_through.ops
+                and fall_through.ops[-1].op in ("Throw", "Rethrow")
+                and loop_ctx is None
+            ):
+                convergence_node = jump_target
+
             if convergence_node is None and node in cfg.immediate_post_dominators:
                 convergence_node = cfg.immediate_post_dominators[node]
 

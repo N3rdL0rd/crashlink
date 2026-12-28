@@ -422,18 +422,8 @@ class CFGraph:
                 if jump_idx in nodes_by_idx:
                     self.add_branch(
                         src_node, nodes_by_idx[jump_idx], "unconditional")
-            elif last_op.op != "Ret" and next_idx in nodes_by_idx:
-                next_node = nodes_by_idx[next_idx]
-                # A throw never continues into its paired EndTrap; that edge
-                # would let the trap's catch entry pose as the try/catch
-                # convergence point and leave the catch block empty. Every
-                # other successor keeps the edge (it is what lets `if (...) throw;`
-                # restructure with the throw as the if-body).
-                if last_op.op in ("Throw", "Rethrow") and next_node.ops and next_node.ops[0].op == "EndTrap":
-                    pass
-                else:
-                    self.add_branch(
-                        src_node, next_node, "unconditional")
+            elif last_op.op not in ("Ret", "Throw", "Rethrow") and next_idx in nodes_by_idx:
+                self.add_branch(src_node, nodes_by_idx[next_idx], "unconditional")
 
         if do_optimize:
             # fmt: off
