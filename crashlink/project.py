@@ -1084,10 +1084,12 @@ def _render_one(index: int) -> Tuple[int, List[str], Dict[int, Native], Dict[int
 def _prepare_render_workers(code: Bytecode) -> None:
     """Build image-wide indexes once so forked renderers inherit them."""
     from .decomp.inline_calls import inline_index
+    from .pseudo.naming import _basic_type_globals
     from .recovery import interfaces
 
     inline_index(code)
     interfaces._result(code)
+    _basic_type_globals(code)
 
 
 def _render_modules(

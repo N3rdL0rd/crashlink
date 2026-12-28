@@ -81,14 +81,6 @@ def _method_registry(code: Bytecode) -> Dict[int, Tuple[Obj, str, bool]]:
     return registry
 
 
-_BASIC_TYPE_NAMES = {
-    Type.Kind.I32.value: "Int",
-    Type.Kind.F64.value: "Float",
-    Type.Kind.BOOL.value: "Bool",
-    Type.Kind.DYN.value: "Dynamic",
-}
-
-
 _basic_type_globals_cache: Dict[int, Tuple["weakref.ReferenceType[Bytecode]", Dict[int, str]]] = {}
 
 
@@ -103,6 +95,8 @@ def _basic_type_globals(code: Bytecode) -> Dict[int, str]:
         return cached[1]
     found: Dict[int, str] = {}
     for func in code.functions:
+        if not any(op.op == "SetGlobal" for op in func.ops):
+            continue
         type_regs: Dict[int, str] = {}
         typed_objs: Dict[int, str] = {}
         for op in func.ops:
