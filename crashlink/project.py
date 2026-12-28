@@ -1081,6 +1081,15 @@ def _render_one(index: int) -> Tuple[int, List[str], Dict[int, Native], Dict[int
     return index, texts, externs.natives, externs.functions, recursive
 
 
+def _prepare_render_workers(code: Bytecode) -> None:
+    """Build image-wide indexes once so forked renderers inherit them."""
+    from .decomp.inline_calls import inline_index
+    from .recovery import interfaces
+
+    inline_index(code)
+    interfaces._result(code)
+
+
 def _render_modules(
     code: Bytecode,
     modules: List[Any],
@@ -1096,18 +1105,9 @@ def _render_modules(
     if jobs > 1 and hasattr(os, "fork"):
         import multiprocessing
 
-        _POOL.update(
-            code=code,
-            modules=modules,
-            stubs=stubs,
-            types={id(t.definition): i for i, t in enumerate(code.types)},
-        )
-        # Biggest first: the last module to finish then starts as early as possible.
-        order = sorted(
-            range(len(modules)),
-            key=lambda i: -sum(len(d.name) for d in modules[i].declarations),
-        )
         base: Dict[Tuple[str, str], Any] = dict(code._global_field_elem_types)
+        if not stubs and any(isinstance(d.definition, Obj) for m in modules for d in m.declarations):
+            _prepare_render_workers(code)
         _POOL.update(
             code=code,
             modules=modules,
@@ -1115,6 +1115,7 @@ def _render_modules(
             base=base,
             types={id(t.definition): i for i, t in enumerate(code.types)},
         )
+        # Biggest first: the last module to finish then starts as early as possible.
         order = sorted(
             range(len(modules)),
             key=lambda i: -sum(len(d.name) for d in modules[i].declarations),

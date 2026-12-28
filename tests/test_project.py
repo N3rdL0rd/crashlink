@@ -140,6 +140,5 @@ def test_parallel_export_writes_the_same_project(original: Path) -> None:
     # Rendered by several processes, the project must be the one process's: no worker's text may
     # depend on which other modules it happened to render first (array field element types are
     # learned wherever the field is used, another class's method included).
-    code = Bytecode.from_path(str(original))
-    serial = project.export(code)
-    assert project.export(code, jobs=3) == serial
+    serial = project.export(Bytecode.from_path(str(original)))
+    assert project.export(Bytecode.from_path(str(original)), jobs=3) == serial
