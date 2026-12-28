@@ -17,12 +17,14 @@ from . import (
     child_inputs,
     child_values,
     cineclosures,
+    closure_inputs,
     effects,
     gfxclosures,
     hammer,
     loopclosures,
     nested,
     rows,
+    skill_inputs,
     skillclosures,
 )
 
@@ -179,6 +181,14 @@ def propose(source, original, trial, signatures, module=""):
             if candidate != source:
                 source = candidate
                 rules.append(rule.__name__.split(".")[-1])
+        candidate = closure_inputs.recover(source, original, trial, module)
+        if candidate != source:
+            source = candidate
+            rules.append("closure_inputs")
+        candidate = skill_inputs.recover(source, original, trial, module, signatures)
+        if candidate != source:
+            source = candidate
+            rules.append("skill_inputs")
     return source, rules
 
 
