@@ -288,3 +288,82 @@ def test_string_global_is_not_inlined_if_its_cell_is_written():
     read_only.functions[0].ops.insert(0, written.functions[0].ops[0])
     read_only.invalidate_code_caches()
     assert signature(read_only, read_only.functions[0]).reason == "a reference with no stable name"
+
+
+REGISTRATION = """.version 5
+.types
+    Type
+    Bytes
+    Dyn
+    .obj "$Type"
+        .protos
+            "initClass" f@1 -1
+            "register" f@2 -1
+    .obj "Class"
+        .fields
+            "__type__" t@1
+    .obj "$Shape"
+        .super t@5
+    .virtual
+        "area" t@3
+    F64
+    .obj "Other"
+.globals
+    t@6
+    t@5
+.f@0
+    .returns t@0
+    .args 0
+    .regs t@1 t@1 t@2 t@5 t@6 t@0 t@5
+    .ops
+        Type reg0, t@6
+        Type reg1, t@7
+        String reg2, "demo.Shape"
+        Call3 reg3, f@1, reg0, reg1, reg2
+        SafeCast reg4, reg3
+        SetGlobal g@0, reg4
+        New reg6
+        Type reg0, t@8
+        SetField reg6, 0, reg0
+        SetGlobal g@1, reg6
+        String reg2, "Float"
+        Call2 reg5, f@2, reg2, reg6
+        Ret reg5
+.f@1
+    .returns t@5
+    .args 3
+    .regs t@1 t@1 t@2 t@5
+    .ops
+        New reg3
+        Ret reg3
+.f@2
+    .returns t@0
+    .args 2
+    .regs t@2 t@5 t@0
+    .ops
+        Ret reg2
+.entrypoint f@0
+"""
+
+
+def test_class_objects_without_a_holder_are_named_by_startup_registration():
+    names = _namer(AsmFile(REGISTRATION).assemble())
+    assert names.global_(0) == ("class", "obj:$Shape", "virt{area:Dyn}", "demo.Shape")
+    assert names.global_(1) == ("coretype", "obj:Class", "F64", "Float")
+    assert not names.unstable
+
+
+def test_startup_registration_needs_the_registered_object():
+    for index, old, new in (
+        (0, "SafeCast reg4, reg3", "Null reg4"),
+        (0, "        SafeCast reg4, reg3", "        New reg3\n        SafeCast reg4, reg3"),
+        (0, 'String reg2, "demo.Shape"', "Null reg2"),
+        (0, "        Type reg1, t@7", "        Type reg1, t@7\n        JAlways 0"),
+        (0, "SetGlobal g@1, reg6", "SetGlobal g@0, reg4"),
+        (1, "Call2 reg5, f@2, reg2, reg6", "Call2 reg5, f@2, reg2, reg3"),
+        (1, '        String reg2, "Float"', '        New reg6\n        String reg2, "Float"'),
+        (1, "SetField reg6, 0, reg0", "Null reg0"),
+    ):
+        assert old in REGISTRATION
+        code = AsmFile(REGISTRATION.replace(old, new)).assemble()
+        assert _namer(code).global_(index)[0] == "global?", (old, new)

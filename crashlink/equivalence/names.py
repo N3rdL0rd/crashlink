@@ -30,8 +30,10 @@ from ..core import (
     Native,
     Null,
     Obj,
+    Opcode,
     Packed,
     Ref,
+    Reg,
     Type,
     U8,
     U16,
@@ -409,13 +411,96 @@ class Namer:
 
     # -- globals ------------------------------------------------------------------------------
 
-    def _enum_globals(self) -> Dict[int, Tuple[str, ...]]:
-        """Identify singleton constants by their __evalues__ loads, never by global order."""
-        code = self.code
-        entry = code.get_findex_map().get(code.entrypoint.value)
+    def _startup(self) -> Optional[Function]:
+        """The entry point, if its opcodes always run in order."""
+        entry = self.code.get_findex_map().get(self.code.entrypoint.value)
         if not isinstance(entry, Function) or any(
             op.op is None or op.op.startswith("J") or op.op in ("Switch", "Trap") for op in entry.ops
         ):
+            return None
+        return entry
+
+    def _class_globals(self) -> Dict[int, Tuple[str, ...]]:
+        """Identify class objects no type points at by the startup call that registers them.
+
+        An interface has no holder type for its class object, and neither has a core type
+        such as Float. Startup still names both, through `Type.initClass` and `Type.register`.
+        """
+        # `lift` imports this module.
+        from .lift import uses_defs
+
+        entry = self._startup()
+        if entry is None:
+            return {}
+        code = self.code
+        regs = entry.regs
+        aliased = {op.df["src"].value for op in entry.ops if op.op == "Ref"}
+        names: Dict[int, str] = {}
+        known: Dict[int, Tuple[str, ...]] = {}
+        stored: Dict[int, List[int]] = {}
+        out: Dict[int, Tuple[str, ...]] = {}
+
+        def callee(op: Opcode) -> str:
+            findex = op.df["fun"].value
+            if findex not in names:
+                names[findex] = code.full_func_name(op.df["fun"].resolve(code))
+            return names[findex]
+
+        def constant(reg: Reg, kind: str) -> Optional[str]:
+            value = known.get(reg.value)
+            return value[1] if value is not None and value[0] == kind else None
+
+        for op in entry.ops:
+            value: Optional[Tuple[str, ...]] = None
+            if op.op == "Type":
+                value = ("type", self.type_index(op.df["ty"].value))
+            elif op.op == "String":
+                value = ("bytes", op.df["ptr"].resolve(code))
+            elif op.op == "New":
+                value = ("new", self.type_index(regs[op.df["dst"].value].value))
+            elif op.op in ("Mov", "SafeCast"):
+                source = known.get(op.df["src"].value)
+                value = source if source is not None and source[0] == "class" else None
+            elif op.op == "Call3" and callee(op) == "$Type.initClass":
+                static = constant(op.df["arg0"], "type")
+                instance = constant(op.df["arg1"], "type")
+                name = constant(op.df["arg2"], "bytes")
+                if static is not None and instance is not None and name is not None:
+                    value = ("class", static, instance, name)
+            elif op.op == "SetField":
+                obj = op.df["obj"].value
+                fresh = known.get(obj)
+                owner = regs[obj].resolve(code).definition
+                if fresh is not None and fresh[0] == "new" and isinstance(owner, Obj):
+                    if self._field_names(owner).get(op.df["field"].value) == "__type__":
+                        described = constant(op.df["src"], "type")
+                        known[obj] = (*fresh[:2], described) if described is not None else ("",)
+            elif op.op == "SetGlobal":
+                reg, gindex = op.df["src"].value, op.df["global"].value
+                held = known.get(reg)
+                if held is not None and held[0] == "class":
+                    out[gindex] = held
+                elif held is not None and held[0] == "new":
+                    stored.setdefault(reg, []).append(gindex)
+            elif op.op == "Call2" and callee(op) == "$Type.register":
+                name = constant(op.df["arg0"], "bytes")
+                reg = op.df["arg1"].value
+                held = known.get(reg)
+                if name is not None and held is not None and held[0] == "new" and len(held) == 3:
+                    for gindex in stored.get(reg, ()):
+                        out[gindex] = ("coretype", *held[1:], name)
+            for reg in uses_defs(op)[1]:
+                known.pop(reg, None)
+                stored.pop(reg, None)
+                if value is not None and reg not in aliased:
+                    known[reg] = value
+        return out
+
+    def _enum_globals(self) -> Dict[int, Tuple[str, ...]]:
+        """Identify singleton constants by their __evalues__ loads, never by global order."""
+        code = self.code
+        entry = self._startup()
+        if entry is None:
             return {}
         ops = entry.ops
         out = {}
@@ -484,7 +569,7 @@ class Namer:
 
         constants = {const._global.value: const for const in code.constants}
         definitions = Counter(const._global.value for const in code.constants)
-        enums = self._enum_globals()
+        startup = {**self._enum_globals(), **self._class_globals()}
         writes = Counter(
             op.df["global"].value for fn in code.functions for op in fn.ops if op.op == "SetGlobal"
         )
@@ -495,8 +580,8 @@ class Namer:
             if const is None:
                 if owners and gindex not in code.initialized_globals:
                     candidates[gindex] = ("global", self.type_index(ref.value), *owners)
-                elif not owners and writes[gindex] == 1 and gindex in enums:
-                    candidates[gindex] = enums[gindex]
+                elif not owners and writes[gindex] == 1 and gindex in startup:
+                    candidates[gindex] = startup[gindex]
                 continue
             if definitions[gindex] != 1:
                 continue
