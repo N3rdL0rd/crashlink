@@ -3,7 +3,46 @@
 import re
 from collections import defaultdict
 
+from ..paired.callback_types import recover_record
 from ..paired.locations import record_fields
+
+
+def callbacks(root, original, baseline):
+    """Use only unambiguous virtual shapes with recursive function labels."""
+
+    def unique(rows):
+        shapes = defaultdict(set)
+        for row in rows:
+            key = tuple(sorted(name for name, _ in row))
+            if any("rec^1" in typ for _, typ in row):
+                shapes[key].add("virt{" + ",".join(f"{name}:{typ}" for name, typ in row) + "}")
+            else:
+                shapes[key].add("")
+        return {key: next(iter(values)) for key, values in shapes.items() if len(values) == 1}
+
+    left, right = unique(original), unique(baseline)
+    pairs = [(a, right[key]) for key, a in left.items() if "rec^1" in a and key in right and a != right[key]]
+    if not pairs:
+        return []
+    modules = {}
+    for path in root.rglob("*.hx"):
+        text = path.read_text(encoding="utf-8")
+        if "typedef " in text and "function " in text:
+            modules[path] = text
+    changed = set()
+    for a, b in pairs:
+        candidates = []
+        for path, text in modules.items():
+            replacement = recover_record(text, a, b)
+            if text != replacement:
+                candidates.append((path, replacement))
+        if len(candidates) == 1:
+            path, replacement = candidates[0]
+            modules[path] = replacement
+            changed.add(path)
+    for path in changed:
+        path.write_text(modules[path], encoding="utf-8")
+    return [str(p.relative_to(root)) for p in sorted(changed)]
 
 
 def schemas(original, baseline):
