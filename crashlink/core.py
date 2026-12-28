@@ -2186,6 +2186,7 @@ class Bytecode(Serialisable):
         self._callers_map = None
         self.__dict__.pop("_string_alloc", None)
         self.__dict__.pop("_signers", None)
+        self.__dict__.pop("_chain_defaults", None)
         # The decompiler's global -> enum-constructor map is traced out of the
         # static initializers' opcodes, so mutating functions invalidates it too.
         self._enum_global_map = None

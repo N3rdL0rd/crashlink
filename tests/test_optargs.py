@@ -178,6 +178,21 @@ class Chain {
     assert _func_ops(_recompile(tmp_path, "OptCtor", out), "OptCtor.main") == before
 
 
+def test_override_inherits_distinct_defaults_after_required_parameter(tmp_path):
+    source = """
+class Parent {
+    public function new() {}
+    public function format(n:Int, left:String = "L", right:String = "R"):String return left + n + right;
+}
+class Child extends Parent {
+    override public function format(n:Int, ?left:String, ?right:String):String return right + n + left;
+    static function main() Sys.println(new Child().format(5));
+}
+"""
+    out = _decompile_main(_compile(tmp_path, "Child", source), "Child")
+    assert 'format(n: Int, left: String = "L", right: String = "R")' in out
+
+
 def test_generic_class_param_signature(tmp_path):
     """`f<T:Base>(c:Class<T>):T` erased to `(Class):Base` is recovered from call
     sites: a `Class<Sub>` argument plus an `UnsafeCast` of the result to `Sub`."""

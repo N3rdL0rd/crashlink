@@ -636,23 +636,27 @@ def _chain_default(code: Bytecode, dynamic: Optional[Obj], name: str, local_idx:
     root = typeargs.method_root(code, dynamic, name)
     if root is None or root is dynamic:
         return None
-    cache: Dict[Tuple[int, int], Optional[str]] = code.__dict__.setdefault("_chain_defaults", {})
     proto = next((p for p in root.protos if p.name.resolve(code) == name), None)
     if proto is None:
         return None
-    key = (proto.findex.value, local_idx)
+    # One lift recovers every parameter. Cache the constants, not the rendered text:
+    # symbol markers belong to the current rendering only.
+    cache: Dict[int, Dict[int, IRExpression]] = code.__dict__.setdefault("_chain_defaults", {})
+    key = proto.findex.value
     if key not in cache:
-        cache[key] = None
         base = proto.findex.resolve(code)
+        values: Dict[int, IRExpression] = {}
         if isinstance(base, Function):
             try:
                 root_ir = IRFunction(code, base)
-                found = root_ir.default_args.get(local_idx)
-                if found is not None:
-                    cache[key] = _expression_to_haxe(found[1], code, root_ir)
             except Exception:
-                cache[key] = None
-    return cache[key]
+                # An unliftable base cannot supply defaults for its overrides.
+                pass
+            else:
+                values = {reg: value for reg, (_, value) in root_ir.default_args.items()}
+        cache[key] = values
+    value = cache[key].get(local_idx)
+    return _expression_to_haxe(value, code) if value is not None else None
 
 
 def _writes_to(name: str, root: IRStatement) -> List[IRAssign]:
