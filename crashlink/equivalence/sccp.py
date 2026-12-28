@@ -18,11 +18,12 @@ already canonical graph is a no-op.
 
 from __future__ import annotations
 
+import math
 import struct
 from typing import Dict, List, Literal, Optional, Set, Tuple, Union
 
 from .build import ARITH, Builder, Graph, Node, _wrap
-from .lift import Term
+from .lift import Term, Unsupported
 
 # Store floats by spelling so NaNs converge and opposite signed zeros stay distinct
 # at a phi. Compare them as numbers only when evaluating a predicate.
@@ -31,12 +32,15 @@ Const = Union[Tuple[Literal["i"], object, int], Tuple[Literal["f"], object, str]
 _INT_DESCS = {"I32": 32, "I64": 64, "U8": 8, "U16": 16, "Bool": 1}
 _FLOAT_DESCS = {"F32", "F64"}
 _FLOAT_ARITH = {"Add", "Sub", "Mul", "SDiv", "Neg"}
-_FOLDABLE = ARITH | _FLOAT_ARITH | {"Not", "lin", "predbool"}
+_FOLDABLE = ARITH | _FLOAT_ARITH | {"Not", "lin"}
 
 
 def _float_const(desc: object, value: float) -> Const:
     if desc == "F32":
-        value = struct.unpack("f", struct.pack("f", value))[0]
+        try:
+            value = struct.unpack("f", struct.pack("f", value))[0]
+        except OverflowError:
+            value = math.copysign(math.inf, value)
     return ("f", desc, repr(value))
 
 
@@ -44,11 +48,16 @@ def _leaf_const(node: Node) -> Optional[Const]:
     kind = node.kind
     if kind == "int":
         desc, value = node.attrs
-        if isinstance(value, int):
+        width = _int_width(desc)
+        if isinstance(value, int) and width is not None:
+            if width == 1 and value not in (0, 1):
+                return None
+            value = value & ((1 << width) - 1) if width < 32 else _wrap(value, width)
             return ("i", desc, value)
     elif kind == "float":
         desc, text = node.attrs
-        return _float_const(desc, float(str(text)))
+        if desc in _FLOAT_DESCS:
+            return _float_const(desc, float(str(text)))
     elif kind == "null":
         return ("n",)
     # A string, bytes or type node can prove non-nullness, but its canonical
@@ -61,12 +70,14 @@ def _int_width(desc: object) -> Optional[int]:
 
 
 def _eval_arith(name: str, desc: object, args: List[Const]) -> Optional[Const]:
-    # Match the builder's signed-width arithmetic. A U8/U16 result with its high
-    # bit set is positive, not a sign-extended negative value.
+    # Only I32/I64 arithmetic has the builder's signed-width wrap semantics.
     width = _int_width(desc)
     a, b = args
-    if width not in (32, 64) or a[0] != "i" or b[0] != "i":
+    if width not in (32, 64) or a[0] != "i" or b[0] != "i" or a[1] != desc:
         return None
+    if b[1] != desc:
+        if b[1] not in ("I32", "I64") or name not in ("Shl", "SShr", "UShr"):
+            return None
     value = Builder._fold(name, a[2], b[2], width)
     return None if value is None else ("i", desc, value)
 
@@ -75,11 +86,14 @@ def _eval_float(name: str, desc: object, args: List[Const]) -> Optional[Const]:
     """Constant-fold one pure float node; mirrors `Builder.fold_float`."""
     vals = []
     for arg in args:
-        if arg[0] != "f":
+        if arg[0] != "f" or arg[1] != desc:
             return None
         vals.append(float(arg[2]))
     try:
         if name == "Neg":
+            # HashLink's JIT can implement negation as subtraction from +0.
+            if vals[0] == 0.0:
+                return None
             value = -vals[0]
         elif name == "Add":
             value = vals[0] + vals[1]
@@ -93,12 +107,10 @@ def _eval_float(name: str, desc: object, args: List[Const]) -> Optional[Const]:
             return None
     except (ZeroDivisionError, OverflowError):
         return None
-    return _float_const(desc, value)
+    return None if math.isnan(value) else _float_const(desc, value)
 
 
-def _eval_pred(
-    pred: str, operands: List[Optional[Const]], nonnull: Optional[List[bool]] = None
-) -> Optional[bool]:
+def _eval_pred(pred: str, operands: List[Optional[Const]], nonnull: List[bool]) -> Optional[bool]:
     """Whether a normalised conditional predicate holds for constant operands.
 
     The lifted `cond` successors are ordered [true-edge, false-edge] for the normalised
@@ -107,62 +119,45 @@ def _eval_pred(
     operands' own widths; float `lt`/`lte` are evaluated with IEEE semantics (a constant
     NaN simply makes them false), which is exact — the NaN hazard only concerns *rewriting*
     one predicate as the negated dual of another, not evaluating constants."""
-    if nonnull is None:
-        nonnull = [c is not None and c[0] != "n" for c in operands]
-    if pred == "true":
-        v = operands[0]
-        if v is None:
-            return None
-        if v[0] == "i":
-            return v[2] != 0
-        if v[0] == "f":
-            return float(str(v[2])) != 0.0
+    if len(operands) == 1:
+        (a,) = operands
+        if pred == "true" and a is not None and a[0] == "i":
+            return a[2] != 0
+        if pred == "null":
+            if a == ("n",):
+                return True
+            return False if nonnull[0] else None
         return None
-    if pred == "null":
-        c = operands[0]
-        if c is not None:
-            return c[0] == "n"
-        return False if nonnull[0] else None
+    if len(operands) != 2:
+        return None
+    a, b = operands
     if pred == "eq":
-        a, b = operands
-        if a is not None and b is not None:
-            return _const_eq(a, b)
-        # null == a proven-nonnull value is false; anything else needs both values.
-        if (a is not None and a[0] == "n" and nonnull[1]) or (b is not None and b[0] == "n" and nonnull[0]):
-            return False
+        if a == ("n",):
+            return True if b == ("n",) else False if nonnull[1] else None
+        if b == ("n",):
+            return False if nonnull[0] else None
+    if a is None or b is None:
         return None
-    if pred in ("slt", "ult", "lt", "lte"):
-        a, b = operands
-        if a is None or b is None:
-            return None
-    if pred in ("slt", "ult"):
-        a, b = operands[0], operands[1]
-        assert a is not None and b is not None
-        if a[0] != "i" or b[0] != "i":
-            return None
-        if pred == "slt":
+    if a[0] == "i" and b[0] == "i" and a[1] == b[1]:
+        if pred == "eq":
+            return a[2] == b[2]
+        width = _int_width(a[1])
+        if pred == "slt" and width in (32, 64):
+            # The JIT uses signed CMP8/CMP16 for narrow comparisons, whereas
+            # generated C can compare the unsigned storage directly.
             return a[2] < b[2]
-        width = _int_width(a[1]) or 32
-        mask = (1 << width) - 1
-        return (a[2] & mask) < (b[2] & mask)
-    if pred in ("lt", "lte"):
-        a, b = operands[0], operands[1]
-        assert a is not None and b is not None
-        if a[0] == "f" and b[0] == "f":
-            x, y = float(str(a[2])), float(str(b[2]))
-            return x < y if pred == "lt" else x <= y
-        return None
-    # ugt e and anything unrecognised stays undecided.
-    return None
-
-
-def _const_eq(a: Const, b: Const) -> Optional[bool]:
-    if a[0] == "n" or b[0] == "n":
-        return a[0] == "n" and b[0] == "n"
-    if a[0] == "i" and b[0] == "i":
-        return a[2] == b[2]
-    if a[0] == "f" and b[0] == "f":
-        return float(str(a[2])) == float(str(b[2]))
+        # hl2c's unsigned comparison casts to 32 bits, unlike the I64 JIT.
+        if pred == "ult" and width is not None and width <= 32:
+            mask = (1 << width) - 1
+            return (a[2] & mask) < (b[2] & mask)
+    if a[0] == "f" and b[0] == "f" and a[1] == b[1]:
+        x, y = float(str(a[2])), float(str(b[2]))
+        if pred == "eq":
+            return x == y
+        if pred == "lt":
+            return x < y
+        if pred == "lte":
+            return x <= y
     return None
 
 
@@ -170,11 +165,10 @@ def _eval_pure(node: Node, args: List[Const]) -> Optional[Const]:
     kind = node.kind
     desc = node.attrs[0] if node.attrs else None
     if kind == "Not":
-        # `Not` carries no attrs; its result has the operand's integer description.
         a = args[0]
-        if a[0] != "i":
-            return None
-        return ("i", a[1], 0 if a[2] else 1)
+        if node.ty == "Bool" and a[0] == "i" and a[1] == "Bool":
+            return ("i", "Bool", 0 if a[2] else 1)
+        return None
     if desc in _FLOAT_DESCS and kind in _FLOAT_ARITH:
         return _eval_float(kind, desc, args)
     if kind in ARITH:
@@ -183,25 +177,16 @@ def _eval_pure(node: Node, args: List[Const]) -> Optional[Const]:
         # attrs = (desc, base, coeffs); args are the atoms
         _desc, base, coeffs = node.attrs
         width = _int_width(_desc)
-        if width is None or not isinstance(base, int) or not isinstance(coeffs, tuple):
+        if width not in (32, 64) or not isinstance(base, int) or not isinstance(coeffs, tuple):
+            return None
+        if len(coeffs) != len(args):
             return None
         total = base
         for coeff, atom in zip(coeffs, args):
-            if atom[0] != "i" or not isinstance(coeff, int):
+            if atom[0] != "i" or atom[1] != _desc or not isinstance(coeff, int):
                 return None
             total += coeff * atom[2]
         return ("i", _desc, _wrap(total, width))
-    if kind == "predbool":
-        # attrs = (pred, negated): the materialised comparison's value is the predicate
-        # result flipped when `negated` (the arm storing true sits on the false edge).
-        pred, negated = node.attrs
-        # All operands are constants here, so non-nullness is read off the constant kind.
-        nn = [a[0] != "n" for a in args]
-        decided = _eval_pred(str(pred), list(args), nn)
-        if decided is None:
-            return None
-        value = decided != bool(negated)
-        return ("i", "Bool", 1 if value else 0)
     return None
 
 
@@ -221,56 +206,40 @@ class Canon:
 
         A phi is constant only when every operand is the same constant, and non-null only when
         every operand is non-null; an operand that is non-constant (or not yet known) spoils
-        both. Effects and unknown nodes are never constant. Values only move unknown ->
-        constant/non-null or back as dead operands are removed between passes, so iterating
-        reaches a fixed point."""
+        both. Within this fixed point, facts only grow; purely cyclic phis cannot
+        prove anything by themselves."""
         g = self.g
         consts: Dict[int, Optional[Const]] = {n.id: _leaf_const(n) for n in g.nodes}
-        nonnull: Dict[int, bool] = {}
-        for node in g.nodes:
-            c = consts[node.id]
-            nonnull[node.id] = bool(node.nonnull) or (c is not None and c[0] != "n")
+        nonnull = {n.id: bool(n.nonnull) for n in g.nodes}
         changed = True
-        rounds = 0
-        while changed and rounds < len(g.nodes) + 2:
+        while changed:
             changed = False
-            rounds += 1
             for node in g.nodes:
-                c = self._node_const(node, consts)
-                if c != consts.get(node.id):
-                    consts[node.id] = c
-                    changed = True
-                nn = self._node_nonnull(node, consts, nonnull)
-                if nn != nonnull.get(node.id):
-                    nonnull[node.id] = nn
-                    changed = True
+                if g.find(node) is not node:
+                    continue
+                if consts[node.id] is None:
+                    c = self._node_const(node, consts, nonnull)
+                    if c is not None:
+                        consts[node.id] = c
+                        changed = True
+                if not nonnull[node.id] and node.kind == "phi" and node.args:
+                    if all(nonnull[g.find(a).id] for a in node.args):
+                        nonnull[node.id] = True
+                        changed = True
         return (
             {i: c for i, c in consts.items() if c is not None},
             {i for i, v in nonnull.items() if v},
         )
 
-    def _node_nonnull(
-        self,
-        node: Node,
-        consts: Dict[int, Optional[Const]],
-        nonnull: Dict[int, bool],
-    ) -> bool:
-        if node.nonnull:
-            return True
-        c = consts.get(node.id)
-        if c is not None:
-            return c[0] != "n"
-        if node.kind == "phi":
-            return bool(node.args) and all(nonnull.get(self.g.find(a).id, False) for a in node.args)
-        # A pure node's result is non-null only when the node says so (node.nonnull,
-        # handled above) — its operands being non-null says nothing about the result.
-        return False
-
-    def _node_const(self, node: Node, consts: Dict[int, Optional[Const]]) -> Optional[Const]:
+    def _node_const(
+        self, node: Node, consts: Dict[int, Optional[Const]], nonnull: Dict[int, bool]
+    ) -> Optional[Const]:
         kind = node.kind
-        leaf = _leaf_const(node)
-        if leaf is not None:
-            return leaf
+        if kind == "predbool":
+            pred, negated = node.attrs
+            args = [self.g.find(a).id for a in node.args]
+            result = _eval_pred(str(pred), [consts[a] for a in args], [nonnull[a] for a in args])
+            return None if result is None else ("i", "Bool", int(result != negated))
         if kind == "phi":
             if not node.args:
                 return None
@@ -288,20 +257,11 @@ class Canon:
 
     # -- one pass ------------------------------------------------------------------------
 
-    def _edge_value(self, node: Node, b: int, pred: int) -> Node:
-        """The SSA value `node` has on entry to block `b` when arrived from `pred`.
-
-        A phi at `b` resolves to the operand belonging to `pred`; every other node is a single
-        SSA value shared by all entries."""
+    def _edge_value(self, node: Node, b: int, slot: int) -> Optional[Node]:
+        """A phi at `b` selects the incoming slot; other definitions are shared."""
         node = self.g.find(node)
-        if node.kind == "phi" and node.block == b and node.args:
-            preds = self.builder.preds[b]
-            try:
-                idx = preds.index(pred)
-            except ValueError:
-                return node
-            if idx < len(node.args):
-                return self.g.find(node.args[idx])
+        if node.kind == "phi" and node.block == b:
+            return self.g.find(node.args[slot]) if slot < len(node.args) else None
         return node
 
     def _decide(
@@ -321,15 +281,14 @@ class Canon:
         # Every predecessor edge must decide identically, including block 0's virtual -1 entry
         # edge (whose operands are the parameters): the branch is only constant if no entry,
         # initial or back-edge, can take the other side.
-        preds = list(self.builder.preds[b])
-        if not preds:
-            return None
         result: Optional[bool] = None
-        for p in preds:
+        for slot in range(len(self.builder.preds[b])):
             operands = []
             nn = []
             for nd in nodes:
-                v = self._edge_value(nd, b, p)
+                v = self._edge_value(nd, b, slot)
+                if v is None:
+                    return None
                 operands.append(consts.get(v.id))
                 nn.append(v.id in nonnull)
             d = _eval_pred(pred, operands, nn)
@@ -345,59 +304,32 @@ class Canon:
         """Fold constant branches, drop unreachable blocks, re-thread phi operands, renumber.
 
         Returns True when anything changed."""
-        consts, nonnull = self.constants()
         lifted = self.lifted
-        n = self.n
         changed = False
-        for b in range(n):
-            block = lifted.blocks[b]
-            term = block.term
-            if term.kind != "cond" or len(term.succs) != 2 or term.succs[0] == term.succs[1]:
-                continue
-            nodes = self.builder.term_nodes[b]
-            decided = self._decide(b, term.pred, nodes, consts, nonnull)
-            if decided is None:
-                continue
-            taken = term.succs[0] if decided else term.succs[1]
-            block.term = Term("jump", succs=(taken,))
-            # A jump has no operand registers; drop the condition's value nodes so the
-            # digest does not hash them as operands of the new terminator.
-            self.builder.term_nodes[b] = []
-            changed = True
-        # Merge a block that does nothing but forward into its only predecessor: an empty
-        # ops list means end-of-block state equals entry state, so the predecessor can take
-        # the successor's terminator directly and the block disappears. This removes the
-        # single-predecessor `-> jump`/cond shells a differently-laid-out spelling leaves.
-        # Track which old block supplied each outgoing edge. A newly single-entry
-        # join must first have its phis pruned; merge it on the following pass.
-        origin = list(range(n))
-        for b in range(n):
-            block = lifted.blocks[b]
-            if block.term.kind != "jump" or len(block.term.succs) != 1:
-                continue
-            t = block.term.succs[0]
-            if t == b or t == 0 or len(self.builder.preds[t]) != 1:
-                continue
-            nxt = lifted.blocks[t]
-            if nxt.ops or nxt.ends_trap or nxt.term.kind == "trap":
-                continue
-            # t's terminator reads registers at end of t, which equal end of b (t is empty and
-            # b is its only predecessor), so b can carry it unchanged.
-            block.term = nxt.term
-            block.ends_trap = nxt.ends_trap
-            # The old jump had no operand nodes; the adopted terminator's operands are the
-            # ones recorded for t.
-            self.builder.term_nodes[b] = self.builder.term_nodes[t]
-            origin[b] = origin[t]
-            changed = True
-        if changed:
-            self._rebuild(origin)
-        return changed
+        conditional = [
+            b
+            for b, block in enumerate(lifted.blocks)
+            if block.term.kind == "cond"
+            and len(block.term.succs) == 2
+            and block.term.succs[0] != block.term.succs[1]
+        ]
+        if conditional:
+            consts, nonnull = self.constants()
+            for b in conditional:
+                block = lifted.blocks[b]
+                term = block.term
+                decided = self._decide(b, term.pred, self.builder.term_nodes[b], consts, nonnull)
+                if decided is None:
+                    continue
+                taken = term.succs[0] if decided != term.negated else term.succs[1]
+                block.term = Term("jump", succs=(taken,))
+                self.builder.term_nodes[b] = []
+                changed = True
 
-    def _rebuild(self, origin: List[int]) -> None:
-        """Remove dead blocks and realign phi inputs to the surviving incoming edges."""
-        lifted = self.lifted
-        # Canonical DFS order over live blocks, successors in term order.
+        # Walk live edges in canonical order, merging empty single-entry targets.
+        # An edge forwarded from a target retains the target's original phi slot.
+        origin = list(range(self.n))
+        anchored = {p.block for p in self.g.nodes if p.kind == "phi" and self.g.find(p) is p}
         order: List[int] = []
         seen: Set[int] = set()
         stack = [0]
@@ -407,9 +339,28 @@ class Canon:
                 continue
             seen.add(cur)
             order.append(cur)
-            for s in reversed(lifted.blocks[cur].term.succs):
-                if s not in seen:
-                    stack.append(s)
+            block = lifted.blocks[cur]
+            while block.term.kind == "jump" and len(block.term.succs) == 1:
+                (t,) = block.term.succs
+                nxt = lifted.blocks[t]
+                if t in seen or self.builder.preds[t] != [origin[cur]] or nxt.ops or t in anchored:
+                    break
+                block.term = nxt.term
+                self.builder.term_nodes[cur] = self.builder.term_nodes[t]
+                # Even without body ops, reading the terminator can materialise
+                # a value or flush a write and thus extend the memory chain.
+                self.builder.exit_mem[cur] = self.builder.exit_mem[t]
+                origin[cur] = t
+                changed = True
+            stack.extend(reversed(block.term.succs))
+        if changed or len(order) != self.n:
+            self._rebuild(order, origin)
+            return True
+        return False
+
+    def _rebuild(self, order: List[int], origin: List[int]) -> None:
+        """Remove dead blocks and realign phi inputs to the surviving incoming edges."""
+        lifted = self.lifted
         new_id = {old: i for i, old in enumerate(order)}
         blocks = [lifted.blocks[old] for old in order]
         for block in blocks:
@@ -432,16 +383,24 @@ class Canon:
         # numbers. Translate through both renumbering and terminator forwarding.
         positions: Dict[int, List[int]] = {}
         for node in self.g.nodes:
-            if node.kind != "phi":
+            if node.kind != "phi" or node.block == -1:
                 continue
             old = node.block
             node.block = new_id.get(old, -1)
             if node.block == -1:
+                node.args.clear()
                 continue
+            old_preds = self.builder.preds[old]
+            if len(node.args) != len(old_preds):
+                raise Unsupported("SCCP phi has inconsistent predecessor slots")
             if old not in positions:
-                slots = {p: i for i, p in enumerate(self.builder.preds[old])}
+                slots = {p: i for i, p in enumerate(old_preds)}
                 indices = [slots[-1]] if old == 0 else []
-                indices.extend(slots[origin[order[p]]] for p in lifted.preds[node.block])
+                for p in lifted.preds[node.block]:
+                    previous = origin[order[p]]
+                    if previous not in slots:
+                        raise Unsupported("SCCP edge has no original phi input")
+                    indices.append(slots[previous])
                 positions[old] = indices
             node.args = [node.args[i] for i in positions[old]]
         lifted.blocks = blocks
@@ -460,13 +419,10 @@ def canonicalise(builder) -> None:  # noqa: ANN001
     block numbering is ever read. Functions with exception handlers are left alone: their trap
     regions are keyed by block id and remapping them is not worth the risk."""
     lifted = builder.lifted
-    if lifted.traps or any(b.ends_trap for b in lifted.blocks):
+    if lifted.traps or any(b.ends_trap or b.term.kind == "trap" for b in lifted.blocks):
         return
     canon = Canon(builder)
     g = builder.g
-    while True:
-        before = len(g._alias)
-        changed = canon.pass_once()
+    g.simplify_phis()
+    while canon.pass_once():
         g.simplify_phis()
-        if not changed and len(g._alias) == before:
-            break

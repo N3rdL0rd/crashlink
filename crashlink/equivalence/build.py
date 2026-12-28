@@ -218,6 +218,13 @@ def _float_literal(value: float, kind: int) -> str:
     return repr(float(value))
 
 
+def _pool_float(value: float, kind: int) -> str:
+    # The JIT loads literal -0 as +0; repr also loses NaN payloads.
+    if value != value or (value == 0 and struct.pack(">d", value)[0]):
+        raise Unsupported("backend-dependent floating-point literal")
+    return _float_literal(value, kind)
+
+
 def _default_value_key(
     op, code: Bytecode, namer: Namer, regs: List[tIndex]
 ) -> Optional[Tuple[str, Tuple[object, ...]]]:
@@ -232,7 +239,7 @@ def _default_value_key(
         value = df["ptr"].resolve(code).value
         return "int", (desc, _normal_int(int(value), namer.kind_of(regs[dst].value)))
     if name == "Float":
-        return "float", (desc, _float_literal(df["ptr"].resolve(code).value, namer.kind_of(regs[dst].value)))
+        return "float", (desc, _pool_float(df["ptr"].resolve(code).value, namer.kind_of(regs[dst].value)))
     if name == "Null":
         return "null", ()
     if name == "String":
@@ -508,6 +515,8 @@ class Builder:
         if cond is None or values[preds[0]] == values[preds[1]]:
             return
         cterm = self.lifted.blocks[cond].term
+        if cterm.pred.startswith("effect:"):
+            return
         if cterm.kind != "cond" or len(cterm.succs) != 2 or set(cterm.succs) != set(preds):
             return
         operands = self.term_nodes[cond]
@@ -640,7 +649,7 @@ class Builder:
             if self.cell_pending:
                 # Calls and indirect stores may reach a cell through a phi or an escaped
                 # reference. A handler can also read it if this instruction throws.
-                if b in self.enclosing or kind in ("call", "callmethod", "callclosure", "Setref"):
+                if b in self.enclosing or kind in ("call", "callmethod", "callclosure", "Setref", "compare"):
                     for r in sorted(self.cell_pending):
                         self.flush_cell(r, b)
                 else:
@@ -1102,50 +1111,60 @@ class Builder:
         return None
 
     def arith(self, name: str, kind: int, desc: str, a: Node, b: Node) -> Node:
-        ca, cb = self.const_int(a), self.const_int(b)
+        if kind in FLOAT_KINDS:
+            folded = self.fold_float(name, kind, desc, a, b)
+            return folded if folded is not None else self.g.pure(name, (desc,), a, b, ty=desc)
+        a_ty, b_ty = self.g.find(a).ty, self.g.find(b).ty
+        ca = self.const_int(a) if a_ty == desc else None
+        shift_i32 = b_ty == "I32" and name in ("Shl", "SShr", "UShr")
+        cb = self.const_int(b) if b_ty == desc or shift_i32 else None
         width = WIDTH.get(kind)
         if width is not None:
-            linear = self.linear_arith(name, desc, width, a, b, ca, cb)
-            if linear is not None:
-                return linear
             if ca is not None and cb is not None:
                 folded = self._fold(name, ca, cb, width)
                 if folded is not None:
                     return self.g.pure("int", (desc, folded), ty=desc)
-            zero_right = {"Add", "Sub", "Or", "Xor", "Shl", "SShr", "UShr"}
-            if cb == 0 and name in zero_right:
+            linear = self.linear_arith(name, desc, width, a, b, ca, cb)
+            if linear is not None:
+                return linear
+            if a_ty == desc and cb == 0 and name in ("Or", "Xor", "SShr", "UShr"):
                 return a
-            if ca == 0 and name in {"Add", "Or", "Xor"}:
+            if b_ty == desc and ca == 0 and name in ("Or", "Xor"):
                 return b
-            if cb == 1 and name == "Mul":
-                return a
-            if ca == 1 and name == "Mul":
-                return b
-        elif kind in INT_KINDS:
-            if cb == 0 and name in {"Add", "Sub", "Or", "Xor"}:
-                return a
-        elif kind in FLOAT_KINDS:
-            folded = self.fold_float(name, kind, desc, a, b)
-            if folded is not None:
-                return folded
+        elif kind in INT_KINDS and a_ty == desc and cb == 0 and name in ("Add", "Sub", "Or", "Xor"):
+            return a
         return self.g.pure(name, (desc,), a, b, ty=desc)
 
     def convert_const(
         self, name: str, src: Node, src_kind: int, dst_kind: int, dst_desc: str
     ) -> Optional[Node]:
         """Numeric conversions of constants."""
-        if name in ("ToSFloat", "ToUFloat") and dst_kind in FLOAT_KINDS:
-            value = self.const_int(src)
-            if value is None:
-                return None
-            if name == "ToUFloat":
-                value &= (1 << WIDTH.get(src_kind, 32)) - 1
-            return self.g.pure("float", (dst_desc, _float_literal(float(value), dst_kind)), ty=dst_desc)
         if name == "ToInt" and src_kind in FLOAT_KINDS and dst_kind in WIDTH:
             number = self.const_float(src)
-            if number is not None and abs(number) < 2**31 and number == number:
+            # The JIT uses a 32-bit conversion even for an I64 destination.
+            lower = -(2**31) - 1 if dst_kind == 3 else -1
+            if number is not None and lower < number < 2**31:
                 return self.g.pure("int", (dst_desc, int(number)), ty=dst_desc)
-        return None
+            return None
+        if name not in ("ToSFloat", "ToUFloat"):
+            return None
+        value = self.const_int(src)
+        if value is None:
+            return None
+        if name == "ToSFloat" and src_kind in (1, 2, 3, 4) and dst_kind in FLOAT_KINDS:
+            if dst_kind == 5:
+                # Round the integer to F32 precision before converting to a Python float.
+                shift = abs(value).bit_length() - 24
+                if shift > 0:
+                    halfway = 1 << (shift - 1)
+                    odd = (value >> shift) & 1
+                    value = ((value + halfway - 1 + odd) >> shift) << shift
+        elif name == "ToUFloat" and src_kind in (1, 2, 3) and dst_kind == 6:
+            # In the JIT this opcode calls uint_to_double(unsigned int).
+            value &= 0xFFFFFFFF
+        else:
+            return None
+        return self.g.pure("float", (dst_desc, _float_literal(float(value), dst_kind)), ty=dst_desc)
 
     def const_float(self, node: Node) -> Optional[float]:
         node = self.g.find(node)
@@ -1155,12 +1174,19 @@ class Builder:
 
     def fold_float(self, name: str, kind: int, desc: str, a: Node, b: Optional[Node]) -> Optional[Node]:
         """Arithmetic on float constants, computed as the machine would (IEEE double, or single)."""
+        if (
+            kind not in FLOAT_KINDS
+            or self.g.find(a).ty != desc
+            or (b is not None and self.g.find(b).ty != desc)
+        ):
+            return None
         x = self.const_float(a)
         y = self.const_float(b) if b is not None else None
         if x is None or (b is not None and y is None):
             return None
         try:
-            if name == "Neg":
+            if name == "Neg" and b is None and x != 0:
+                # The JIT subtracts from +0; HLC uses unary minus. They disagree for +0.
                 value = -x
             elif y is None:
                 return None
@@ -1174,64 +1200,72 @@ class Builder:
                 value = x / y
             else:
                 return None
+            # The literal spelling loses the NaN payload and sign.
+            if value != value:
+                return None
+            literal = _float_literal(value, kind)
         except (ZeroDivisionError, OverflowError):
             return None
-        return self.g.pure("float", (desc, _float_literal(value, kind)), ty=desc)
+        return self.g.pure("float", (desc, literal), ty=desc)
 
-    def _lin(self, node: Node, width: int) -> Tuple[int, Dict[int, int], Dict[int, Node]]:
+    def _lin(self, node: Node, desc: str, constant: Optional[int]) -> Tuple[int, Dict[Node, int]]:
         """`node` as constant + sum of coefficient * atom, in wrapping integer arithmetic."""
+        if constant is not None:
+            return constant, {}
         node = self.g.find(node)
-        const = self.const_int(node)
-        if const is not None:
-            return const, {}, {}
-        if node.kind == "lin":
-            base, coeffs = node.attrs[1], node.attrs[2]
-            assert isinstance(base, int) and isinstance(coeffs, tuple)
-            atoms = [self.g.find(x) for x in node.args]
-            return base, {x.id: cast(int, c) for x, c in zip(atoms, coeffs)}, {x.id: x for x in atoms}
-        return 0, {node.id: 1}, {node.id: node}
+        if node.kind == "lin" and node.ty == desc:
+            base, items = node.attrs[1], node.attrs[2]
+            assert isinstance(base, int) and isinstance(items, tuple)
+            coeffs: Dict[Node, int] = {}
+            for atom, coefficient in zip(node.args, items):
+                atom = self.g.find(atom)
+                # Distinct atoms may have since aliased to the same value.
+                coeffs[atom] = coeffs.get(atom, 0) + cast(int, coefficient)
+            return base, coeffs
+        return 0, {node: 1}
 
     def linear_arith(
         self, name: str, desc: str, width: int, a: Node, b: Node, ca: Optional[int], cb: Optional[int]
     ) -> Optional[Node]:
         """Add, Sub and multiplication or shift by a constant keep a value in the form
         `c + k1*x1 + k2*x2 ...`, so that `(x + 1 + 1) - (x + 1)` and `1` are the same value."""
-        if name not in ("Add", "Sub", "Mul", "Shl"):
-            return None
-        if name == "Mul" and ca is None and cb is None:
-            return None
-        if name == "Shl" and not (cb is not None and 0 <= cb < width):
-            return None
-        const_a, coeffs_a, atoms_a = self._lin(a, width)
-        const_b, coeffs_b, atoms_b = self._lin(b, width)
-        if name == "Mul":
-            scale, (const, coeffs, atoms) = (
-                (ca, (const_b, coeffs_b, atoms_b)) if ca is not None else (cb, (const_a, coeffs_a, atoms_a))
-            )
-            assert scale is not None
-            const, coeffs, atoms = const * scale, {k: v * scale for k, v in coeffs.items()}, dict(atoms)
-        elif name == "Shl":
-            assert cb is not None
-            scale = 1 << cb
-            const, coeffs, atoms = const_a * scale, {k: v * scale for k, v in coeffs_a.items()}, dict(atoms_a)
-        else:
+        if name in ("Mul", "Shl"):
+            if name == "Shl":
+                if cb is None or not 0 <= cb < width:
+                    return None
+                atom, constant, scale = a, ca, 1 << cb
+            elif ca is not None:
+                atom, constant, scale = b, cb, ca
+            elif cb is not None:
+                atom, constant, scale = a, ca, cb
+            else:
+                return None
+            const, coeffs = self._lin(atom, desc, constant)
+            const *= scale
+            for atom in coeffs:
+                coeffs[atom] *= scale
+        elif name in ("Add", "Sub"):
             sign = 1 if name == "Add" else -1
-            const = const_a + sign * const_b
-            coeffs = dict(coeffs_a)
-            atoms = dict(atoms_a)
-            for key, value in coeffs_b.items():
-                coeffs[key] = coeffs.get(key, 0) + sign * value
-                atoms[key] = atoms_b[key]
+            const, coeffs = self._lin(a, desc, ca)
+            const_b, coeffs_b = self._lin(b, desc, cb)
+            const += sign * const_b
+            for atom, coefficient in coeffs_b.items():
+                coeffs[atom] = coeffs.get(atom, 0) + sign * coefficient
+        else:
+            return None
         const = _wrap(const, width)
-        coeffs = {k: _wrap(v, width) for k, v in coeffs.items()}
-        coeffs = {k: v for k, v in coeffs.items() if v != 0}
-        if not coeffs:
+        ordered = sorted(
+            ((atom, w) for atom, coefficient in coeffs.items() if (w := _wrap(coefficient, width))),
+            key=lambda item: item[0].id,
+        )
+        if not ordered:
             return self.g.pure("int", (desc, const), ty=desc)
-        ordered = sorted(coeffs)
-        if len(ordered) == 1 and const == 0 and coeffs[ordered[0]] == 1:
-            return atoms[ordered[0]]
+        if len(ordered) == 1 and const == 0:
+            atom, coefficient = ordered[0]
+            if coefficient == 1 and atom.ty == desc:
+                return atom
         return self.g.pure(
-            "lin", (desc, const, tuple(coeffs[k] for k in ordered)), *(atoms[k] for k in ordered), ty=desc
+            "lin", (desc, const, tuple(c for _, c in ordered)), *(a for a, _ in ordered), ty=desc
         )
 
     @staticmethod
@@ -1251,7 +1285,10 @@ class Builder:
         if name in ("SDiv", "SMod", "UDiv", "UMod"):
             # HashLink defines division by zero (and the overflowing -1 case): the result is 0 / a * b
             if name in ("UDiv", "UMod"):
-                x, y = a & ((1 << width) - 1), b & ((1 << width) - 1)
+                # HLC casts to unsigned int even for I64; the JIT uses the register width.
+                if width != 32:
+                    return None
+                x, y = a & 0xFFFFFFFF, b & 0xFFFFFFFF
                 if y == 0:
                     return 0
                 return _wrap(x // y if name == "UDiv" else x % y, width)
@@ -1351,7 +1388,7 @@ class Builder:
         elif name == "Bool":
             set_dst(g.pure("int", (dst_desc(), int(df["value"].value)), ty=dst_desc()))
         elif name == "Float":
-            value = _float_literal(df["ptr"].resolve(code).value, self.reg_kind[df["dst"].value])
+            value = _pool_float(df["ptr"].resolve(code).value, self.reg_kind[df["dst"].value])
             set_dst(g.pure("float", (dst_desc(), value), ty=dst_desc()))
         elif name == "String":
             set_dst(g.pure("str", (df["ptr"].resolve(code),), nonnull=True, ty=dst_desc()))
@@ -1365,6 +1402,10 @@ class Builder:
         elif name in ("Incr", "Decr"):
             dst = df["dst"].value
             kind, desc = self.reg_kind[dst], self.reg_desc[dst]
+            # The JIT increments a 32-bit word, not a full I64.
+            if kind != 3:
+                set_dst(g.pure(name, (desc,), self.reg(dst, b), ty=desc))
+                return
             one = g.pure("int", (desc, 1), ty=desc)
             self.put(
                 dst, b, self.arith("Add" if name == "Incr" else "Sub", kind, desc, self.reg(dst, b), one)
@@ -1401,9 +1442,14 @@ class Builder:
             # Boxing gives the same dynamic value whether it is then typed Dyn or Null<T>.
             attrs = (self.reg_desc[src_reg],) if name == "ToDyn" else (self.reg_desc[src_reg], dst_desc())
             src_node = R("src")
-            converted = self.convert_const(
-                name, src_node, self.reg_kind[src_reg], self.reg_kind[df["dst"].value], dst_desc()
-            )
+            if self.strict and name == "ToVirtual":
+                set_dst(self.effect(b, name, attrs, src_node, ty=dst_desc()))
+                return
+            converted = None
+            if g.find(src_node).ty == self.reg_desc[src_reg]:
+                converted = self.convert_const(
+                    name, src_node, self.reg_kind[src_reg], self.reg_kind[df["dst"].value], dst_desc()
+                )
             boxes_value = name == "ToDyn" and self.reg_kind[src_reg] in (1, 2, 3, 4, 5, 6, 7)
             set_dst(
                 converted
@@ -1446,7 +1492,10 @@ class Builder:
         elif name == "Type":
             set_dst(g.pure("type", (self.namer.type_index(df["ty"].value),), nonnull=True, ty=dst_desc()))
         elif name in ("GetType", "GetTID"):
-            set_dst(g.pure(name, (), R("src"), ty=dst_desc()))
+            source = R("src")
+            if name == "GetTID":
+                self.guard(b, source)
+            set_dst(g.pure(name, (), source, ty=dst_desc()))
         elif name == "GetGlobal":
             ref = self.namer.global_(df["global"].value)
             if ref[0] == "str":
@@ -1822,6 +1871,9 @@ class Builder:
                 nodes.append(self.reg(reg, b))
         elif term.kind == "cond":
             nodes.extend(self.reg(r, b) for r in term.regs)
+            if term.pred.startswith("effect:"):
+                # Runtime comparators can mutate memory or enter a handler.
+                self.effect(b, "compare", (term.pred,), *nodes)
         elif term.kind == "switch":
             nodes.append(self.reg(term.regs[0], b))
         self.flush(b)

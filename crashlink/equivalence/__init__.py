@@ -37,8 +37,8 @@ from .names import Namer
 
 __all__ = ["Signature", "Signer", "signature", "equivalent", "Unsupported"]
 
-# Do not compare stored pre-liveness or pre-SCCP digests with this canonical form.
-_VERSION = 2
+# Invalidate signatures that treated runtime comparisons and virtual casts as pure.
+_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -99,9 +99,9 @@ class Signer:
             regs = [t.value for t in func.regs]
             lifted = lift(func.ops, regs, namer)
             built = build(code, func, lifted, namer, self.strict, self.ignore_positions)
+            header = (_VERSION, self.strict, self.ignore_positions, namer.type_index(func.type.value))
             if namer.unstable:
                 raise Unsupported("a reference with no stable name")
-            header = (_VERSION, self.strict, self.ignore_positions, namer.type_index(func.type.value))
             return Signature(digest(built, header))
         except Unsupported as exc:
             return Signature(None, str(exc))

@@ -17,9 +17,12 @@ import itertools
 import shutil
 import subprocess
 from pathlib import Path
+from textwrap import indent
+
 import pytest
 
 from crashlink import Bytecode
+from crashlink.asm import AsmFile
 from crashlink.equivalence import _signer, signature
 from crashlink.equivalence.build import Builder
 from crashlink.equivalence.lift import lift
@@ -197,3 +200,32 @@ def test_a_nullable_value_may_be_null(tmp_path: Path) -> None:
     a = build_hl(tmp_path, "a", f("var n:Box = p > 3 ? null : o; if (n == null) return a(1); return n.v;"))
     b = build_hl(tmp_path, "b", f("var n:Box = p > 3 ? null : o; return n.v;"))
     assert sig(a) != sig(b)
+
+
+def _comparison_signature(cmp: str) -> str:
+    ops = indent(f"{cmp}\nRet reg2", "        ")
+    code = AsmFile(f""".version 5
+.types
+    Dyn
+    I32
+.f@0
+    .returns t@2
+    .args 3
+    .regs t@1 t@1 t@2
+    .ops
+{ops}
+.entrypoint f@0
+""").assemble()
+    result = signature(code, code.functions[0])
+    assert result.digest is not None, result.reason
+    return result.digest
+
+
+def test_a_dynamic_comparison_is_observable_even_with_no_branch() -> None:
+    # A custom __compare can mutate state even when both paths return the same value.
+    assert _comparison_signature("JEq reg0, reg1, 0") != _comparison_signature("Nop")
+
+
+def test_a_dynamic_comparator_observes_operand_order() -> None:
+    # Dispatch goes through the first operand: it need not call the same function when swapped.
+    assert _comparison_signature("JEq reg0, reg1, 0") != _comparison_signature("JEq reg1, reg0, 0")

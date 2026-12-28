@@ -42,6 +42,26 @@ _DEFAULT = """
 """
 
 
+def test_runtime_comparison_preserves_operand_order_and_effects() -> None:
+    regs = "t@3 t@3 t@1"
+    end = "Int reg2, 0\nRet reg2"
+    first = _sig("JEq reg0, reg1, 0\n" + end, regs, 2)
+    assert first != _sig("JEq reg1, reg0, 0\n" + end, regs, 2)
+    assert first != _sig(end, regs, 2)
+
+
+def test_reading_a_type_id_requires_a_non_null_type() -> None:
+    args = ("t@5 t@1", 1, "", "    Type")
+    end = "Int reg1, 0\nRet reg1"
+    assert _sig("GetTID reg1, reg0\n" + end, *args) != _sig(end, *args)
+
+
+def test_i64_increment_is_not_full_width_addition() -> None:
+    args = ("t@5 t@5 t@6 t@1", 1, "", "    I64\n    F64")
+    end = "\nToSFloat reg2, reg0\nToInt reg3, reg2\nRet reg3"
+    assert _sig("Incr reg0" + end, *args) != _sig("Int reg1, 1\nAdd reg0, reg0, reg1" + end, *args)
+
+
 def test_f32_literals_round_before_arithmetic() -> None:
     ops = """
         Float reg0, 16777217.0

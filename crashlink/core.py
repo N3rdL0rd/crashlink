@@ -2187,6 +2187,8 @@ class Bytecode(Serialisable):
         self._callers_map = None
         self.__dict__.pop("_string_alloc", None)
         self.__dict__.pop("_signers", None)
+        # Whether a string global is immutable depends on all SetGlobal sites.
+        self.__dict__.pop("_equiv_names", None)
         self.__dict__.pop("_chain_defaults", None)
         # The decompiler's global -> enum-constructor map is traced out of the
         # static initializers' opcodes, so mutating functions invalidates it too.
@@ -2246,6 +2248,7 @@ class Bytecode(Serialisable):
         self._field_owner_map = None
         self.__dict__.pop("_type_names", None)
         self.__dict__.pop("_subclass_memo", None)
+        self.__dict__.pop("_equiv_names", None)
         self._declared_methods.clear()
         self.__dict__.pop("_overridden_methods", None)
         self.__dict__.pop("_string_alloc", None)
@@ -2263,7 +2266,9 @@ class Bytecode(Serialisable):
                     proto_map[proto.findex.value] = proto
                     proto_owner_map[proto.findex.value] = definition
                 fields = definition.resolve_fields(self)
-                for binding in definition.bindings:
+                # Some readers store bindings in an unordered map. Pick the highest
+                # flattened slot for aliases, regardless of serialization order.
+                for binding in sorted(definition.bindings, key=lambda b: b.field.value):
                     field_map[binding.findex.value] = fields[binding.field.value]
                     field_owner_map[binding.findex.value] = definition
         self._proto_map = proto_map

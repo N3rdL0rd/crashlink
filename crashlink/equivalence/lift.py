@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from ..core import Opcode
+from ..core import Obj, Opcode
 from ..opcodes import opcodes as OPCODE_SCHEMA
 from .names import Namer, is_int_like
 
@@ -161,6 +161,21 @@ def _normalise_cond(op: Opcode, namer: Namer, regs: List[int]) -> Tuple[str, Tup
     return table[name]
 
 
+def _comparison_has_effect(namer: Namer, a: int, b: int) -> bool:
+    """Comparisons can dispatch to user code or dereference a nullable Type."""
+    if namer.kind_of(a) in (9, 10, 13) or namer.kind_of(b) in (9, 10):
+        return True
+    code = namer.code
+    while a >= 0:
+        obj = code.types[a].definition
+        if not isinstance(obj, Obj):
+            return False
+        if any(p.name.resolve(code) == "__compare" for p in obj.protos):
+            return True
+        a = obj.super.value
+    return False
+
+
 def _int_value(value: int, kind: int) -> int:
     """An int constant as its register holds it (signed for I32/I64, masked for U8/U16)."""
     width = {3: 32, 4: 64}.get(kind)
@@ -213,9 +228,23 @@ def _facts(
             facts[dst] = int(op.df["value"].value)
         elif name == "Int":
             facts[dst] = _int_value(int(op.df["ptr"].resolve(code).value), kind_of(dst))  # type: ignore[attr-defined]
-        elif name == "Mov" and op.df["src"].value in facts and op.df["src"].value not in address_taken:
-            facts[dst] = facts[op.df["src"].value]
+        elif name == "Mov":
+            src = op.df["src"].value
+            if src in facts and src not in address_taken and kind_of(src) == kind_of(dst):
+                facts[dst] = facts[src]
     return facts
+
+
+def _order_bits(pred: str, operands: Tuple[int, ...], kind_of: Callable[[int], int]) -> int:
+    if len(operands) != 2:
+        return 0
+    a, b = (kind_of(r) for r in operands)
+    if pred in ("slt", "ult") and a == b == 3:
+        return 32
+    if pred == "slt" and a == b == 4:
+        return 64
+    # JIT narrow signed comparisons and I64 unsigned comparisons disagree with the C backend.
+    return 0
 
 
 def _decide(
@@ -245,8 +274,8 @@ PURE_OPS = frozenset(
     {
         "Mov", "Int", "Float", "Bool", "Bytes", "String", "Null", "Neg", "Not", "Incr", "Decr",
         "Add", "Sub", "Mul", "SDiv", "UDiv", "SMod", "UMod", "Shl", "SShr", "UShr", "And", "Or", "Xor",
-        "StaticClosure", "InstanceClosure", "GetGlobal", "Type", "GetType", "GetTID",
-        "ToDyn", "ToSFloat", "ToUFloat", "ToInt", "ToVirtual", "UnsafeCast",
+        "StaticClosure", "InstanceClosure", "GetGlobal", "Type", "GetType",
+        "ToDyn", "ToSFloat", "ToUFloat", "ToInt", "UnsafeCast",
     }
 )  # fmt: skip
 """Opcodes whose only effect is the register they write."""
@@ -325,6 +354,10 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
     pending_cond: Dict[int, Tuple[str, Tuple[int, ...], bool, int, int]] = {}
     decided: Dict[int, Optional[bool]] = {}
     address_taken = {op.df["src"].value for op in ops if op.op == "Ref"}
+
+    def kind_of(reg: int) -> int:
+        return namer.kind_of(regs[reg])
+
     for n, start in enumerate(starts):
         end = starts[n + 1] if n + 1 < len(starts) else count
         block = Block(start)
@@ -354,15 +387,18 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             fall = last_index + 1
             if name in CONDITIONALS:
                 pred, operands, negated = _normalise_cond(last, namer, regs)
-                facts = _facts(block.ops, namer.code, address_taken, lambda reg: namer.kind_of(regs[reg]))
-                if pred == "eq" and "null" in (facts.get(operands[0]), facts.get(operands[1])):
-                    # `x == null` is a test for null, however it was written.
-                    other = operands[1] if facts.get(operands[0]) == "null" else operands[0]
-                    pred, operands = "null", (other,)
+                facts = _facts(block.ops, namer.code, address_taken, kind_of)
+                if len(operands) == 2:
+                    a, b = last.df["a"].value, last.df["b"].value
+                    if pred == "eq" and kind_of(a) != 13 and "null" in (facts.get(a), facts.get(b)):
+                        # Equality with null short-circuits callbacks, but Type equality
+                        # can dereference either operand in hl_same_type.
+                        other = b if facts.get(a) == "null" else a
+                        pred, operands = "null", (other,)
+                    elif _comparison_has_effect(namer, regs[a], regs[b]):
+                        pred, operands, negated = f"effect:{name}", (a, b), False
                 pending_cond[start] = (pred, operands, negated, target, fall)
-                decided[start] = _decide(
-                    pred, operands, negated, facts, {3: 32, 4: 64}.get(namer.kind_of(regs[operands[0]]), 0)
-                )
+                decided[start] = _decide(pred, operands, negated, facts, _order_bits(pred, operands, kind_of))
                 block.term = Term("cond")
             elif name == "JAlways":
                 block.term = Term("jump", succs=(target,))
@@ -420,7 +456,7 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
         succs = successors(start)
         if block.term.kind == "cond":
             pred, operands, _negated, _target, _fall = pending_cond[start]
-            if succs[0] == succs[1]:
+            if succs[0] == succs[1] and not pred.startswith("effect:"):
                 block.term = Term("jump", succs=(succs[0],))
             else:
                 block.term = Term("cond", regs=operands, pred=pred, negated=False, succs=succs)
@@ -527,8 +563,8 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             term = block.term
             if term.kind != "cond":
                 continue
-            facts = _facts(block.ops, namer.code, address_taken, lambda reg: namer.kind_of(regs[reg]))
-            bits = {3: 32, 4: 64}.get(namer.kind_of(regs[term.regs[0]]), 0)
+            facts = _facts(block.ops, namer.code, address_taken, kind_of)
+            bits = _order_bits(term.pred, term.regs, kind_of)
             taken = _decide(term.pred, term.regs, False, facts, bits)
             if taken is not None:
                 block.term = Term("jump", succs=(term.succs[0] if taken else term.succs[1],))
@@ -577,6 +613,7 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
             if (
                 cb.ends_trap
                 or cterm.kind != "cond"
+                or cterm.pred.startswith("effect:")
                 or len(cterm.succs) != 2
                 or cterm.succs[0] == cterm.succs[1]
             ):

@@ -11,25 +11,32 @@ numbers things the same way, which keeps the comparison sound.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple
+import struct
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from ..core import (
     Abstract,
     Bytecode,
+    Bytes,
     Enum,
+    F32,
+    F64,
     Fun,
     Function,
+    I32,
+    I64,
     Native,
     Null,
     Obj,
     Packed,
     Ref,
     Type,
+    U8,
+    U16,
     Virtual,
 )
-
-if TYPE_CHECKING:
-    pass
 
 # Kinds whose values are integers of some width, as opposed to floats, objects or dynamic values.
 INT_KINDS = frozenset({1, 2, 3, 4, 7})  # U8 U16 I32 I64 Bool
@@ -56,6 +63,25 @@ def _public_spelling(name: str) -> str:
         del parts[-2]
         return ".".join(parts)
     return name
+
+
+def _slot_name(name: str, owner: str, occurrence: int) -> str:
+    return f"{owner}::{name}#{occurrence}"
+
+
+def _disambiguate(slots: Dict[int, Tuple[str, str, int]]) -> Dict[int, str]:
+    counts = Counter(name for name, _, _ in slots.values())
+    return {
+        slot: _slot_name(name, owner, occurrence) if counts[name] > 1 else name
+        for slot, (name, owner, occurrence) in slots.items()
+    }
+
+
+@dataclass
+class _ImageNames:
+    fields: Dict[int, Dict[int, str]] = field(default_factory=dict)
+    methods: Dict[int, Dict[int, str]] = field(default_factory=dict)
+    globals: Optional[Dict[int, Tuple[str, ...]]] = None
 
 
 class Namer:
@@ -179,7 +205,8 @@ class Namer:
             return f"Packed({self.type_index(defn.inner.value)})"
         if isinstance(defn, Virtual):
             # Traverse in name order, not table order, before assigning labels.
-            fields = sorted((f.name.resolve(code), f.type.value) for f in defn.fields)
+            # Same-named fields retain their relative slot order.
+            fields = sorted(((f.name.resolve(code), f.type.value) for f in defn.fields), key=lambda f: f[0])
             return "virt{" + ",".join(f"{name}:{self.type_index(i)}" for name, i in fields) + "}"
         return Type.TYPEDEFS[kind].__name__
 
@@ -197,15 +224,103 @@ class Namer:
             return ("fn?", str(findex))
         if isinstance(target, Native):
             return ("native", code.full_func_name(target))
-        name = code.full_func_name(target)
-        owner, dot, meth = name.rpartition(".")
-        if owner:
-            name = self.canonical_type(owner) + dot + meth
-        # `__anon_N` is what decompiled output calls a lifted closure; the original has no name for it,
-        # so a closure is always identified by what it does.
-        if name != "<none>" and not name.rsplit(".", 1)[-1].startswith("__anon_"):
-            return ("fn", name)
-        return ("anon", self._function_digest(target))
+        proto = code.get_proto_map().get(findex)
+        if proto is not None:
+            owners = code._proto_owner_map
+        else:
+            if findex not in code.get_field_map():
+                return ("anon", self._function_digest(target))
+            owners = code._field_owner_map
+        obj = owners.get(findex) if owners is not None else None
+        if obj is None:
+            return ("anon", self._function_digest(target))
+        fields = obj.resolve_fields(code) if obj.bindings else []
+        binding = None
+        if proto is not None:
+            meth = proto.name.resolve(code)
+        else:
+            # Use flattened slot order for aliases so the name does not depend
+            # on serialized binding order, which not every reader preserves.
+            binding = max((b for b in obj.bindings if b.findex.value == findex), key=lambda b: b.field.value)
+            meth = fields[binding.field.value].name.resolve(code)
+        if meth.rsplit(".", 1)[-1].startswith("__anon_"):
+            return ("anon", self._function_digest(target))
+        owner = self.canonical_type(obj.name.resolve(code))
+        protos = [p for p in obj.protos if p.name.resolve(code) == meth]
+        bindings = [b for b in obj.bindings if fields[b.field.value].name.resolve(code) == meth]
+        if len(protos) + len(bindings) > 1:
+            if proto is not None:
+                occurrence = next(i for i, p in enumerate(protos) if p is proto)
+                return ("fn", _slot_name(meth, owner + ":proto", occurrence))
+            if binding is not None:
+                occurrence = sum(b.field.value < binding.field.value for b in bindings)
+                return ("fn", _slot_name(meth, owner + ":binding", occurrence))
+        return ("fn", f"{owner}.{meth}")
+
+    def _image_names(self) -> _ImageNames:
+        index = self.code.__dict__.get("_equiv_names")
+        if index is None:
+            index = self.code.__dict__.setdefault("_equiv_names", _ImageNames())
+        return index
+
+    def _ancestors(self, defn: Obj) -> List[Obj]:
+        out: List[Obj] = []
+        seen = set()
+        current = defn
+        while id(current) not in seen:
+            out.append(current)
+            seen.add(id(current))
+            if current.super.value < 0:
+                return out
+            parent = current.super.resolve(self.code).definition
+            if not isinstance(parent, Obj):
+                break
+            current = parent
+        raise ValueError("Invalid class hierarchy")
+
+    def _field_names(self, defn: Obj | Virtual) -> Dict[int, str]:
+        cache = self._image_names().fields
+        cached = cache.get(id(defn))
+        if cached is not None:
+            return cached
+        owners = (
+            [
+                (self.canonical_type(obj.name.resolve(self.code)), obj.fields)
+                for obj in reversed(self._ancestors(defn))
+            ]
+            if isinstance(defn, Obj)
+            else [("virtual", defn.fields)]
+        )
+        slots: Dict[int, Tuple[str, str, int]] = {}
+        for owner, fields in owners:
+            local: Counter[str] = Counter()
+            for member in fields:
+                name = member.name.resolve(self.code)
+                slots[len(slots)] = (name, owner, local[name])
+                local[name] += 1
+        out = _disambiguate(slots)
+        cache[id(defn)] = out
+        return out
+
+    def _method_names(self, defn: Obj) -> Dict[int, str]:
+        cache = self._image_names().methods
+        cached = cache.get(id(defn))
+        if cached is not None:
+            return cached
+        slots: Dict[int, Tuple[str, str, int]] = {}
+        for obj in self._ancestors(defn):
+            owner = self.canonical_type(obj.name.resolve(self.code))
+            local: Counter[str] = Counter()
+            for proto in obj.protos:
+                slot = proto.pindex.value
+                if slot < 0:
+                    continue
+                name = proto.name.resolve(self.code)
+                slots.setdefault(slot, (name, owner, local[name]))
+                local[name] += 1
+        out = _disambiguate(slots)
+        cache[id(defn)] = out
+        return out
 
     def _subclasses(self, defn: Obj) -> List[Obj]:
         """Every class below `defn` in the image."""
@@ -226,8 +341,12 @@ class Namer:
         if out is None:
             out = []
             stack = list(self._children.get(self._index_of.get(key, -1), []))
+            seen = {key}
             while stack:
                 sub = stack.pop()
+                if id(sub) in seen:
+                    continue
+                seen.add(id(sub))
                 out.append(sub)
                 stack.extend(self._children.get(self._index_of.get(id(sub), -1), []))
             memo[key] = out
@@ -239,7 +358,7 @@ class Namer:
         defn = obj_type.definition
         if not isinstance(defn, Obj):
             return None
-        proto = self.code.proto_by_pindex(defn, field)
+        proto = self.code.proto_by_pindex(defn, field) if field >= 0 else None
         if proto is None:
             return None
         for sub in self._subclasses(defn):
@@ -252,7 +371,7 @@ class Namer:
         """Every findex a method call on `obj_type` could run: the proto resolved on
         `obj_type` itself and on every class below it. Empty for non-object receivers."""
         defn = obj_type.definition
-        if not isinstance(defn, Obj):
+        if not isinstance(defn, Obj) or field < 0:
             return []
         out: List[int] = []
         seen = set()
@@ -268,12 +387,13 @@ class Namer:
     def method(self, obj_type: Type, field: int) -> str:
         """The name a CallMethod/CallThis `field` operand addresses on a receiver of `obj_type`."""
         defn = obj_type.definition
-        if isinstance(defn, Obj):
-            proto = self.code.proto_by_pindex(defn, field)
-            if proto is not None:
-                return proto.name.resolve(self.code)
-        elif isinstance(defn, Virtual) and field < len(defn.fields):
-            return defn.fields[field].name.resolve(self.code)
+        try:
+            if isinstance(defn, Obj):
+                return self._method_names(defn)[field]
+            if isinstance(defn, Virtual):
+                return self._field_names(defn)[field]
+        except (KeyError, IndexError, ValueError):
+            pass
         self.unstable = True
         return f"field{field}"
 
@@ -281,49 +401,173 @@ class Namer:
         defn = obj_type.definition
         if isinstance(defn, (Obj, Virtual)):
             try:
-                return defn.resolve_fields(self.code)[field].name.resolve(self.code)
-            except (IndexError, ValueError):
+                return self._field_names(defn)[field]
+            except (KeyError, IndexError, ValueError):
                 pass
         self.unstable = True
         return f"field{field}"
 
     # -- globals ------------------------------------------------------------------------------
 
-    def global_(self, gindex: int) -> Tuple[str, ...]:
-        """A global: a string constant by its text, a constant object by its contents, a class or
-        enum holder by its type (each type has one)."""
+    def _enum_globals(self) -> Dict[int, Tuple[str, ...]]:
+        """Identify singleton constants by their __evalues__ loads, never by global order."""
         code = self.code
-        desc = self.type_index(code.global_types[gindex].value)
-        initial = code.initialized_globals.get(gindex)
-        defn = code.global_types[gindex].resolve(code).definition
-        if initial is not None:
-            if isinstance(defn, Obj) and defn.name.resolve(code) == "String":
-                try:
-                    return ("str", code.const_str(gindex))
-                except (ValueError, TypeError):
-                    pass
+        entry = code.get_findex_map().get(code.entrypoint.value)
+        if not isinstance(entry, Function) or any(
+            op.op is None or op.op.startswith("J") or op.op in ("Switch", "Trap") for op in entry.ops
+        ):
+            return {}
+        ops = entry.ops
+        out = {}
+        for i, op in enumerate(ops):
+            if op.op != "Call2" or i < 2 or i + 1 >= len(ops):
+                continue
+            a, b, load = ops[i - 2], ops[i - 1], ops[i + 1]
+            if a.op != "Type" or b.op != "Type" or load.op != "Field":
+                continue
+            ty = b.df["ty"].value
+            enum = code.types[ty].definition
+            if not isinstance(enum, Enum):
+                continue
+            if (
+                a.df["dst"].value == b.df["dst"].value
+                or a.df["dst"].value != op.df["arg0"].value
+                or b.df["dst"].value != op.df["arg1"].value
+                or load.df["obj"].value != op.df["dst"].value
+                or code.full_func_name(op.df["fun"].resolve(code)) != "$Type.initEnum"
+            ):
+                continue
+            owner = entry.regs[load.df["obj"].value].resolve(code).definition
+            if (
+                not isinstance(owner, Obj)
+                or self._field_names(owner).get(load.df["field"].value) != "__evalues__"
+            ):
+                continue
+            desc = self.type_index(ty)
+            if desc == "enum:__ClosureCtx":
+                continue
+            array = load.df["dst"].value
+            for j in range(i + 2, len(ops) - 3, 4):
+                index, read, cast, store = ops[j : j + 4]
+                if (index.op, read.op, cast.op, store.op) != ("Int", "GetArray", "SafeCast", "SetGlobal"):
+                    break
+                g = store.df["global"].value
+                if (
+                    read.df["array"].value != array
+                    or index.df["dst"].value == array
+                    or index.df["dst"].value != read.df["index"].value
+                    or read.df["dst"].value != cast.df["src"].value
+                    or cast.df["dst"].value != store.df["src"].value
+                    or entry.regs[cast.df["dst"].value].value != ty
+                    or code.global_types[g].value != ty
+                ):
+                    break
+                tag = index.df["ptr"].resolve(code).value
+                if not 0 <= tag < len(enum.constructs):
+                    break
+                ctor = enum.constructs[tag]
+                if not ctor.params:
+                    out[g] = ("enum", desc, str(tag), ctor.name.resolve(code))
+                if array in (read.df["dst"].value, cast.df["dst"].value):
+                    break
+        return out
+
+    def _global_names(self) -> Dict[int, Tuple[str, ...]]:
+        code = self.code
+        holders: Dict[int, List[str]] = {}
+        for i, typ in enumerate(code.types):
+            defn = typ.definition
+            if isinstance(defn, (Obj, Enum)) and 0 < defn._global.value <= len(code.global_types):
+                owner = self.type_index(i)
+                if owner != "enum:__ClosureCtx":
+                    holders.setdefault(defn._global.value - 1, []).append(owner)
+
+        constants = {const._global.value: const for const in code.constants}
+        definitions = Counter(const._global.value for const in code.constants)
+        enums = self._enum_globals()
+        writes = Counter(
+            op.df["global"].value for fn in code.functions for op in fn.ops if op.op == "SetGlobal"
+        )
+        candidates: Dict[int, Tuple[str, ...]] = {}
+        for gindex, ref in enumerate(code.global_types):
+            owners = sorted(holders.get(gindex, ()))
+            const = constants.get(gindex)
+            if const is None:
+                if owners and gindex not in code.initialized_globals:
+                    candidates[gindex] = ("global", self.type_index(ref.value), *owners)
+                elif not owners and writes[gindex] == 1 and gindex in enums:
+                    candidates[gindex] = enums[gindex]
+                continue
+            if definitions[gindex] != 1:
+                continue
+            obj = ref.resolve(code).definition
+            if not isinstance(obj, Obj):
+                continue
             try:
-                items = sorted((str(k), _plain(v)) for k, v in initial.items())
-                return ("const", desc, repr(items))
-            except _Unplain:
-                pass
-        elif isinstance(defn, (Obj, Enum)):
-            return ("global", desc)
+                slots = self._field_names(obj)
+                fields = obj.resolve_fields(code)
+                if len(fields) != len(const.fields):
+                    continue
+                items = []
+                for i, (definition, raw) in enumerate(zip(fields, const.fields)):
+                    typ = definition.type.resolve(code).definition
+                    if raw.value < 0:
+                        break
+                    if isinstance(typ, (I32, U8, U16, I64)):
+                        value: object = code.ints[raw.value].value
+                    elif isinstance(typ, (F32, F64)):
+                        value = struct.pack(">d", code.floats[raw.value].value).hex()
+                    elif isinstance(typ, Bytes):
+                        value = code.strings.value[raw.value]
+                    else:
+                        break
+                    items.append((slots[i], type(typ).__name__, value))
+                else:
+                    if (
+                        obj.name.resolve(code) == "String"
+                        and len(items) == 2
+                        and items[0][:2] == ("bytes", "Bytes")
+                        and items[1][:2] == ("length", "I32")
+                        and isinstance(text := items[0][2], str)
+                        and items[1][2]
+                        == (
+                            len(text)
+                            if text.isascii()
+                            else len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+                        )
+                    ):
+                        candidates[gindex] = ("str", text)
+                    else:
+                        candidates[gindex] = (
+                            "const",
+                            self.type_index(ref.value),
+                            repr(sorted(items)),
+                            *owners,
+                        )
+            except (IndexError, ValueError):
+                continue
+
+        # Identical initial values are not an identity for distinct global cells.
+        counts = Counter(candidates.values())
+        # String tokens bypass the memory chain, so the cell must be immutable.
+        return {
+            index: token
+            for index, token in candidates.items()
+            if counts[token] == 1 and not (token[0] == "str" and writes[index])
+        }
+
+    def global_(self, gindex: int) -> Tuple[str, ...]:
+        """Name a global by its unique holder or a supported constant initializer."""
+        index = self._image_names()
+        if index.globals is None:
+            index.globals = self._global_names()
+        name = index.globals.get(gindex)
+        if name is not None:
+            return name
         self.unstable = True
+        types = self.code.global_types
+        desc = self.type_index(types[gindex].value) if 0 <= gindex < len(types) else "?"
         return ("global?", desc, str(gindex))
-
-
-class _Unplain(Exception):
-    pass
-
-
-def _plain(value: object) -> object:
-    if value is None or isinstance(value, (bool, int, float, str, bytes)):
-        return value
-    inner = getattr(value, "value", None)
-    if isinstance(inner, (bool, int, float, str, bytes)):
-        return inner
-    raise _Unplain
 
 
 def reg_kind(namer: Namer, func: Function, reg: int) -> int:

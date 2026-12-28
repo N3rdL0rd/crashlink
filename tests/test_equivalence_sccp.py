@@ -1,11 +1,14 @@
 """Small bytecode graphs that source-level optimizers would fold away."""
 
+from types import SimpleNamespace
+
 from crashlink import core as hl
 from crashlink.equivalence import Signer, signature
 from crashlink.equivalence.build import Built, Graph
 from crashlink.equivalence.digest import digest, render
-from crashlink.equivalence.lift import Block, Lifted
+from crashlink.equivalence.lift import Block, Lifted, Term
 from crashlink.equivalence.names import Namer
+from crashlink.equivalence.sccp import canonicalise
 
 
 def _type(code, kind, definition):
@@ -120,6 +123,81 @@ def test_unsigned_byte_arithmetic_does_not_sign_extend():
         return _sign(code, [u8, u8, 1], ops)
 
     assert sign(1) != sign(2)
+
+
+def test_narrow_signed_comparison_keeps_both_outcomes():
+    def sign(on_true):
+        code = hl.Bytecode.create_empty()
+        u8 = _type(code, 1, hl.U8())
+        ops = [
+            _int(code, 0, 255),
+            _int(code, 1, 1),
+            hl.Opcode("JSLt", {"a": hl.Reg(0), "b": hl.Reg(1), "offset": hl.VarInt(2)}),
+            _int(code, 2, 0),
+            hl.Opcode("Ret", {"ret": hl.Reg(2)}),
+            _int(code, 2, on_true),
+            hl.Opcode("Ret", {"ret": hl.Reg(2)}),
+        ]
+        return _sign(code, [u8, u8, 1], ops)
+
+    # CMP8 sees 0xff as negative; treating the byte as 255 would hide this arm.
+    assert sign(1) != sign(2)
+
+
+def test_i64_unsigned_comparison_keeps_backend_dependent_arm():
+    def sign(on_true):
+        code = hl.Bytecode.create_empty()
+        i64 = _type(code, 4, hl.I64())
+        ops = [
+            _int(code, 0, 1),
+            _int(code, 1, 32),
+            hl.Opcode("Shl", {"dst": hl.Reg(2), "a": hl.Reg(0), "b": hl.Reg(1)}),
+            hl.Opcode("JULt", {"a": hl.Reg(2), "b": hl.Reg(0), "offset": hl.VarInt(2)}),
+            _int(code, 3, 0),
+            hl.Opcode("Ret", {"ret": hl.Reg(3)}),
+            _int(code, 3, on_true),
+            hl.Opcode("Ret", {"ret": hl.Reg(3)}),
+        ]
+        return _sign(code, [i64, 1, i64, 1], ops)
+
+    # hl2c truncates 1 << 32 to zero, while the JIT compares all 64 bits.
+    assert sign(1) != sign(2)
+
+
+def test_forwarded_comparison_keeps_its_memory_effect():
+    def sign(forward):
+        graph = Graph()
+        entry = graph.pure("entrymem", ())
+        a = graph.pure("param", (0, "Dyn"), ty="Dyn")
+        b = graph.pure("param", (1, "Dyn"), ty="Dyn")
+        compare = graph.effect("compare", ("effect:JEq",), entry, a, b)
+        zero = graph.pure("int", ("I32", 0), ty="I32")
+        one = graph.pure("int", ("I32", 1), ty="I32")
+        offset = int(forward)
+        blocks = [
+            Block(offset, term=Term("cond", (0, 1), "effect:JEq", succs=(offset + 1, offset + 2))),
+            Block(offset + 1, term=Term("ret", (2,))),
+            Block(offset + 2, term=Term("ret", (2,))),
+        ]
+        preds = [[] if not forward else [0], [offset], [offset]]
+        exit_mem = [compare, compare, compare]
+        term_nodes = [[a, b], [zero], [one]]
+        if forward:
+            blocks.insert(0, Block(0, term=Term("jump", succs=(1,))))
+            preds.insert(0, [])
+            exit_mem.insert(0, entry)
+            term_nodes.insert(0, [])
+        lifted = Lifted(blocks, preds)
+        state = SimpleNamespace(
+            lifted=lifted, g=graph, preds=[[-1], *preds[1:]], exit_mem=exit_mem, term_nodes=term_nodes
+        )
+        canonicalise(state)
+        built = Built(graph, lifted)
+        built.exit_mem = state.exit_mem
+        built.term_nodes = state.term_nodes
+        return digest(built, ())
+
+    assert sign(True) == sign(False)
 
 
 def _object(code, name, parent=-1):
