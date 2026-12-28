@@ -1,6 +1,58 @@
 from crashlink.pseudo.paired.layout_values import recover
 
 
+def test_reuse_of_a_lookup_key_across_scopes_preserves_existing_destinations():
+    def site(name, key):
+        return f'''        {name} = (cast Data.gui.byId.get("{key}") : Entry).v0;
+        if ({name} == null) {{
+            throw "missing " + "{key}";
+        }}
+'''
+
+    source = (
+        "function read(a: Bool) {\n    var value: Null<Float>;\n    if (a) {\n"
+        + site("value", "left")
+        + "    } else {\n"
+        + site("value", "right")
+        + "    }\n}"
+    )
+    load = ["GetGlobal. r0. global[$Data]", *["Field. r0. r0. 1", "NullCheck. r0"] * 2]
+    key = ["GetGlobal. r1. global[String]"]
+    read = [
+        "Call2. r2. haxe.ds.StringMap.get. r0. r1",
+        "ToVirtual. r3. r2",
+        "NullCheck. r3",
+        "Field. r4. r3. 0",
+    ]
+    message = ["GetGlobal. r5. global[String]"]
+    original = (
+        key
+        + load
+        + read
+        + ["JNotNull. r4. 3"]
+        + message
+        + ["Call2. r6. $String.__add__. r5. r1", "Throw. r6"]
+    )
+    rebuilt = (
+        load
+        + key
+        + read
+        + ["JNotNull. r4. 4"]
+        + message
+        + [
+            "GetGlobal. r7. global[String]",
+            "Call2. r6. $String.__add__. r5. r7",
+            "Throw. r6",
+        ]
+    )
+    result = recover(source, original * 2, rebuilt * 2)
+    assert result.startswith("function read(a: Bool) {\n    var layoutKey: String;\n")
+    for literal in ("left", "right"):
+        assert f'layoutKey = "{literal}";\n        value = (cast Data.gui.byId.get(layoutKey)' in result
+    assert result.count('throw "missing " + layoutKey;') == 2
+    assert recover(source, original, rebuilt * 2) == source
+
+
 def test_scale_division_is_evaluated_before_setter_receiver_check():
     source = """    var zoom: Float = this.get_pixelScale();
     panel.set_height(Std.int((content + padding) / zoom + 2.0));"""

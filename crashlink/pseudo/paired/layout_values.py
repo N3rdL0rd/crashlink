@@ -74,7 +74,7 @@ _EARLY_SIZE = re.compile(
 )
 
 _KEY = re.compile(
-    rf"(?m)^{_PAD}var (?P<var>{_ID}): Null<Float> = "
+    rf"(?m)^{_PAD}(?P<lhs>(?P<decl>var )?(?P<var>{_ID})(?(decl): Null<Float>) = )"
     r'(?P<get>\(cast (?:[\w.]+\.)?Data\.gui\.byId\.get\()(?P<key>"(?:[^"\\\n]|\\.)*")'
     r"(?P<cast>\) [^\n]+\.v0;)\n(?P=pad)if \((?P=var) == null\) \{\n"
     r'(?P=pad)    throw (?P<message>"(?:[^"\\\n]|\\.)*" \+ )(?P=key);'
@@ -389,11 +389,20 @@ def recover(src: str, orig: Sequence[str], rebuilt: Sequence[str], pseudo: str =
             (m.start(), m.end(), f"{p}var {temp}: Float = {scaled};\n{p}{m['setter']}(Std.int({temp}));")
         )
 
-    for m in _shared_sites(src, _KEY, _THROW_KEY, _SPLIT_KEY, original, recompiled, lambda _: None):
+    lookups = _shared_sites(src, _KEY, _THROW_KEY, _SPLIT_KEY, original, recompiled, lambda _: None)
+    shared = None
+    if len(lookups) > 1 and len({m["key"] for m in _THROW_KEY.finditer(original)}) == 1:
+        # Independent declarations can allocate different registers in sibling branches.
+        header = re.match(r"^( *)(?:\w+ +)*function \w+\([^\n]*\{\n", src)
+        if header:
+            shared = fresh("layoutKey")
+            edits.append((header.end(), header.end(), f"{header[1]}    var {shared}: String;\n"))
+    for m in lookups:
         # The original keeps the lookup key live through the exceptional edge.
-        p, key, var = m["pad"], fresh("layoutKey"), m["var"]
+        p, key, var = m["pad"], shared or fresh("layoutKey"), m["var"]
+        binding = key if shared else f"var {key}: String"
         text = (
-            f"{p}var {key}: String = {m['key']};\n{p}var {var}: Null<Float> = {m['get']}{key}{m['cast']}\n"
+            f"{p}{binding} = {m['key']};\n{p}{m['lhs']}{m['get']}{key}{m['cast']}\n"
             f"{p}if ({var} == null) {{\n{p}    throw {m['message']}{key};"
         )
         edits.append((m.start(), m.end(), text))
