@@ -162,6 +162,50 @@ def test_phi_does_not_recover_a_constant_overwritten_by_arithmetic() -> None:
     assert caller("Ref reg3, reg2") != caller("Null reg3")
 
 
+def test_pre_address_temporary_is_private_until_first_ref() -> None:
+    def run(before: int, passed: int, after: int) -> str:
+        return _sig(
+            f"""
+            Int reg0, {before}
+            Null reg1
+            Call1 reg2, f@1, reg1
+            Int reg0, {passed}
+            Ref reg1, reg0
+            Call1 reg2, f@1, reg1
+            Int reg0, {after}
+            Call1 reg2, f@1, reg1
+            Ret reg2
+            """,
+            "t@1 t@2 t@1",
+            functions=_DEFAULT + "        Ret reg1\n",
+        )
+
+    original = run(1, 8, 9)
+    assert original == run(2, 8, 9)
+    assert original != run(1, 3, 9)
+    assert original != run(1, 8, 4)
+
+
+def test_effectful_equality_can_invert_edges_but_not_arguments() -> None:
+    def run(condition: str, on_false: int, on_true: int) -> str:
+        return _sig(
+            f"""
+            {condition}, 2
+            Int reg2, {on_false}
+            Ret reg2
+            Int reg2, {on_true}
+            Ret reg2
+            """,
+            "t@3 t@3 t@1",
+            2,
+        )
+
+    original = run("JEq reg0, reg1", 0, 1)
+    assert original == run("JNotEq reg0, reg1", 1, 0)
+    assert original != run("JNotEq reg0, reg1", 0, 1)
+    assert original != run("JNotEq reg1, reg0", 1, 0)
+
+
 def test_a_call_can_write_through_its_ref() -> None:
     callee = """
 .f@1

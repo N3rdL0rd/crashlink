@@ -396,7 +396,10 @@ def lift(func_ops: List[Opcode], regs: List[int], namer: Namer) -> Lifted:
                         other = b if facts.get(a) == "null" else a
                         pred, operands = "null", (other,)
                     elif _comparison_has_effect(namer, regs[a], regs[b]):
-                        pred, operands, negated = f"effect:{name}", (a, b), False
+                        # Equality and inequality run the same comparison with
+                        # the same argument order. Only the taken edge differs.
+                        pred = "effect:JEq" if name == "JNotEq" else f"effect:{name}"
+                        operands, negated = (a, b), name == "JNotEq"
                 pending_cond[start] = (pred, operands, negated, target, fall)
                 decided[start] = _decide(pred, operands, negated, facts, _order_bits(pred, operands, kind_of))
                 block.term = Term("cond")

@@ -371,6 +371,7 @@ class Builder:
         self.cells: Dict[int, int] = {}
         self.pending: Dict[int, _Pending] = {}
         self.cell_pending: Dict[int, Node] = {}
+        self.addressed: Set[int] = set()
         self.live_out = liveness(lifted)[1]
         self.exit_mem: List[Optional[Node]] = [None] * self.nblocks
         self.term_nodes: List[List[Node]] = [[] for _ in range(self.nblocks)]
@@ -606,7 +607,7 @@ class Builder:
             # A reference to a register cannot outlive the function (it points into the stack), so a
             # value left in one as the function returns is never seen.
             if not leaves and (
-                b in self.enclosing or r in self.live_out[b] or self.cells[r] in self.ref_reach[b]
+                self.lifted.traps or r in self.live_out[b] or self.cells[r] in self.ref_reach[b]
             ):
                 self.flush_cell(r, b)
         self.cell_pending.clear()
@@ -651,7 +652,8 @@ class Builder:
                 # reference. A handler can also read it if this instruction throws.
                 if b in self.enclosing or kind in ("call", "callmethod", "callclosure", "Setref", "compare"):
                     for r in sorted(self.cell_pending):
-                        self.flush_cell(r, b)
+                        if self.lifted.traps or self.cells[r] in self.addressed:
+                            self.flush_cell(r, b)
                 else:
                     for arg in args:
                         found = self.g.find(arg)
@@ -1614,7 +1616,9 @@ class Builder:
             self.guard(b, array)
             set_dst(g.pure("load", ("ArraySize", dst_desc()), array, self.read(MEM, b), ty=dst_desc()))
         elif name == "Ref":
-            set_dst(g.pure("ref", (self.cells[df["src"].value],), nonnull=True, ty=dst_desc()))
+            cell = self.cells[df["src"].value]
+            self.addressed.add(cell)
+            set_dst(g.pure("ref", (cell,), nonnull=True, ty=dst_desc()))
         elif name == "Unref":
             ref = R("src")
             self.guard(b, ref)
@@ -1851,6 +1855,12 @@ class Builder:
         complete = self.reducible or len(known) == len(self.preds[b])
         self.facts = set.intersection(*known) if known and complete else set()
         self.cell_pending = {}
+        # A reused temporary cannot be observed through an alias before its
+        # first Ref. Include back edges; exceptional paths bypass normal preds.
+        self.addressed.clear()
+        if self.cells and not self.lifted.traps:
+            for pred in self.lifted.preds[b]:
+                self.addressed.update(self.ref_reach[pred])
         if trap_id is not None:
             # An enclosing handler or a reference to the register can observe
             # this assignment just like an explicit write in the handler.

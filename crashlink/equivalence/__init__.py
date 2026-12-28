@@ -37,8 +37,8 @@ from .names import Namer
 
 __all__ = ["Signature", "Signer", "signature", "equivalent", "Unsupported"]
 
-# Invalidate signatures that treated runtime comparisons and virtual casts as pure.
-_VERSION = 3
+# Keep persisted signatures separate when the canonical effect model changes.
+_VERSION = 4
 
 
 @dataclass(frozen=True)
