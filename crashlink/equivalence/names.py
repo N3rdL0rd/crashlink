@@ -411,14 +411,23 @@ class Namer:
 
     # -- globals ------------------------------------------------------------------------------
 
-    def _startup(self) -> Optional[Function]:
-        """The entry point, if its opcodes always run in order."""
+    def _startup(self) -> Tuple[Optional[Function], List[Opcode]]:
+        """The entry point and its leading opcodes, which always run once and in order.
+
+        Haxe 4.3 follows type registration with an early return, so later branches do
+        not matter unless one jumps back into the leading opcodes.
+        """
         entry = self.code.get_findex_map().get(self.code.entrypoint.value)
-        if not isinstance(entry, Function) or any(
-            op.op is None or op.op.startswith("J") or op.op in ("Switch", "Trap") for op in entry.ops
-        ):
-            return None
-        return entry
+        if not isinstance(entry, Function):
+            return None, []
+        ops = entry.ops
+        end = next(
+            (i for i, op in enumerate(ops) if op.op is None or "offset" in op.df or op.op == "Switch"),
+            len(ops),
+        )
+        if any("offset" in op.df and i + 1 + op.df["offset"].value < end for i, op in enumerate(ops)):
+            return None, []
+        return entry, ops[:end]
 
     def _class_globals(self) -> Dict[int, Tuple[str, ...]]:
         """Identify class objects no type points at by the startup call that registers them.
@@ -429,7 +438,7 @@ class Namer:
         # `lift` imports this module.
         from .lift import uses_defs
 
-        entry = self._startup()
+        entry, ops = self._startup()
         if entry is None:
             return {}
         code = self.code
@@ -450,7 +459,7 @@ class Namer:
             value = known.get(reg.value)
             return value[1] if value is not None and value[0] == kind else None
 
-        for op in entry.ops:
+        for op in ops:
             value: Optional[Tuple[str, ...]] = None
             if op.op == "Type":
                 value = ("type", self.type_index(op.df["ty"].value))
@@ -499,10 +508,9 @@ class Namer:
     def _enum_globals(self) -> Dict[int, Tuple[str, ...]]:
         """Identify singleton constants by their __evalues__ loads, never by global order."""
         code = self.code
-        entry = self._startup()
+        entry, ops = self._startup()
         if entry is None:
             return {}
-        ops = entry.ops
         out = {}
         for i, op in enumerate(ops):
             if op.op != "Call2" or i < 2 or i + 1 >= len(ops):

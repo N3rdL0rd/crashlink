@@ -248,7 +248,17 @@ def test_enum_singleton_identity_comes_from_the_initialized_slot():
     code = AsmFile(source).assemble()
     assert _namer(code).global_(0) == ("enum", "enum:Side", "1", "Right")
     assert _namer(code).global_(1) == ("enum", "enum:Side", "0", "Left")
+
+    # An early return after registration, as Haxe 4.3 emits, leaves both identities intact.
+    returning = source.replace(
+        "        Ret reg7\n.f@1", "        JNull reg6, 1\n        Ret reg7\n        Ret reg7\n.f@1"
+    )
+    assert returning != source
+    code = AsmFile(returning).assemble()
+    assert _namer(code).global_(0) == ("enum", "enum:Side", "1", "Right")
+    assert _namer(code).global_(1) == ("enum", "enum:Side", "0", "Left")
     for broken in (
+        source.replace("        Ret reg7\n.f@1", "        JNull reg6, -5\n        Ret reg7\n.f@1"),
         source.replace("Int reg4, 1", "Int reg4, 0"),
         source.replace("SetGlobal g@1", "SetGlobal g@0"),
         source.replace("SafeCast reg6, reg5", "Null reg6"),
