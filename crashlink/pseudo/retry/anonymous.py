@@ -11,7 +11,18 @@ from collections import defaultdict
 
 from ...equivalence import Signer, Namer
 from ...core import Function
-from . import effects, loopclosures, hammer, nested, cineclosures, gfxclosures, rows, skillclosures
+from ..paired import callback_types
+from . import (
+    capture_scopes,
+    cineclosures,
+    effects,
+    gfxclosures,
+    hammer,
+    loopclosures,
+    nested,
+    rows,
+    skillclosures,
+)
 
 
 def capture(image, names, instructions):
@@ -68,6 +79,38 @@ def capture(image, names, instructions):
     return result
 
 
+def _aligned(a, b):
+    """Pair sites for proposals, not proof. Re-scoping can split a reused register."""
+    if a["ops"] == b["ops"]:
+        return True
+    if len(a["ops"]) != len(b["ops"]):
+        return False
+    for left, right in zip(a["ops"], b["ops"]):
+        if left == right:
+            continue
+        x, y = left.split(". "), right.split(". ")
+        if len(x) != len(y) or x[0] != y[0]:
+            return False
+        for lhs, rhs in zip(x[1:], y[1:]):
+            if lhs == rhs:
+                continue
+            if re.fullmatch(r"r\d+", lhs) and re.fullmatch(r"r\d+", rhs):
+                old, new = [int(lhs[1:])], [int(rhs[1:])]
+            elif re.fullmatch(r"\[\d+(?:, \d+)*\]", lhs) and re.fullmatch(r"\[\d+(?:, \d+)*\]", rhs):
+                if x[0] not in ("CallN", "CallClosure", "CallMethod", "CallThis", "MakeEnum"):
+                    return False
+                old = list(map(int, lhs[1:-1].split(", ")))
+                new = list(map(int, rhs[1:-1].split(", ")))
+            else:
+                return False
+            if len(old) != len(new) or any(
+                i >= len(a["regs"]) or j >= len(b["regs"]) or a["regs"][i] != b["regs"][j]
+                for i, j in zip(old, new)
+            ):
+                return False
+    return True
+
+
 def eligible(a, b):
     """Require an aligned parent and complete, unequal signature evidence."""
     left, right = a["children"], b["children"]
@@ -75,10 +118,10 @@ def eligible(a, b):
         a["digest"]
         and b["digest"]
         and a["digest"] != b["digest"]
-        and a["ops"] == b["ops"]
         and left.keys() == right.keys()
         and all(left[k]["digest"] and right[k]["digest"] for k in left)
         and any(left[k]["digest"] != right[k]["digest"] for k in left)
+        and _aligned(a, b)
     )
 
 
@@ -89,11 +132,28 @@ def _ordered(node):
     return {**node, "children": {k: _ordered(children[k]) for k in sorted(children, key=int)}}
 
 
-def propose(source, original, trial, signatures):
+def propose(source, original, trial, signatures, module=""):
     """Use the source matching trial and paired.construction.index for that tree."""
     rules = []
     if eligible(original, trial):
         original, trial = _ordered(original), _ordered(trial)
+        if original["ops"] != trial["ops"]:
+            candidate = capture_scopes.recover(source, original, trial, module)
+            if candidate == source:
+                return source, []
+            source = candidate
+            rules.append("capture_scopes")
+        changed = [
+            (child, trial["children"][site])
+            for site, child in original["children"].items()
+            if child["digest"] != trial["children"][site]["digest"]
+        ]
+        if len(changed) == 1:
+            left, right = changed[0]
+            candidate = callback_types.recover(source, left["ops"], right["ops"], "")
+            if candidate != source:
+                source = candidate
+                rules.append("callback_types")
         for rule in (cineclosures, gfxclosures, skillclosures, nested, hammer, effects, loopclosures):
             candidate = (
                 rule.recover(source, original, trial)
@@ -117,7 +177,7 @@ def erased_fields(pairs):
     candidates = defaultdict(set)
     seen = defaultdict(set)
     for ref, trial in pairs:
-        if not eligible(ref, trial) or len(ref["regs"]) != len(trial["regs"]):
+        if not eligible(ref, trial) or ref["ops"] != trial["ops"] or len(ref["regs"]) != len(trial["regs"]):
             continue
         for a, b in zip(ref["regs"], trial["regs"]):
             x, y = _flat_record(a), _flat_record(b)
@@ -195,14 +255,14 @@ def array_metadata(image):
 def accepted(reference, compiled):
     """Return only parents with a strict match, including each aligned closure.
 
-    Never treat two unavailable digests as equal. Require identical top-level
-    listings, which is the scope of this pass. Deeper adapters may change.
+    Register numbers can change; parent and child digests must still agree.
+    Never treat two unavailable digests as equal.
     """
     if reference.keys() != compiled.keys():
         raise ValueError("Incomplete or unexpected verification cohort")
 
     def passes(x, y):
-        if not x["digest"] or x["digest"] != y["digest"] or x["ops"] != y["ops"]:
+        if not x["digest"] or x["digest"] != y["digest"] or not _aligned(x, y):
             return False
         left, right = x["children"], y["children"]
         return left.keys() == right.keys() and all(
@@ -262,8 +322,9 @@ def prepare(
     for key in sorted(targets):
         path, start, end = old[key]
         other, lo, hi = proposals[key]
-        body = textwrap.dedent((scratch / other).read_text(encoding="utf-8")[lo:hi])
-        text, rules = propose(body, reference[key], compiled[key], signature_index)
+        module = (scratch / other).read_text(encoding="utf-8")
+        body = textwrap.dedent(module[lo:hi])
+        text, rules = propose(body, reference[key], compiled[key], signature_index, module)
         changes[path].append((start, end, textwrap.indent(text, "    ")))
         report[key] = rules
     modules = {p.relative_to(source).as_posix(): p.read_text(encoding="utf-8") for p in source.rglob("*.hx")}

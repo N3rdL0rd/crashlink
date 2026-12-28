@@ -31,6 +31,25 @@ def test_supported_child_difference_required():
     assert not anon.eligible(a, b)
 
 
+def test_reallocated_parent_needs_matching_operands_and_child_proof():
+    a, b = pair()
+    a["regs"] = ["fun()->Void", "I32"]
+    b["regs"] = ["I32", "fun()->Void"]
+    a["ops"] += ["CallClosure. r1. r0. [1]", "JTrue. r1. 3"]
+    b["ops"] = ["StaticClosure. r1. <none>", "CallClosure. r0. r1. [0]", "JTrue. r0. 3"]
+    assert anon.eligible(a, b)
+    b["ops"][-1] = "JTrue. r0. 2"
+    assert not anon.eligible(a, b)
+    b["ops"][-1] = "JTrue. r0. 3"
+    b["regs"][0] = "F64"
+    assert not anon.eligible(a, b)
+    b["regs"][0] = "I32"
+    b["digest"] = a["digest"]
+    assert not anon.accepted({"X.f": a}, {"X.f": b})
+    b["children"] = a["children"]
+    assert anon.accepted({"X.f": a}, {"X.f": b}) == {"X.f"}
+
+
 def test_shifted_site_rejected():
     a, b = pair()
     b["children"]["1"] = b["children"].pop("0")
