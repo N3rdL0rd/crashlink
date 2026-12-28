@@ -679,7 +679,32 @@ def dynamic(s, p):
         return lines, j, k, indent
 
     x, j, k, ws = section(s)
-    y, a, b, _ = section(p)
+    y, a, b, pad = section(p)
+    # Split declarations put the result between the two default inputs and
+    # their guard. Keep the curated result binding and replace only the inputs
+    # and conversion, never the caller's surrounding setup.
+    if a >= 5 and j and y[a - 1].strip() == x[j - 1].strip():
+        result = re.fullmatch(r"var (\w+): Float;", y[a - 1].strip())
+        guard = re.fullmatch(r"if \((\w+) == null\) \{", y[a].strip())
+        defaults = re.fullmatch(
+            r"var (\w+): libs\.Rand;\n\1 = null;\nvar (\w+): Bool;\n\2 = false;",
+            textwrap.dedent("\n".join(y[a - 5 : a - 1])),
+        )
+        if defaults and result and guard and x[j].strip() == guard[0]:
+            converted = "\n".join(y[a : b + 1])
+            other = "\n".join(x[:j] + x[k + 1 :])
+            rng, mode = defaults.groups()
+            if (
+                f"Type.typeof({guard[1]})" not in converted
+                or f"{result[1]} = 0.0;" not in converted
+                or f"{rng}.seed" not in converted
+                or f"if ({mode} || " not in converted
+                or re.search(rf"^{ws}var (?:{rng}|{mode})\b", other, re.M)
+                or any(not line.startswith(pad) for line in y[a - 5 : b + 1])
+            ):
+                return s
+            x[j : k + 1] = [ws + line[len(pad) :] for line in y[a - 5 : a - 1] + y[a : b + 1]]
+            return "\n".join(x)
     if a < 2 or "= null;" not in y[a - 2] or "= false;" not in y[a - 1]:
         return s
     body = textwrap.dedent("\n".join(y[a - 2 : b + 1]))

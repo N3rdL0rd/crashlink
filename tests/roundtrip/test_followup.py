@@ -50,6 +50,54 @@ def test_malformed_conversion():
     assert refine(src, src + " case TClass(Array)", []) == src
 
 
+def test_split_conversion_defaults_preserve_shared_result():
+    source = """function convert(input: Dynamic) {
+    var value: Float;
+    if (input == null) {
+        value = 0.0;
+    } else {
+        var tag = Type.typeof(input);
+        if (tag == TClass(hl.types.ArrayBase)) {
+            value = null.seed;
+        }
+    }
+    consume(value);
+}"""
+    rendered = """function convert(input: Dynamic) {
+    var rng: libs.Rand;
+    rng = null;
+    var average: Bool;
+    average = false;
+    var value: Float;
+    if (input == null) {
+        value = 0.0;
+    } else {
+        var tag = Type.typeof(input);
+        switch (tag) {
+            case TClass(Array):
+                if (average || Settings.fixed) {
+                    value = input[0];
+                } else {
+                    value = rng == null ? Math.random() : rng.seed;
+                }
+            default:
+                value = 0.0;
+        }
+    }
+    unrelated();
+}"""
+    recovered = refine(source, rendered, [])
+    assert recovered.count("var value: Float;") == 1
+    assert recovered.index("rng = null;") < recovered.index("if (input == null)")
+    assert "case TClass(Array):" in recovered and "consume(value);" in recovered
+    assert "unrelated()" not in recovered
+    for invalid in (
+        rendered.replace("input", "other"),
+        rendered.replace("average = false", "average = true"),
+    ):
+        assert refine(source, invalid, []) == source
+
+
 def test_must_verify():
     with pytest.raises(ValueError):
         validate({"abc": ("orig", 10)}, {"abc": ("wrong", 10)})
