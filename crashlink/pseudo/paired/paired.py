@@ -25,6 +25,7 @@ from . import (
     helper_loops,
     indexed,
     layout_values,
+    level_inputs,
     library_calls,
     range_inputs,
     reference_inputs,
@@ -149,6 +150,7 @@ def propose(s, orig, rebuilt, pseudo, index, module=""):
         cell_inputs,
         sequence_inputs,
         layout_values,
+        level_inputs,
         controller,
     ):
         if fn is construction:
