@@ -220,18 +220,31 @@ def _captures_stable(ir_func: IRFunction, block: IRBlock, idx: int, captured: Li
         return False
     settled: Set[int] = set()
     loop_ancestors: Set[int] = set()
+    locals_ = [c for c in captured if isinstance(c, IRLocal)]
+
+    def reads(nodes: List[IRStatement], local: IRLocal) -> int:
+        return sum(1 for node in nodes for n in _walk_ir(node) if isinstance(n, IRLocal) and n == local)
+
     for owner, at in path:
         # A preceding sibling *inside* a loop can still execute after the
-        # capture on the next iteration. Only a loop's element binding is
-        # intrinsically fresh on every pass.
+        # capture on the next iteration. Only a loop's element binding and a
+        # variable declared by the iteration itself are fresh on every pass.
         if not loop_ancestors:
             settled.update(id(s) for s in owner.statements[:at])
+        else:
+            for k, prior in enumerate(owner.statements[:at]):
+                if not isinstance(prior, IRAssign) or not isinstance(prior.target, IRLocal):
+                    continue
+                local = prior.target
+                if local in locals_ and reads([ir_func.block], local) == 1 + reads(
+                    owner.statements[k + 1 :], local
+                ):
+                    settled.add(id(prior))
         parent = owner.statements[at]
         if owner is not block and isinstance(
             parent, (IRWhileLoop, IRPrimitiveLoop, IRForEachLoop, IRIntRangeLoop)
         ):
             loop_ancestors.add(id(parent))
-    locals_ = [c for c in captured if isinstance(c, IRLocal)]
     ctx_param = getattr(ir_func, "_ctx_param_name", None)
     field_names = {
         c.field_name for c in captured if isinstance(c, IREnumField) and isinstance(c.value, IRLocal)
