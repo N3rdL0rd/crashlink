@@ -7,6 +7,7 @@ candidate inputs are relative to one unchanged snapshot, including offsets.
 import re
 
 from . import (
+    animation_calls,
     arguments,
     array_storage,
     array_types,
@@ -148,6 +149,7 @@ def propose(s, orig, rebuilt, pseudo, index, module=""):
         helper_loops,
         library_calls,
         input_calls,
+        animation_calls,
         collision_reads,
         ground_inputs,
         condition_tests,
