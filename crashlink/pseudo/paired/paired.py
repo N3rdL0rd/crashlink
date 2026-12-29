@@ -12,6 +12,7 @@ from . import (
     array_types,
     branches,
     callback_types,
+    capture_cells,
     cell_inputs,
     channel_inputs,
     checked_reads,
@@ -158,6 +159,7 @@ def propose(s, orig, rebuilt, pseudo, index, module=""):
         level_inputs,
         controller,
         value_reads,
+        capture_cells,
     ):
         if fn is construction:
             new = construction.recover(s, orig, rebuilt, pseudo, index)
