@@ -8,6 +8,7 @@ import re
 
 from . import (
     animation_calls,
+    area_calls,
     arguments,
     array_storage,
     array_types,
@@ -150,6 +151,7 @@ def propose(s, orig, rebuilt, pseudo, index, module=""):
         library_calls,
         input_calls,
         animation_calls,
+        area_calls,
         collision_reads,
         ground_inputs,
         condition_tests,
