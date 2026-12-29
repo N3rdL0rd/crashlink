@@ -1,6 +1,6 @@
 from textwrap import dedent
 
-from crashlink.pseudo.paired.condition_tests import recover
+from crashlink.pseudo.paired.condition_tests import _shared_fallbacks, recover
 
 _PAIR = [
     "InstanceClosure. r5. Entity.isPositionEmptyWithoutOneWay. r0",
@@ -153,3 +153,57 @@ def test_integer_magnitude_is_converted_once():
 def test_float_magnitude_is_not_cast():
     src = _method(_LENGTH.format(type="Float"))
     assert recover(src, ["ToSFloat. r1. r2"], ["ToSFloat. r1. r2"] * 2, "") == src
+
+
+FALLBACK = """\
+    var ok: Bool;
+    if (level != null) {
+        var m: Map;
+        var y: Int;
+        if (level.hasColl(cx, cy)) {
+            var g: Float = level.ground(cx, cy);
+            if (this.yr >= g && this.dy == 0.0) {
+                ok = true;
+            } else {
+                if (!this.flat && small(this.dy)) {
+                    m = level;
+                    y = this.cy;
+                    ok = y >= 0 && y < m.hei && m.cells[y] & 512 != 0;
+                } else {
+                    ok = false;
+                }
+            }
+        } else {
+            if (!this.flat && small(this.dy)) {
+                m = level;
+                y = this.cy;
+                ok = y >= 0 && y < m.hei && m.cells[y] & 512 != 0;
+            } else {
+                ok = false;
+            }
+        }
+    } else {
+        ok = false;
+    }
+"""
+
+
+def test_duplicated_fallback_becomes_one_disjunction():
+    result = _shared_fallbacks(FALLBACK + "    use(ok);")
+    assert result == (
+        "    var ok: Bool;\n"
+        "    ok = level != null && (level.hasColl(cx, cy) && this.yr >= level.ground(cx, cy) && this.dy == 0.0"
+        " || !this.flat && small(this.dy) && "
+        "({ var m: Map = level; var y: Int = this.cy; y >= 0 && y < m.hei && m.cells[y] & 512 != 0; }));\n"
+        "    use(ok);"
+    )
+
+
+def test_different_fallbacks_stay_separate():
+    source = FALLBACK.replace("y = this.cy;", "y = this.cy + 1;", 1)
+    assert _shared_fallbacks(source) == source
+
+
+def test_fallback_temporaries_read_later_stay_in_place():
+    source = FALLBACK + "    use(ok, m);"
+    assert _shared_fallbacks(source) == source
