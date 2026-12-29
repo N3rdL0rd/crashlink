@@ -603,7 +603,7 @@ class Builder:
         """At the end of a block, emit the held-back objects and cell writes a later block can still see."""
         term = self.lifted.blocks[b].term.kind
         leaves = term == "ret" or (term in ("throw", "rethrow") and b not in self.enclosing)
-        for r in sorted(self.cell_pending):
+        for r in self.pending_cells():
             # A reference to a register cannot outlive the function (it points into the stack), so a
             # value left in one as the function returns is never seen.
             if not leaves and (
@@ -651,7 +651,7 @@ class Builder:
                 # Calls and indirect stores may reach a cell through a phi or an escaped
                 # reference. A handler can also read it if this instruction throws.
                 if b in self.enclosing or kind in ("call", "callmethod", "callclosure", "Setref", "compare"):
-                    for r in sorted(self.cell_pending):
+                    for r in self.pending_cells():
                         if self.lifted.traps or self.cells[r] in self.addressed:
                             self.flush_cell(r, b)
                 else:
@@ -665,6 +665,11 @@ class Builder:
         node.block = b
         self.write(MEM, b, node)
         return node
+
+    def pending_cells(self) -> List[int]:
+        """Registers with a held-back write, by cell: writes to distinct cells commute, and
+        register numbers are an allocation detail."""
+        return sorted(self.cell_pending, key=lambda r: self.cells[r])
 
     def flush_cell(self, r: int, b: int) -> None:
         pending = self.cell_pending.pop(r, None)
@@ -1629,7 +1634,7 @@ class Builder:
             if g.find(ref).kind == "ref":
                 self.flush_cell(self.cell_reg[cast(int, g.find(ref).attrs[0])], b)
             elif self.cell_pending:
-                for r in sorted(self.cell_pending):
+                for r in self.pending_cells():
                     self.flush_cell(r, b)
             set_dst(g.pure("load", ("Unref", dst_desc()), ref, self.read(MEM, b), ty=dst_desc()))
         elif name == "Setref":

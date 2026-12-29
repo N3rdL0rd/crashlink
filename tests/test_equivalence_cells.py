@@ -116,6 +116,26 @@ def test_ref_observes_writes_between_address_and_call() -> None:
     assert caller("Ref reg1, reg0", 8) != omitted
 
 
+def test_cell_writes_before_a_call_do_not_depend_on_register_numbers() -> None:
+    def caller(first: str, second: str, values: tuple[int, int] = (8, 9)) -> str:
+        return _sig(
+            f"""
+            Int {first}, {values[0]}
+            Int {second}, {values[1]}
+            Ref reg2, {first}
+            Ref reg3, {second}
+            Call1 reg4, f@1, reg2
+            Call1 reg4, f@1, reg3
+            Ret reg4
+            """,
+            "t@1 t@1 t@2 t@2 t@1",
+            functions=_DEFAULT + "        Ret reg1\n",
+        )
+
+    assert caller("reg0", "reg1") == caller("reg1", "reg0")
+    assert caller("reg0", "reg1") != caller("reg1", "reg0", (9, 8))
+
+
 def test_default_guard_does_not_hide_a_conditional_reuse_of_the_ref() -> None:
     # The branch skips the overwrite for 7. The second null test therefore
     # distinguishes omission from an explicit reference to the default.
