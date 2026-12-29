@@ -36,6 +36,7 @@ from . import (
     skills,
     sprite_inputs,
     switches,
+    value_reads,
     visuals,
     void_callbacks,
 )
@@ -154,6 +155,7 @@ def propose(s, orig, rebuilt, pseudo, index, module=""):
         layout_values,
         level_inputs,
         controller,
+        value_reads,
     ):
         if fn is construction:
             new = construction.recover(s, orig, rebuilt, pseudo, index)
