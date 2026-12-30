@@ -105,10 +105,10 @@ def _receiver(src, a, b):
         def check(lines, original):
             rows = [
                 i
-                for i, l in enumerate(lines)
-                if l.startswith("Call2. ")
-                and len(l.split(". ")) == 5
-                and l.split(". ")[2].endswith("." + outer)
+                for i, line_text in enumerate(lines)
+                if line_text.startswith("Call2. ")
+                and len(line_text.split(". ")) == 5
+                and line_text.split(". ")[2].endswith("." + outer)
             ]
             if len(rows) != 1:
                 return False
@@ -180,13 +180,15 @@ def _scale(src, a, b):
     def matches_order(lines, before):
         targets = [
             i
-            for i, l in enumerate(lines)
-            if l.startswith("Call2. ") and len(l.split(". ")) == 5 and l.split(". ")[2].endswith("." + m[3])
+            for i, line_text in enumerate(lines)
+            if line_text.startswith("Call2. ")
+            and len(line_text.split(". ")) == 5
+            and line_text.split(". ")[2].endswith("." + m[3])
         ]
         if len(targets) != 1 or targets[0] < 8:
             return False
         i = targets[0]
-        rows = [l.split(". ") for l in lines[i - 8 : i + 1]]
+        rows = [line_text.split(". ") for line_text in lines[i - 8 : i + 1]]
         expected = ["ToSFloat", "Float", "Mul"]
         checks = ["NullCheck", "NullCheck"]
         if [r[0] for r in rows] != (expected + checks if before else checks + expected) + [

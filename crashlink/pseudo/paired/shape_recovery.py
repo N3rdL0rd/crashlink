@@ -181,7 +181,7 @@ def axes(s, rev=True):
     {v} = 0.0;
 }}"""
         e = f"{v} = 0.0;"
-        l, _r = ("", "") if rev else ("!", "")
+        line_text, _r = ("", "") if rev else ("!", "")
         if not rev:
             c, e = e, c
         return textwrap.indent(
@@ -190,7 +190,7 @@ var {a}: Int = 12;
 var {b}: Int = 10;
 {z}
 {d.strip()}
-if ({l}{o}.isInputLocked()) {{
+if ({line_text}{o}.isInputLocked()) {{
 {textwrap.indent(e, "    ")}
 }} else {{
 {textwrap.indent(c, "    ")}
@@ -537,7 +537,11 @@ def dashspot(t):
 
 
 def dbridge(t, elem=None):
-    elem = elem or re.search(r"var item\d+: ([\w.]+);", t)[1]
+    if not elem:
+        match = re.search(r"var item\d+: ([\w.]+);", t)
+        if match is None:
+            raise ValueError("Missing decision element type")
+        elem = match[1]
     return (
         re.sub(
             r"(new tool\.DecisionHelper)\(\(cast (.*) : Array<Dynamic>\)\);",
@@ -1526,12 +1530,12 @@ def owlmerge(t):
 
 def owlscope(t):
     t = owldecl(t)
-    for l, r in [
+    for line_text, r in [
         ("var var307: Float", "var spr2: HSprite"),
         ("var spr3: HSprite", "var spr4: HSprite"),
         ("var spr4: HSprite", "if (this.cd != null"),
     ]:
-        a = t.index("    " + l)
+        a = t.index("    " + line_text)
         b = t.index("    " + r, a)
         t = t[:a] + "    {\n" + textwrap.indent(t[a:b], "    ") + "    }\n" + t[b:]
     return t
@@ -1893,6 +1897,8 @@ def roofgrid(t):
 def roofguards(t):
     for x in ["var107", "var88"]:
         m = re.search("^( +)if \\((" + x + r" & 2048 == 0 && .*?)\) \{$", t, re.MULTILINE)
+        if m is None:
+            raise ValueError("Missing roof guard")
         a = m.start()
         b = t.index("\n" + m[1] + "}", a)
         t = (

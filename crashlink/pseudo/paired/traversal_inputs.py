@@ -93,7 +93,7 @@ def scoped_numbers(source):
         if len(indices) != 1:
             continue
         j = indices[0]
-        if any(l and re.search(r"\b" + name + r"\b", l) for l in lines[j + 1 : i]):
+        if any(line_text and re.search(r"\b" + name + r"\b", line_text) for line_text in lines[j + 1 : i]):
             continue
         # A closing brace at the declaration's indent may only close a
         # nested conditional. The enclosing scope ends one level earlier.
@@ -106,11 +106,11 @@ def scoped_numbers(source):
             ),
             len(lines),
         )
-        if any(l and re.search(r"\b" + name + r"\b", l) for l in lines[i + 2 : stop]):
+        if any(line_text and re.search(r"\b" + name + r"\b", line_text) for line_text in lines[i + 2 : stop]):
             continue
         lines[j] = None
         lines[i] = pad + f"var {name}: {typ} = " + expr + ";"
-    return "\n".join(l for l in lines if l is not None)
+    return "\n".join(line_text for line_text in lines if line_text is not None)
 
 
 def remove_filter(source, element):
@@ -153,7 +153,7 @@ def remove_filter(source, element):
         + ".remove(function("
         + alias
         + ") {\n"
-        + "\n".join(l[4:] for l in body.split("\n"))
+        + "\n".join(line_text[4:] for line_text in body.split("\n"))
         + pad
         + "    return !"
         + stop[1]

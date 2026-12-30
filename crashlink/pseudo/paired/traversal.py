@@ -107,7 +107,7 @@ def _sites(lines):
                 None,
             )
             if first is None or not all(
-                re.fullmatch(r"var \w+: Bool;", l.strip()) for l in lines[first + 1 : pos]
+                re.fullmatch(r"var \w+: Bool;", line_text.strip()) for line_text in lines[first + 1 : pos]
             ):
                 continue
         cond = re.fullmatch(r"(\w+) = false;", lines[pos + 1].strip())

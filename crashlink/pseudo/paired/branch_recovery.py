@@ -1182,9 +1182,12 @@ def typed_stage(t):
     """Recover array element types from the enclosing method signature."""
     t = t.replace("(cast (Data.bossRush.all)).length", "(cast Data.bossRush.all : Array<{}>).length")
     t = re.sub(r"^ +length2 = (.*?);\n( +for .*?)length2\)", r"\2\1)", t, flags=re.MULTILINE)
+    boss_type = re.search("bossData: (.*?); var state:", t)
+    if boss_type is None:
+        raise ValueError("Missing boss data type")
     t = t.replace(
         "for (b in data.bosses)",
-        "for (b in (cast data.bosses : Array<" + re.search("bossData: (.*?); var state:", t)[1] + ">))",
+        "for (b in (cast data.bosses : Array<" + boss_type[1] + ">))",
     )
     return t.replace("this.game.user.userStats.", "(this : tool.bossRush.BossRushMode).game.user.userStats.")
 

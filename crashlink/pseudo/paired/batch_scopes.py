@@ -217,7 +217,10 @@ def local_page(s):
 
 
 def movement(s, whole):
-    key = re.search(r"var computeMovement = \((\w+)\).bind\(ctx,", s)[1]
+    match = re.search(r"var computeMovement = \((\w+)\).bind\(ctx,", s)
+    if match is None:
+        raise ValueError("Missing computeMovement binding")
+    key = match[1]
     h = whole.index("public static function " + key)
     body = textwrap.dedent(whole[whole.index("\n", h) + 1 : whole.index("\n    }\n", h)])
     body = re.sub(

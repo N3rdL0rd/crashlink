@@ -23,7 +23,7 @@ def _forward(src, module):
         if not re.match(r"function\(\w+: Float\): " + ("Void" if void else "Bool") + r" \{", lifted):
             return m[0]
         pad = src[src.rfind("\n", 0, m.start()) + 1 : m.start()]
-        return lifted.replace("\n", "\n" + re.match(r" *", pad)[0])
+        return lifted.replace("\n", "\n" + pad[: len(pad) - len(pad.lstrip(" "))])
 
     return wrapper.sub(repl, src)
 

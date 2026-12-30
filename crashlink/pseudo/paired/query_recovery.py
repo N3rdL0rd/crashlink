@@ -20,8 +20,8 @@ def _reuse_read(t):
     """Reuse a local field read in the following statement on pinned inputs."""
     p = re.compile(r"^( +)(?:var )?(\w+)(?:: [\w<>.]+)? = ((?:(?:this|\w+)\.)+\w+);$")
     a = t.splitlines()
-    for i, l in enumerate(a):
-        m = p.match(l)
+    for i, line_text in enumerate(a):
+        m = p.match(line_text)
         if not m:
             continue
         key = m[2]

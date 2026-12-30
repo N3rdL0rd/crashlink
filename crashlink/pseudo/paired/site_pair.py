@@ -93,7 +93,7 @@ def _pair(caller, helper, module, name, old_call, new_call, old_helper, new_help
             return None
     call = " " + name + ". "
     for record in (old_call, new_call):
-        if sum(l.startswith("CallN.") and call in l for l in record["ops"]) < 2:
+        if sum(line_text.startswith("CallN.") and call in line_text for line_text in record["ops"]) < 2:
             return None
     if [op.partition(".")[0] for op in old_call["ops"][:10]] != [
         "Int",

@@ -26,7 +26,7 @@ def _scalars(lines, start):
     """Read the sequence of unbox-or-default diamonds independently of temporary numbers."""
     out = []
     for i in range(start, len(lines) - 3, 4):
-        check, literal, jump, unwrap = (l.split(". ") for l in lines[i : i + 4])
+        check, literal, jump, unwrap = (line_text.split(". ") for line_text in lines[i : i + 4])
         if (
             len(check) != 3
             or check[0] != "JNotNull"

@@ -585,8 +585,8 @@ def multictx(s, module):
         lifted = skills._lift(found, module)
         if lifted == bind:
             return m[0]
-        l = s[s.rfind("\n", 0, m.start()) + 1 : m.start()]
-        return lifted.replace("\n", "\n" + l[: len(l) - len(l.lstrip())])
+        indent_prefix = s[s.rfind("\n", 0, m.start()) + 1 : m.start()]
+        return lifted.replace("\n", "\n" + indent_prefix[: len(indent_prefix) - len(indent_prefix.lstrip())])
 
     return re.sub(pat, f, s)
 

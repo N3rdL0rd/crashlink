@@ -1638,14 +1638,14 @@ def platform_rng(t):
 def neighbor_cells(t):
     for v, dim in [("309", "x"), ("348", "y"), ("390", "y")]:
         k = t.index("var" + v + " = !(")
-        l = t.index(";", k)
+        line_end = t.index(";", k)
         t = (
             t[:k]
             + "var rpNext = c"
             + dim
             + " + 1;\n                "
-            + t[k:l].replace("c" + dim + " + 1", "rpNext").replace("(rpNext)", "rpNext")
-            + t[l:]
+            + t[k:line_end].replace("c" + dim + " + 1", "rpNext").replace("(rpNext)", "rpNext")
+            + t[line_end:]
         )
     return t
 
@@ -1893,7 +1893,10 @@ def effect_inputs(t):
         c = t[a:d]
         w = ""
         for x in c.splitlines():
-            k = re.search(r"var (\w+): ", x)[1]
+            match = re.search(r"var (\w+): ", x)
+            if match is None:
+                raise ValueError("Missing effect input declaration")
+            k = match[1]
             w += "        var " + k + " = rp" + k + ";\n"
             c = c.replace("var " + k + ": ", "var rp" + k + ": ")
         if a < b:

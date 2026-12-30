@@ -230,19 +230,26 @@ class Composition(unittest.TestCase):
     var tw: Tween = api.create_(get, set, (size : Float), dst, kind, length);
     var result: Bool;
     if (!pad.manualLock && !pad.parent.isLocked && (pad.parent.exclusiveId == null || pad.parent.exclusiveId == pad.id) && !(Sys.time() < pad.parent.suspendTimer)) {
-        var input = pad.parent.get_bindings();
-        result = pad.parent.padIsPressed(input.padA[3]) || pad.parent.padIsPressed(input.padB[3]) || pad.parent.padIsPressed(input.padC[3]) || hxd.Key.isPressed(input.primary[3]) || hxd.Key.isPressed(input.secondary[3]) || hxd.Key.isPressed(input.third[3]);
+        var p: Controller = pad.parent;
+        if (!p.padIsPressed(p.get_bindings().padA[3]) && !p.padIsPressed(p.get_bindings().padB[3]) && !p.padIsPressed(p.get_bindings().padC[3])) {
+            result = p.mode & KEY != 0 && hxd.Key.isPressed(p.get_bindings().primary[3]) || p.mode & KEY != 0 && hxd.Key.isPressed(p.get_bindings().secondary[3]) || p.mode & KEY != 0 && hxd.Key.isPressed(p.get_bindings().third[3]);
+        } else {
+            result = true;
+        }
     } else {
         result = false;
-    }"""
+    }
+    use(result);"""
         a = record("a", "CallN. r0. Tweenie.create_. [1]", "Call2. r1. Controller.padIsPressed. r2. r3")
         b = record("b", *a["ops"], "InstanceClosure. r9. f. r2")
         proposal = callbacks.input_tween(source, a, b, {}, "")
         self.assertIn("pad.isPressed(3)", proposal)
         self.assertIn("get_height()) : Int) : Float)", proposal)
         self.assertIn("function(): Dynamic", proposal)
-        bad = source.replace("input.primary[3]", "input.primary[2]")
-        self.assertEqual(callbacks.input_tween(bad, a, b, {}, ""), bad)
+        mixed_actions = source.replace(".primary[3]", ".primary[2]")
+        self.assertEqual(callbacks.input_tween(mixed_actions, a, b, {}, ""), mixed_actions)
+        unguarded = source.replace("p.mode & KEY != 0 && ", "", 1)
+        self.assertEqual(callbacks.input_tween(unguarded, a, b, {}, ""), unguarded)
 
     def test_wrong_call_context_preserves_axis(self):
         s = """var hero: en.Hero = this.actor;

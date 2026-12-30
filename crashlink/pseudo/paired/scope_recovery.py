@@ -877,7 +877,10 @@ def join_charge(t):
     )
     a = t.index("if (frame >= 0)")
     b = t.index("var var109:", a)
-    field = re.search("var var88: .*? = (.*?);", t[a:b])[1]
+    match = re.search("var var88: .*? = (.*?);", t[a:b])
+    if match is None:
+        raise ValueError("Missing preload field")
+    field = match[1]
     t = (
         t[:a]
         + "if (frame >= 0 && frame < "
@@ -1097,7 +1100,6 @@ def adjustentry(t):
 
 
 def maxw(t):
-
     def emit(m):
         pad, x, v = m.groups()
         r = "rpMax" + x
@@ -1299,7 +1301,6 @@ def fold_cooldowns(t):
 
 
 def buff_reads(t):
-
     def buff(m):
         pad, _local, _prop, src, _item, dst = m.groups()
         val = "(cast ((cast " + src + ".commonProps : Data.Item_commonProps).item))"
@@ -1311,43 +1312,52 @@ def buff_reads(t):
         t,
         flags=re.MULTILINE,
     )
-    l = t.splitlines(True)
-    i = next((i for i, s in enumerate(l) if "!= hl.types.ArrayBase)" in s))
-    pad = l[i].split("if")[0]
-    z = l.index(pad + "}\n", i + 1)
-    b = l.index(pad + "} else {\n", i + 1, z)
-    st = l[i + 4 : b - 1]
-    cond = l[i + 1].strip().replace("!=", "==")
-    l[i:z] = (
-        [l[i].replace("!=", "==")]
-        + l[b + 1 : z]
+    line_text = t.splitlines(True)
+    i = next((i for i, s in enumerate(line_text) if "!= hl.types.ArrayBase)" in s))
+    pad = line_text[i].split("if")[0]
+    z = line_text.index(pad + "}\n", i + 1)
+    b = line_text.index(pad + "} else {\n", i + 1, z)
+    st = line_text[i + 4 : b - 1]
+    cond = line_text[i + 1].strip().replace("!=", "==")
+    line_text[i:z] = (
+        [line_text[i].replace("!=", "==")]
+        + line_text[b + 1 : z]
         + [pad + "} else " + cond + "\n"]
         + [x[4:] for x in st]
-        + [pad + "} else {\n", l[i + 2][4:]]
+        + [pad + "} else {\n", line_text[i + 2][4:]]
     )
-    return "".join(l)
+    return "".join(line_text)
 
 
 def mandible_pivots(t):
-    l = t.splitlines(True)
-    for j in reversed([i for i, x in enumerate(l) if re.search("= new HSprite\\([^,]+, [^,]+\\);", x)]):
-        sym = re.search("(\\w+): HSprite = new HSprite", l[j])
+    line_text = t.splitlines(True)
+    for j in reversed(
+        [i for i, x in enumerate(line_text) if re.search("= new HSprite\\([^,]+, [^,]+\\);", x)]
+    ):
+        sym = re.search("(\\w+): HSprite = new HSprite", line_text[j])
         if not sym:
             continue
-        z = next((a for a in range(j + 1, min(j + 19, len(l))) if sym[1] + ".smooth = null;" in l[a]), None)
-        if not z or "if (null != null)" not in l[z - 1]:
+        z = next(
+            (
+                a
+                for a in range(j + 1, min(j + 19, len(line_text)))
+                if sym[1] + ".smooth = null;" in line_text[a]
+            ),
+            None,
+        )
+        if not z or "if (null != null)" not in line_text[z - 1]:
             continue
-        pad = l[j].split("var ")[0]
+        pad = line_text[j].split("var ")[0]
         f = "rpSoft" + sym[1]
-        l[z - 1] = l[z - 1].replace("null !=", f + " !=")
-        l[z] = l[z].replace("= null", "= " + f)
-        l[j] = l[j].replace(");", ", 0);")
+        line_text[z - 1] = line_text[z - 1].replace("null !=", f + " !=")
+        line_text[z] = line_text[z].replace("= null", "= " + f)
+        line_text[j] = line_text[j].replace(");", ", 0);")
         a = j
-        if j >= 7 and " = this." in l[j - 7]:
+        if j >= 7 and " = this." in line_text[j - 7]:
             a = j - 7
-            l[a] = l[a].replace("h2d.Layers", "h2d.Object<Dynamic>")
-        l.insert(a, pad + "var " + f + ": Null<Bool> = null;\n")
-    return "".join(l)
+            line_text[a] = line_text[a].replace("h2d.Layers", "h2d.Object<Dynamic>")
+        line_text.insert(a, pad + "var " + f + ": Null<Bool> = null;\n")
+    return "".join(line_text)
 
 
 def animation_owner(t):
@@ -1412,7 +1422,10 @@ def log_divider(t):
     t = t.replace('var var25: String = "Pokebomb";', "var var25: String;")
     a = t.index("var itemGen2: ItemGen =")
     b = t.index("if (!var36)", a)
-    expr = re.search("var var36: Bool = (.+);", t[a:b])[1]
+    match = re.search("var var36: Bool = (.+);", t[a:b])
+    if match is None:
+        raise ValueError("Missing item stats expression")
+    expr = match[1]
     t = (
         t[:a]
         + f"var var36 = this.itemGen.generateStats(i, this.user, 0, {expr}, colorless, forceAdvanced, (null : Array<String>));\n            "
@@ -1420,7 +1433,10 @@ def log_divider(t):
     )
     a = t.index("if (null == null)", t.index("Failed to generate affixes"))
     b = t.index("} else {", a)
-    lit = re.search('var235.str = (".*?");', t[a:b])[1]
+    match = re.search('var235.str = (".*?");', t[a:b])
+    if match is None:
+        raise ValueError("Missing log label")
+    lit = match[1]
     t = (
         t[:a]
         + "var rpLabel: String = null;\n                if (rpLabel == null) {\n                    level.LootGen.LAST_LOG.push({ icon: null, str: "
@@ -1458,29 +1474,37 @@ def item_keys(t):
 
 
 def water_bits(t):
-    l = t.splitlines(True)
-    for j in reversed([i for i, q in enumerate(l) if " = (31 < " in q]):
-        m = re.search("var (\\w+): Int = \\(31 < (\\d+) \\? (\\w+).high : \\3.low\\);", l[j])
-        if not m or m[3] + " != null" not in l[j - 1] or m[1] + " & 1 << " + m[2] + " != 0;" not in l[j + 1]:
+    line_text = t.splitlines(True)
+    for j in reversed([i for i, q in enumerate(line_text) if " = (31 < " in q]):
+        m = re.search("var (\\w+): Int = \\(31 < (\\d+) \\? (\\w+).high : \\3.low\\);", line_text[j])
+        if (
+            not m
+            or m[3] + " != null" not in line_text[j - 1]
+            or m[1] + " & 1 << " + m[2] + " != 0;" not in line_text[j + 1]
+        ):
             continue
-        pad = l[j - 1].split("if")[0]
+        pad = line_text[j - 1].split("if")[0]
         sym = m[3]
-        out = l[j + 1].strip().split(" = ")[0]
+        out = line_text[j + 1].strip().split(" = ")[0]
         slot = "rpBit" + m[1]
-        if l[j + 3].strip() != out + " = false;":
+        if line_text[j + 3].strip() != out + " = false;":
             continue
-        b = next(i for i in range(j - 2, j - 20, -1) if ".fastSpots.length" in l[i])
+        b = next(i for i in range(j - 2, j - 20, -1) if ".fastSpots.length" in line_text[i])
         a = next(
-            (i for i in range(b - 1, max(b - 12, -1), -1) if l[b].strip().split()[1][1:] + ": Int" in l[i]),
+            (
+                i
+                for i in range(b - 1, max(b - 12, -1), -1)
+                if line_text[b].strip().split()[1][1:] + ": Int" in line_text[i]
+            ),
             None,
         )
         if a is None:
             continue
         line = f"{sym} != null && (31 < {slot} ? {sym}.high : {sym}.low) & 1 << {slot} != 0"
         line = f"{out} = {line};"
-        l[j - 1 : j + 5] = [pad + line + "\n"]
-        l.insert(a, pad[4:] + "var " + slot + ": Int = " + m[2] + ";\n")
-    return "".join(l)
+        line_text[j - 1 : j + 5] = [pad + line + "\n"]
+        line_text.insert(a, pad[4:] + "var " + slot + ": Int = " + m[2] + ";\n")
+    return "".join(line_text)
 
 
 def water_test(t):
@@ -1740,16 +1764,18 @@ def title_sprites(t):
         lambda m: ".push({ e: " + re.sub("([xy]): cast (\\d+)", "\\1: (\\2 : Float)", m[1]),
         t,
     )
-    l = t.splitlines(True)
-    for j in reversed([i for i, x in enumerate(l) if ".smooth = null;" in x]):
-        sym = "rpFilter" + l[j].strip().split(".")[0]
-        a = next(i for i in range(j - 1, j - 40, -1) if ": h2d.Object<Dynamic> = this.wrapper;" in l[i])
-        if l[a].strip().startswith("var arg0Wrapper"):
+    line_text = t.splitlines(True)
+    for j in reversed([i for i, x in enumerate(line_text) if ".smooth = null;" in x]):
+        sym = "rpFilter" + line_text[j].strip().split(".")[0]
+        a = next(
+            i for i in range(j - 1, j - 40, -1) if ": h2d.Object<Dynamic> = this.wrapper;" in line_text[i]
+        )
+        if line_text[a].strip().startswith("var arg0Wrapper"):
             a += 1
-        l[j] = l[j].replace("= null", "= " + sym)
-        l[j - 1] = l[j - 1].replace("null !=", sym + " !=")
-        l.insert(a, l[a].split("var ")[0] + f"var {sym}: Null<Bool> = null;\n")
-    return "".join(l)
+        line_text[j] = line_text[j].replace("= null", "= " + sym)
+        line_text[j - 1] = line_text[j - 1].replace("null !=", sym + " !=")
+        line_text.insert(a, line_text[a].split("var ")[0] + f"var {sym}: Null<Bool> = null;\n")
+    return "".join(line_text)
 
 
 def title_grass(t):
@@ -1782,8 +1808,12 @@ def use_batch_sprite(t, pat):
         a = t.index("var " + v + ": hl.NativeArray")
         b = t.index("\n", t.index("cast hl.types.ArrayObj.alloc(" + v + ")", a))
         chunk = t[a:b]
-        decl = next(l.strip() for l in chunk.splitlines() if "ArrayObj.alloc" in l).split(" = cast")[0]
-        item = next(l.strip() for l in chunk.splitlines() if "[0] = cast" in l).split(" = cast ")[1][:-1]
+        decl = next(
+            line_text.strip() for line_text in chunk.splitlines() if "ArrayObj.alloc" in line_text
+        ).split(" = cast")[0]
+        item = next(line_text.strip() for line_text in chunk.splitlines() if "[0] = cast" in line_text).split(
+            " = cast "
+        )[1][:-1]
         t = t[:a] + decl + " = [" + item + "];" + t[b:]
     t = t.replace("((-16777216 | groundSmoke) >>", "(var153 >>")
     z = re.sub("    if \\(stopAllAnims.*?\\n    \\}", "", pat, flags=re.DOTALL)
@@ -1802,7 +1832,6 @@ def use_batch_sprite(t, pat):
 
 
 def widget_defaults(t):
-
     def line(m):
         s = m[0]
         typ = "Float" if "Slider" in s else "Int"
@@ -1857,6 +1886,8 @@ def font_choices(t):
         a = t.index("var options", t.rfind("var var", 0, t.index("var " + x + ": hl.NativeArray")))
         b = t.index("super.addListWidget(", a)
         m = re.search("var (\\w+): Int = ([^;]+);", t[a:b])
+        if m is None:
+            raise ValueError("Missing font choice index")
         labels = re.findall(x + '\\[\\d+\\] = GetText.inlineL113\\(\\w+, (".*?"), null\\);', t[a:b])
         body = "[" + ", ".join("GetText.inlineL113(Lang.t, " + s + ", null)" for s in labels) + "]"
         t = t[:a] + t[b:].replace("cast hl.types.ArrayObj.alloc(" + x + ")", body).replace(

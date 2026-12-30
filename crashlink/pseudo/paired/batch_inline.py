@@ -57,7 +57,9 @@ def sink(s):
         else:
             insertions[dest] = insertions.get(dest, "") + p + lines[j].lstrip() + "\n"
         lines[j] = ""
-    return "\n".join(insertions.get(j, "") + l for j, l in enumerate(lines) if l or j in insertions)
+    return "\n".join(
+        insertions.get(j, "") + line_text for j, line_text in enumerate(lines) if line_text or j in insertions
+    )
 
 
 def drops(s):

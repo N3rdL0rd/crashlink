@@ -64,7 +64,7 @@ def transition(s):
     from .batch_inline import sink
 
     t = s.index("    if (nrm != 0")
-    l = s.index("        if (nrm == 3)")
+    left_branch = s.index("        if (nrm == 3)")
     r = s.index("        if (nrm == 0)")
     end = s.index("    return result;", r)
     s = (
@@ -72,7 +72,7 @@ def transition(s):
         + "    if (nrm == 0 || nrm == 2) {\n"
         + s[r : end - len("    }\n")]
         + "    } else {\n"
-        + s[l : r - len("    } else {\n")]
+        + s[left_branch : r - len("    } else {\n")]
         + "    }\n"
         + s[end:]
     )
