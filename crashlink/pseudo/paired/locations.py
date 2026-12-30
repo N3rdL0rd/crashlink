@@ -56,7 +56,7 @@ def _methods(root, names, paths):
         re.M,
     )
     method = re.compile(r"^    (?:@[^\n]*? +)?(?:\w+ +)*function +(\w+)(?:<[^()\n]*>)?\s*\(", re.M)
-    end = re.compile(r"^    } *$", re.M)
+    end = re.compile(r"}[ \t]*$", re.M)
     for path in paths:
         body = path.read_text(encoding="utf-8")
         rel = path.relative_to(root)
@@ -75,7 +75,9 @@ def _methods(root, names, paths):
                 if header < 0 or not body[m.end() : header].rstrip().endswith("{"):
                     raise ValueError(("Method boundary", n))
                 close = _method_end(body, header, b)
-                u = end.match(body, close - 4, b) if close is not None else None
+                # _method_end has already identified the balanced closing brace.
+                # Generated methods can close at column zero.
+                u = end.match(body, close, b) if close is not None else None
                 if not u or method.search(body, header, u.start()):
                     raise ValueError(("Method boundary", n))
                 if n in seen:

@@ -11,6 +11,7 @@ import textwrap
 import zlib
 
 from . import paired as rules
+from .local import propose_local as propose_local
 from .locations import copy_project, index, lookup
 
 
